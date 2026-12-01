@@ -38,6 +38,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -94,14 +95,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -111,7 +116,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import moe.ddlauncher.AppViewModel
-import moe.ddlauncher.Conflict
 import moe.ddlauncher.DataPack
 import moe.ddlauncher.Game
 import moe.ddlauncher.ModGroup
@@ -120,10 +124,14 @@ import moe.ddlauncher.ModGroups
 import moe.ddlauncher.ModInfo
 import moe.ddlauncher.R
 import moe.ddlauncher.ModRepo
+import moe.ddlauncher.SaveSlots
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -134,16 +142,12 @@ fun ModsApp(
     onGrant: () -> Unit,
     onRefresh: () -> Unit,
     onLaunch: () -> Unit,
-    onKillGame: () -> Unit,
-    onOverlayPermission: () -> Unit,
-    onSetLoadOrder: (List<String>) -> Unit,
     onToggle: (ModInfo, Boolean) -> Unit,
     onRenameMod: (String, String) -> Boolean,
     onDelete: (ModInfo) -> Unit,
     onImport: (List<Uri>) -> Unit,
     onImportPack: (Uri) -> Unit,
     onCheckPack: () -> Unit,
-    onRemovePack: () -> Unit,
     onOpenWorkshop: () -> Unit,
     onOpenSettings: () -> Unit,
     onUpdateMod: (String) -> Unit,
@@ -157,6 +161,7 @@ fun ModsApp(
     exportNote: String?,
     onLoadLauncherLog: () -> Unit,
     onLoadGameLog: () -> Unit,
+    onLoadCrashLog: () -> Unit,
     onCloseLog: () -> Unit,
     onOpenGameSettings: () -> Unit,
     onCreateGroup: (String) -> Boolean,
@@ -165,15 +170,15 @@ fun ModsApp(
     onMoveGroup: (Int, Int) -> Unit,
     onMoveModsToGroup: (List<String>, String?) -> Unit,
     onReorderGroup: (String?, List<String>) -> Unit,
+    onForceSync: () -> Unit = {},
+    onDismissSyncReport: () -> Unit = {},
+    onSelectSlot: (Int) -> Unit = {},
 ) {
     var detailId by remember { mutableStateOf<String?>(null) }
     var showGroups by remember { mutableStateOf(false) }
-    var showConflicts by remember { mutableStateOf(false) }
     var showSaves by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
-    var confirmRemovePack by remember { mutableStateOf(false) }
     var pendingExportId by remember { mutableStateOf<String?>(null) }
-    var showLoadOrder by remember { mutableStateOf(false) }
 
     // 游戏版本以导入的数据包为准（从包里的清单读出来的），不再用 APK 的 versionName 冒充
     val launcherVer = state.versionName.ifBlank { "启动器" }
@@ -183,12 +188,13 @@ fun ModsApp(
         else -> "游戏版本未知"
     }
 
-    // 分组列表：折叠状态、长按拖动中的 mod
+    // 分组列表：折叠状态、拖动中的 mod
     val listState = rememberLazyListState()
     val dragScope = rememberCoroutineScope()
-    val collapsed = remember { mutableStateMapOf<String, Boolean>() }
+    // 分组折叠状态：组 id → 是否展开。没有记录的组按默认值处理（有分组时默认折叠）
+    val expanded = remember { mutableStateMapOf<String, Boolean>() }
     var draggingId by remember { mutableStateOf<String?>(null) }
-    // 多选：长按不拖动进入，点条目勾选，底部条整体移动到某个组
+    // 多选：点顶部“多选”进入，点条目勾选，底部条整体移动到某个组
     var selecting by remember { mutableStateOf(false) }
     val selected = remember { mutableStateMapOf<String, Boolean>() }
     val latestSections = rememberUpdatedState(state.sections)
@@ -320,19 +326,27 @@ fun ModsApp(
                     packSize = state.packSize,
                     version = gameVer,
                     onLaunch = onLaunch,
-                    onKillGame = onKillGame,
-                    onOverlayPermission = onOverlayPermission,
-                    onRemove = { confirmRemovePack = true },
+                )
+            }
+
+            item {
+                SlotPickerRow(
+                    slots = state.saveSlots,
+                    active = state.activeSlot,
+                    onSelect = onSelectSlot,
                 )
             }
 
             item {
                 SummaryRow(
                     mods = state.mods,
-                    conflicts = state.conflicts,
-                    onShowConflicts = { showConflicts = true },
                     onToggleAll = onToggleAllMods,
-                    onOpenLoadOrder = { showLoadOrder = true },
+                    onForceSync = onForceSync,
+                    syncRunning = state.syncRunning,
+                    onStartSelecting = {
+                        selected.clear()
+                        selecting = true
+                    },
                 )
             }
 
@@ -353,9 +367,12 @@ fun ModsApp(
             }
 
             val sections = state.sections
+            // 有自定义分组时默认全部折叠，只看组名和条数，点开才展开；
+            // 一个分组都没建的时候（只有「未分组」一段）没什么可折叠的，保持展开。
+            val defaultOpen = state.groups.groups.isEmpty()
             if (state.mods.isNotEmpty()) sections.forEach { section ->
                 val key = section.group?.id.orEmpty()
-                val isOpen = collapsed[key] != true
+                val isOpen = expanded[key] ?: defaultOpen
                 item(key = "hdr:$key") {
                     GroupHeader(
                         title = section.group?.name ?: ModGroups.UNGROUPED,
@@ -363,7 +380,7 @@ fun ModsApp(
                         expanded = isOpen,
                         ungrouped = section.group == null,
                         groups = state.groups.groups,
-                        onToggle = { collapsed[key] = isOpen },
+                        onToggle = { expanded[key] = !isOpen },
                         onMoveAll = { target -> latestMove.value(section.mods.map { it.id }, target) },
                     )
                 }
@@ -386,12 +403,6 @@ fun ModsApp(
                                     sections = { latestSections.value },
                                     onReorder = { group, ids -> latestReorder.value(group, ids) },
                                     onDragState = { on -> draggingId = if (on) mod.id else null },
-                                    onHold = {
-                                        draggingId = null
-                                        selected.clear()
-                                        selected[mod.id] = true
-                                        selecting = true
-                                    },
                                 )
                             },
                             onToggle = { onToggle(mod, it) },
@@ -442,23 +453,6 @@ fun ModsApp(
         )
     }
 
-    if (showConflicts) {
-        ConflictsDialog(state.conflicts) { showConflicts = false }
-    }
-
-    if (showLoadOrder) {
-        LoadOrderDialog(
-            mods = state.groups.loadOrderOf(state.mods).filter { it.enabled },
-            onSetOrder = onSetLoadOrder,
-            onReset = {
-                onSetLoadOrder(
-                    state.sections.flatMap { it.mods }.filter { it.enabled }.map { it.id }
-                )
-            },
-            onDismiss = { showLoadOrder = false },
-        )
-    }
-
     if (showSaves) {
         SaveDialog(
             snapshots = state.snapshots,
@@ -487,26 +481,12 @@ fun ModsApp(
             busy = state.logBusy,
             onLoadLauncher = onLoadLauncherLog,
             onLoadGame = onLoadGameLog,
+            onLoadCrash = onLoadCrashLog,
+            // 崩溃自动检测会直接把报告塞进 logText，这时默认应该停在「崩溃诊断」那一栏
+            initialTab = if (state.logSource == "crash") 2 else 0,
             onDismiss = {
                 showLog = false
                 onCloseLog()
-            },
-        )
-    }
-
-    if (confirmRemovePack) {
-        AlertDialog(
-            onDismissRequest = { confirmRemovePack = false },
-            title = { Text("删除数据包？") },
-            text = { Text("会删掉 3.5 GB 的游戏本体数据，mod 和存档不动。之后可以再导入。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmRemovePack = false
-                    onRemovePack()
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmRemovePack = false }) { Text("取消") }
             },
         )
     }
@@ -530,6 +510,22 @@ fun ModsApp(
     }
 
     state.busy?.let { BusyDialog(it) }
+
+    state.syncReport?.let { text ->
+        AlertDialog(
+            onDismissRequest = onDismissSyncReport,
+            title = { Text("Mod 同步结果") },
+            text = {
+                Text(
+                    text,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = onDismissSyncReport) { Text("知道了") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -570,9 +566,6 @@ private fun GameCard(
     packSize: Long,
     version: String,
     onLaunch: () -> Unit,
-    onKillGame: () -> Unit,
-    onOverlayPermission: () -> Unit,
-    onRemove: () -> Unit,
 ) {
     Column(
         Modifier
@@ -641,40 +634,6 @@ private fun GameCard(
             )
         }
 
-        if (packInstalled) {
-            Row(
-                Modifier.fillMaxWidth().padding(top = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "游戏本体数据已就绪",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = HeroSub.copy(alpha = 0.75f),
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = onKillGame) {
-                    Text("结束游戏", fontSize = 12.sp, color = HeroSub.copy(alpha = 0.85f))
-                }
-                TextButton(onClick = onRemove) {
-                    Text("删除数据包", fontSize = 12.sp, color = HeroSub.copy(alpha = 0.85f))
-                }
-            }
-
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "游戏里没有退出入口？开个悬浮退出钮",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = HeroSub.copy(alpha = 0.7f),
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = onOverlayPermission) {
-                    Text("开启", fontSize = 12.sp, color = HeroSub.copy(alpha = 0.85f))
-                }
-            }
-        }
     }
 }
 
@@ -733,196 +692,71 @@ private fun openDataPackDownload(ctx: android.content.Context) {
     }
 }
 
+
 /**
- * 单独的加载顺序：和分组列表无关，这里排出来的顺序就是写进存档的优先级。
- * 最上面 = 优先级最高（最后加载、能覆盖下面的）。
+ * 存档位选择器。
+ *
+ * 游戏里每个存档各有一份 mod 启用列表和加载顺序（`profile_N/persist.game.json` 的
+ * `applied_ugcs_1_0`），所以这里必须先选「正在给哪个存档排」，下面的列表和拖动排序
+ * 只影响这一个位子。
  */
 @Composable
-private fun LoadOrderDialog(
-    mods: List<ModInfo>,
-    onSetOrder: (List<String>) -> Unit,
-    onReset: () -> Unit,
-    onDismiss: () -> Unit,
+private fun SlotPickerRow(
+    slots: List<SaveSlots.Slot>,
+    active: Int,
+    onSelect: (Int) -> Unit,
 ) {
-    val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-    var draggingId by remember { mutableStateOf<String?>(null) }
-    val latestOrder = rememberUpdatedState(mods.map { it.id })
-    val latestSet = rememberUpdatedState(onSetOrder)
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("MOD 加载顺序", style = MaterialTheme.typography.titleLarge)
-                        Spacer(Modifier.height(2.dp))
+    if (slots.isEmpty()) return
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "存档位",
+                style = MaterialTheme.typography.labelMedium,
+                letterSpacing = 1.2.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "每个存档的 mod 顺序是分开的",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            slots.forEach { slot ->
+                val selected = slot.index == active
+                AssistChip(
+                    onClick = { onSelect(slot.index) },
+                    label = {
                         Text(
-                            "最上面 = 优先级最高（最后加载、覆盖下面的）。这个顺序和分组列表无关，" +
-                                "启动游戏时会写进存档。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            buildString {
+                                append("存档 ${slot.index + 1}")
+                                if (!slot.hasSave) append("（空）")
+                                else if (slot.modCount >= 0) append(" · ${slot.modCount} 个")
+                            },
+                            style = MaterialTheme.typography.labelSmall,
                         )
-                    }
-                    TextButton(onClick = onDismiss) { Text("完成") }
-                }
-                Spacer(Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "已启用 ${mods.size} 个 · 长按拖动或点箭头",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = onReset) { Text("按列表顺序重置") }
-                }
-                HorizontalDivider()
-                if (mods.isEmpty()) {
-                    Text(
-                        "没有启用的 mod",
-                        modifier = Modifier.padding(vertical = 24.dp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    LazyColumn(state = listState, modifier = Modifier.weight(1f)) {
-                        itemsIndexed(mods, key = { _, m -> "load:${m.id}" }) { index, mod ->
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(
-                                        if (draggingId == mod.id) {
-                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                                        } else {
-                                            Color.Transparent
-                                        }
-                                    )
-                                    .loadOrderDrag(
-                                        modId = mod.id,
-                                        listState = listState,
-                                        scope = scope,
-                                        order = { latestOrder.value },
-                                        onReorder = { latestSet.value(it) },
-                                        onDragState = { on ->
-                                            draggingId = if (on) mod.id else null
-                                        },
-                                    )
-                                    .padding(start = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    "${index + 1}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.width(26.dp),
-                                )
-                                Icon(
-                                    Icons.Filled.Menu,
-                                    contentDescription = "长按拖动",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    mod.displayName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                IconButton(
-                                    onClick = {
-                                        val ids = mods.map { it.id }.toMutableList()
-                                        if (index > 0) {
-                                            ids.add(index - 1, ids.removeAt(index))
-                                            onSetOrder(ids)
-                                        }
-                                    },
-                                    enabled = index > 0,
-                                ) { Icon(Icons.Filled.KeyboardArrowUp, "上移") }
-                                IconButton(
-                                    onClick = {
-                                        val ids = mods.map { it.id }.toMutableList()
-                                        if (index < ids.lastIndex) {
-                                            ids.add(index + 1, ids.removeAt(index))
-                                            onSetOrder(ids)
-                                        }
-                                    },
-                                    enabled = index < mods.lastIndex,
-                                ) { Icon(Icons.Filled.KeyboardArrowDown, "下移") }
-                            }
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                        }
-                    }
-                }
+                    },
+                    leadingIcon = if (selected) {
+                        { Icon(Icons.Filled.Check, null, Modifier.size(14.dp)) }
+                    } else {
+                        null
+                    },
+                )
             }
         }
     }
 }
 
-/** 平铺列表的长按拖动排序；和分组列表那套互不影响 */
-private fun Modifier.loadOrderDrag(
-    modId: String,
-    listState: LazyListState,
-    scope: CoroutineScope,
-    order: () -> List<String>,
-    onReorder: (List<String>) -> Unit,
-    onDragState: (Boolean) -> Unit,
-): Modifier = this.pointerInput(modId) {
-    var pointerY = 0f
-    var moved = 0f
-    detectDragGesturesAfterLongPress(
-        onDragStart = { offset ->
-            val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "load:$modId" }
-            pointerY = (info?.offset ?: 0) + offset.y
-            moved = 0f
-            onDragState(true)
-        },
-        onDragEnd = { onDragState(false) },
-        onDragCancel = { onDragState(false) },
-        onDrag = { change, amount ->
-            change.consume()
-            moved += kotlin.math.abs(amount.x) + kotlin.math.abs(amount.y)
-            pointerY += amount.y
-            if (moved >= 16f) {
-                val info = listState.layoutInfo
-                val edge = 96f
-                when {
-                    pointerY < info.viewportStartOffset + edge ->
-                        scope.launch { listState.scrollBy(-14f) }
-
-                    pointerY > info.viewportEndOffset - edge ->
-                        scope.launch { listState.scrollBy(14f) }
-                }
-                val hovered = (info.visibleItemsInfo
-                    .firstOrNull { pointerY >= it.offset && pointerY <= it.offset + it.size }
-                    ?.key as? String)
-                    ?.takeIf { it.startsWith("load:") }
-                    ?.removePrefix("load:")
-                if (hovered != null && hovered != modId) {
-                    val ids = order().toMutableList()
-                    val from = ids.indexOf(modId)
-                    val to = ids.indexOf(hovered)
-                    if (from >= 0 && to >= 0) {
-                        ids.add(to, ids.removeAt(from))
-                        onReorder(ids)
-                    }
-                }
-            }
-        },
-    )
-}
-
 @Composable
 private fun SummaryRow(
     mods: List<ModInfo>,
-    conflicts: List<Conflict>,
-    onShowConflicts: () -> Unit,
     onToggleAll: (Boolean) -> Unit,
-    onOpenLoadOrder: () -> Unit,
+    onForceSync: () -> Unit,
+    syncRunning: Boolean,
+    onStartSelecting: () -> Unit,
 ) {
     val enabled = mods.count { it.enabled }
     val allOn = mods.isNotEmpty() && enabled == mods.size
@@ -934,13 +768,6 @@ private fun SummaryRow(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             StatPill("已启用", "$enabled / ${mods.size}", Modifier.weight(1f))
             StatPill("总体积", if (pending) "统计中" else humanSize(total), Modifier.weight(1f))
-            StatPill(
-                label = "冲突",
-                value = "${conflicts.size}",
-                modifier = Modifier.weight(1f),
-                alert = conflicts.isNotEmpty(),
-                onClick = if (conflicts.isEmpty()) null else onShowConflicts,
-            )
         }
         Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -953,10 +780,21 @@ private fun SummaryRow(
             Spacer(Modifier.weight(1f))
             if (mods.isNotEmpty()) {
                 TextButton(
-                    onClick = onOpenLoadOrder,
+                    onClick = onForceSync,
+                    enabled = !syncRunning,
                     contentPadding = PaddingValues(horizontal = 8.dp),
                 ) {
-                    Text("MOD 排序", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        if (syncRunning) "同步中…" else "强制同步",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                TextButton(
+                    onClick = onStartSelecting,
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                ) {
+                    Text("多选", style = MaterialTheme.typography.labelMedium)
                 }
                 TextButton(
                     onClick = { onToggleAll(!allOn) },
@@ -1091,61 +929,66 @@ private fun ModRow(
                 )
                 Spacer(Modifier.width(2.dp))
             }
-            ModIcon(mod.iconFile, mod.displayName)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    mod.displayName,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = if (mod.enabled) MaterialTheme.colorScheme.onSurface
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    buildString {
-                        if (mod.version.isNotBlank()) append("v${mod.version}")
-                        if (mod.workshopId.isNotBlank()) {
-                            if (isNotEmpty()) append(" · ")
-                            append("工坊 ${mod.workshopId}")
-                        }
-                        if (isEmpty()) append(mod.id)
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val state = when {
-                    !mod.enabled -> "已禁用"
-                    mod.prepared -> "已转换"
-                    else -> "进游戏时转换"
-                }
-                Text(
-                    if (mod.fileCount < 0) state
-                    else "$state · ${mod.fileCount} 文件 · ${humanSize(mod.sizeBytes)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (!mod.enabled) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                    else if (mod.prepared) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.tertiary,
-                    maxLines = 1,
-                )
-                if (hasUpdate) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ModIcon(mod.iconFile, mod.displayName)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
                     Text(
-                        "工坊有新版本",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
+                        mod.displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = if (mod.enabled) MaterialTheme.colorScheme.onSurface
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        buildString {
+                            if (mod.version.isNotBlank()) append("v${mod.version}")
+                            if (mod.workshopId.isNotBlank()) {
+                                if (isNotEmpty()) append(" · ")
+                                append("工坊 ${mod.workshopId}")
+                            }
+                            if (isEmpty()) append(mod.id)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val state = when {
+                        !mod.enabled -> "已禁用"
+                        mod.prepared -> "已转换"
+                        else -> "进游戏时转换"
+                    }
+                    Text(
+                        if (mod.fileCount < 0) state
+                        else "$state · ${mod.fileCount} 文件 · ${humanSize(mod.sizeBytes)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (!mod.enabled) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                        else if (mod.prepared) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.tertiary,
+                        maxLines = 1,
+                    )
+                    if (hasUpdate) {
+                        Text(
+                            "工坊有新版本",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 }
-            }
-            if (hasUpdate && !selectionMode) {
-                TextButton(onClick = onUpdate, enabled = !busy) {
-                    Text("更新")
+                if (hasUpdate && !selectionMode) {
+                    TextButton(onClick = onUpdate, enabled = !busy) {
+                        Text("更新")
+                    }
                 }
-            }
-            if (!selectionMode) {
-                Switch(checked = mod.enabled, onCheckedChange = onToggle)
+                if (!selectionMode) {
+                    Switch(checked = mod.enabled, onCheckedChange = onToggle)
+                }
             }
         }
     }
@@ -1386,8 +1229,13 @@ private fun RenameModDialog(
     onDismiss: () -> Unit,
     onSave: (String) -> Unit,
 ) {
-    var name by remember(mod.id, mod.customName, mod.originalName) {
-        mutableStateOf(mod.customName.ifBlank { mod.originalName })
+    // 一律从空白开始：改名本来就是要换掉原名字，预填原名得先全选/删干净才能改
+    var name by remember(mod.id) { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+
+    LaunchedEffect(mod.id) {
+        // 弹出来直接把键盘叫起来，光标已经在输入框里，想改什么直接打
+        runCatching { focus.requestFocus() }
     }
 
     AlertDialog(
@@ -1404,11 +1252,18 @@ private fun RenameModDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it.take(ModAliases.MAX_LENGTH) },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
                     singleLine = true,
-                    label = { Text("显示名称") },
+                    label = { Text("新名称") },
+                    placeholder = { Text(mod.displayName, maxLines = 1) },
                     supportingText = {
-                        Text("留空保存会恢复原名：${mod.originalName}")
+                        Text(
+                            if (name.isBlank()) {
+                                "原名：${mod.originalName}（留空保存还是原名）"
+                            } else {
+                                "原名：${mod.originalName}"
+                            }
+                        )
                     },
                 )
             }
@@ -1444,42 +1299,6 @@ private fun InfoLine(label: String, value: String) {
             modifier = Modifier.weight(1f),
         )
     }
-}
-
-@Composable
-private fun ConflictsDialog(conflicts: List<Conflict>, onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("覆盖冲突 ${conflicts.size} 处") },
-        text = {
-            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                Text(
-                    "多个 mod 改同一个文件，谁生效没有保证。先禁用其中一个再进游戏。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(10.dp))
-                conflicts.take(60).forEach { c ->
-                    Text(
-                        c.path,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (c.isData) MaterialTheme.colorScheme.error
-                        else MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        c.mods.joinToString(" / "),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                }
-                if (conflicts.size > 60) {
-                    Text("…还有 ${conflicts.size - 60} 处", style = MaterialTheme.typography.labelSmall)
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("知道了") } },
-    )
 }
 
 @Composable
@@ -1745,7 +1564,7 @@ private fun GroupManagerDialog(
             ) {
                 Text(
                     "分组只是启动器里的分类，不会动 mods 里的文件夹，游戏照旧读取。" +
-                        "列表里长按某个 mod 可以拖动排序。",
+                        "列表里长按某个 mod 可以拖动排序，点“多选”可批量移动。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1932,8 +1751,8 @@ private fun NameDialog(
 }
 
 /**
- * 长按：拖动了 = 本组内排序；没动就松手 = 进入多选。
- * 手指滑到哪一行，就把被拖的 mod 插到那一行的位置。
+ * 本组内拖动排序。手指滑到哪一行，就把被拖的 mod 插到那一行的位置。
+ * 长按整行进入拖动；多选由顶部“多选”按钮进入。
  */
 private fun Modifier.modDragToSort(
     modId: String,
@@ -1942,56 +1761,86 @@ private fun Modifier.modDragToSort(
     sections: () -> List<ModGroups.Section>,
     onReorder: (String?, List<String>) -> Unit,
     onDragState: (Boolean) -> Unit,
-    onHold: () -> Unit,
 ): Modifier = this.pointerInput(modId) {
     var pointerY = 0f
     var moved = 0f
-    detectDragGesturesAfterLongPress(
-        onDragStart = { offset ->
-            val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "mod:$modId" }
-            pointerY = (info?.offset ?: 0) + offset.y
-            moved = 0f
-            onDragState(true)
-        },
-        onDragEnd = {
-            onDragState(false)
-            if (moved < 24f) onHold()
-        },
-        onDragCancel = { onDragState(false) },
-        onDrag = { change, amount ->
-            change.consume()
-            moved += kotlin.math.abs(amount.x) + kotlin.math.abs(amount.y)
-            pointerY += amount.y
-            if (moved >= 24f) {
-                // 拖到列表上下边缘时自动滚动，长列表也能一路拖到底
-                val info = listState.layoutInfo
-                val edge = 96f
-                when {
-                    pointerY < info.viewportStartOffset + edge ->
-                        scope.launch { listState.scrollBy(-14f) }
+    var speed = 0f
+    var scrollJob: Job? = null
 
-                    pointerY > info.viewportEndOffset - edge ->
-                        scope.launch { listState.scrollBy(14f) }
-                }
-                val hovered = (info.visibleItemsInfo
-                    .firstOrNull { pointerY >= it.offset && pointerY <= it.offset + it.size }
-                    ?.key as? String)
-                    ?.takeIf { it.startsWith("mod:") }
-                    ?.removePrefix("mod:")
-                if (hovered != null && hovered != modId) {
-                    val section = sections().firstOrNull { s -> s.mods.any { it.id == modId } }
-                    if (section != null && section.mods.any { it.id == hovered }) {
-                        val ids = section.mods.map { it.id }.toMutableList()
-                        val from = ids.indexOf(modId)
-                        val to = ids.indexOf(hovered)
-                        if (from >= 0 && to >= 0) {
-                            ids.add(to, ids.removeAt(from))
-                            onReorder(section.group?.id, ids)
-                        }
-                    }
-                }
+    // 手指停在上下边缘时持续滚动，速度随离边缘的距离加深
+    fun updateEdgeSpeed() {
+        val info = listState.layoutInfo
+        val edge = 140f
+        val maxSpeed = 46f
+        speed = when {
+            pointerY < info.viewportStartOffset + edge -> {
+                val t = ((info.viewportStartOffset + edge - pointerY) / edge).coerceIn(0f, 1f)
+                -(10f + t * (maxSpeed - 10f))
             }
-        },
+            pointerY > info.viewportEndOffset - edge -> {
+                val t = ((pointerY - (info.viewportEndOffset - edge)) / edge).coerceIn(0f, 1f)
+                10f + t * (maxSpeed - 10f)
+            }
+            else -> 0f
+        }
+    }
+
+    fun moveToHovered() {
+        val hovered = (listState.layoutInfo.visibleItemsInfo
+            .firstOrNull { pointerY >= it.offset && pointerY <= it.offset + it.size }
+            ?.key as? String)
+            ?.takeIf { it.startsWith("mod:") }
+            ?.removePrefix("mod:")
+        if (hovered == null || hovered == modId) return
+        val section = sections().firstOrNull { s -> s.mods.any { it.id == modId } }
+        if (section == null || section.mods.none { it.id == hovered }) return
+        val ids = section.mods.map { it.id }.toMutableList()
+        val from = ids.indexOf(modId)
+        val to = ids.indexOf(hovered)
+        if (from >= 0 && to >= 0) {
+            ids.add(to, ids.removeAt(from))
+            onReorder(section.group?.id, ids)
+        }
+    }
+
+    val start: (Offset) -> Unit = { offset ->
+        // 用整行的中心做基准，手指在行内任何位置按下都不会算偏
+        val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "mod:$modId" }
+        pointerY = info?.let { it.offset + it.size / 2f } ?: offset.y
+        moved = 0f
+        speed = 0f
+        onDragState(true)
+        scrollJob?.cancel()
+        scrollJob = scope.launch {
+            while (isActive) {
+                if (speed != 0f) {
+                    listState.scrollBy(speed)
+                    // 滚动后手指下面的行变了，要重新判断插到哪
+                    moveToHovered()
+                }
+                delay(16)
+            }
+        }
+    }
+    val drag: (PointerInputChange, Offset) -> Unit = { change, amount ->
+        change.consume()
+        moved += kotlin.math.abs(amount.x) + kotlin.math.abs(amount.y)
+        pointerY += amount.y
+        updateEdgeSpeed()
+        if (moved >= 8f) moveToHovered()
+    }
+    val end: () -> Unit = {
+        speed = 0f
+        scrollJob?.cancel()
+        scrollJob = null
+        onDragState(false)
+    }
+
+    detectDragGesturesAfterLongPress(
+        onDragStart = start,
+        onDragEnd = end,
+        onDragCancel = end,
+        onDrag = drag,
     )
 }
 

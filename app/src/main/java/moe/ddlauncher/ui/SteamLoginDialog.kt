@@ -58,7 +58,8 @@ fun SteamLoginDialog(
                 when (state.stage) {
                     AppViewModel.LoginStage.Credentials -> {
                         Text(
-                            "登录后可以搜索整个工坊、读取你的订阅，并且能直接订阅 mod（订阅会同步到你的 Steam 账号）。",
+                            "公开条目不用登录也能搜、能下。登录后能读你的订阅、直接订阅 mod（会同步到 Steam 账号），" +
+                                "也能下载「需拥有游戏」的条目。",
                             style = MaterialTheme.typography.bodySmall,
                         )
                         Spacer(Modifier.height(12.dp))

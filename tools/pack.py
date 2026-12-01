@@ -42,6 +42,7 @@ RUNTIME = [
     "lib/arm64-v8a/libddport.so",
     "assets/base_png.txt",
     "assets/layout_keys.txt",
+    "assets/nx/exefs/main",
     "assets/pc_fonts.zip",
     "assets/ui_merge_base.zip",
 ]
@@ -135,6 +136,9 @@ def zip_has_runtime(apk: Path) -> bool:
             names = set(z.namelist())
     except Exception:
         return False
+    # 游戏原包里 dex 叫 classes.dex，合进 launcher 时改名成 classes4.dex
+    if "classes4.dex" not in names and "classes.dex" in names:
+        names.add("classes4.dex")
     return all(n in names for n in RUNTIME)
 
 
@@ -186,14 +190,40 @@ def gradle_build(root: Path, offline: bool):
     run(cmd, cwd=root)
 
 
-def merge(start: Path, src: Path, stage: Path):
+def merge(start: Path, src: Path, stage: Path, skip_exefs: bool = False):
     """把运行时按原样塞进 launcher 产物，顺手去掉旧签名文件"""
     stage.parent.mkdir(parents=True, exist_ok=True)
     if stage.exists():
         stage.unlink()
 
     with zipfile.ZipFile(start) as z:
-        runtime = [(z.getinfo(n), z.read(n)) for n in RUNTIME]
+        runtime = []
+        for n in RUNTIME:
+            if skip_exefs and n == "assets/nx/exefs/main":
+                info("跳过 assets/nx/exefs/main（改读 files/nx/exefs/main）")
+                continue
+            override = repo_root() / "runtime_patch" / n
+            if override.is_file():
+                info(f"运行时覆盖 {n} <- runtime_patch/")
+                if n in z.namelist():
+                    zi = z.getinfo(n)
+                else:
+                    zi = zipfile.ZipInfo(n, time.localtime()[:6])
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    zi.external_attr = 0o644 << 16
+                runtime.append((zi, override.read_bytes()))
+            elif n in z.namelist():
+                runtime.append((z.getinfo(n), z.read(n)))
+            elif n == "classes4.dex" and "classes.dex" in z.namelist():
+                # 游戏原包：classes.dex 就是运行时那份 dex
+                info("运行时 classes4.dex <- 原包 classes.dex")
+                src_info = z.getinfo("classes.dex")
+                dst_info = zipfile.ZipInfo("classes4.dex", src_info.date_time)
+                dst_info.compress_type = src_info.compress_type
+                dst_info.external_attr = src_info.external_attr
+                runtime.append((dst_info, z.read("classes.dex")))
+            else:
+                die(f"运行时来源里缺少 {n}")
 
     written = set()
     with zipfile.ZipFile(src) as s, zipfile.ZipFile(stage, "w") as dst:
@@ -219,6 +249,11 @@ def main():
     ap.add_argument("--from", dest="source", help="运行时来源 apk（默认自动查找）")
     ap.add_argument("--offline", default="true", help="gradle 是否离线，默认 true")
     ap.add_argument("--out", help="输出路径，默认 dist/DD-DarkestLauncher.apk")
+    ap.add_argument(
+        "--no-exefs",
+        action="store_true",
+        help="不把 assets/nx/exefs/main 合进包，让游戏改读 files/nx/exefs/main（包会小 18MB）",
+    )
     args = ap.parse_args()
 
     t0 = time.time()
@@ -243,7 +278,7 @@ def main():
     info(f"运行时来源 {source.name}（{source.stat().st_size / 1048576:.1f} MB）")
 
     info("合并运行时")
-    n = merge(source, src_apk, stage)
+    n = merge(source, src_apk, stage, skip_exefs=args.no_exefs)
     info(f"合入 {n} 个运行时条目")
 
     if aligned.exists():

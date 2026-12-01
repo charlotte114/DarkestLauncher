@@ -1,6 +1,8 @@
 package moe.ddlauncher
 
 import java.io.File
+import java.io.RandomAccessFile
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -153,7 +155,7 @@ class ModRepo {
      */
     fun analyze(mods: List<ModInfo>): Analysis {
         val stats = HashMap<String, Stats>(mods.size * 2)
-        val owners = HashMap<String, MutableList<String>>()
+        val owners = HashMap<String, MutableList<Pair<String, File>>>()
         val data = HashMap<String, Boolean>()
 
         for (m in mods) {
@@ -170,19 +172,60 @@ class ModRepo {
                 if (lower.startsWith(".port-") || lower.contains("/.port-")) return@walk
                 if (leaf.startsWith("._") || leaf == ".ds_store" || leaf == "thumbs.db") return@walk
                 if (lower.endsWith(".md") || lower.endsWith(".txt")) return@walk
-                owners.getOrPut(lower) { ArrayList() }
-                    .let { if (!it.contains(m.displayName)) it.add(m.displayName) }
+                owners.getOrPut(lower) { ArrayList() }.add(m.displayName to f)
                 data[lower] = lower.endsWith(".darkest") || lower.endsWith(".json")
             }
             stats[m.id] = Stats(files, bytes)
         }
 
-        val conflicts = owners.entries
-            .filter { it.value.size > 1 }
-            .map { Conflict(it.key, it.value.sorted(), data[it.key] == true) }
+        val conflicts = owners.entries.mapNotNull { (path, list) ->
+            if (list.size < 2) return@mapNotNull null
+            // 同一个文件、内容完全一样（比如几个 mod 各自带了一份原版文件）不算冲突
+            val signatures = list.map { it.first to contentSignature(it.second) }
+            if (signatures.map { it.second }.distinct().size < 2) return@mapNotNull null
+            val names = signatures.map { it.first }.distinct().sorted()
+            if (names.size < 2) return@mapNotNull null
+            Conflict(path, names, data[path] == true)
+        }
             .sortedWith(compareByDescending<Conflict> { it.mods.size }.thenBy { it.path })
 
         return Analysis(stats, conflicts)
+    }
+
+    /**
+     * 冲突判定用的内容指纹。大文件只取头尾各 128 KB，避免为几个 GB 的资源做全量哈希；
+     * 同一个 mod 重复打包同一文件的情况基本都能识别出来。
+     */
+    private fun contentSignature(f: File): String {
+        val len = f.length()
+        val md = MessageDigest.getInstance("MD5")
+        md.update(len.toString().toByteArray())
+        if (len <= 2L * 1024 * 1024) {
+            runCatching {
+                f.inputStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        md.update(buf, 0, n)
+                    }
+                }
+            }
+        } else {
+            val chunk = 128 * 1024
+            runCatching {
+                RandomAccessFile(f, "r").use { raf ->
+                    val head = ByteArray(chunk)
+                    val headRead = raf.read(head)
+                    if (headRead > 0) md.update(head, 0, headRead)
+                    val tail = ByteArray(chunk)
+                    raf.seek((len - chunk).coerceAtLeast(0))
+                    val tailRead = raf.read(tail)
+                    if (tailRead > 0) md.update(tail, 0, tailRead)
+                }
+            }
+        }
+        return String(md.digest(), Charsets.ISO_8859_1)
     }
 
     // ---- 文件树工具 ----

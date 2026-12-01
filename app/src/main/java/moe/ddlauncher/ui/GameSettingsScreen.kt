@@ -79,6 +79,7 @@ fun GameSettingsScreen(
     onRestoreLatest: () -> Unit,
     onDump: () -> Unit,
     onSetIntroSkip: (Boolean) -> Unit,
+    onSetScreenFill: (Boolean) -> Unit,
     onSetFont: (Int) -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -164,6 +165,12 @@ fun GameSettingsScreen(
                 IntroSkipCard(
                     state = state,
                     onToggle = onSetIntroSkip,
+                )
+            }
+            item {
+                ScreenFillCard(
+                    state = state,
+                    onToggle = onSetScreenFill,
                 )
             }
             item {
@@ -361,6 +368,42 @@ private fun IntroSkipCard(
             Switch(
                 checked = state.introSkipEnabled,
                 enabled = state.introSkipAvailable && !state.saving,
+                onCheckedChange = onToggle,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ScreenFillCard(
+    state: AppViewModel.Opts,
+    onToggle: (Boolean) -> Unit,
+) {
+    Card {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("画面铺满屏幕", style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    when {
+                        !state.screenFillAvailable ->
+                            "先导入数据包，才能改引擎的画面适配"
+                        state.screenFill ->
+                            "已铺满整块屏。游戏本身按 16:9 设计，所以画面会横向拉宽约 25%。"
+                        else ->
+                            "原生比例：左右各留一条黑边（引擎固定按 16:9 居中绘制）。"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = state.screenFill,
+                enabled = state.screenFillAvailable && !state.saving,
                 onCheckedChange = onToggle,
             )
         }

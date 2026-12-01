@@ -21,6 +21,7 @@ import moe.ddlauncher.ui.GameSettingsScreen
 import moe.ddlauncher.ui.ModsApp
 import moe.ddlauncher.ui.SettingsScreen
 import moe.ddlauncher.ui.SteamLoginDialog
+import moe.ddlauncher.ui.UpdatePromptDialog
 import moe.ddlauncher.ui.WorkshopScreen
 
 class MainActivity : ComponentActivity() {
@@ -43,6 +44,9 @@ class MainActivity : ComponentActivity() {
                 var showGameSettings by remember { mutableStateOf(false) }
 
                 LaunchedEffect(Unit) { vm.loadWorkshopInstalled() }
+
+                // 启动时静默查一次启动器更新：有新版本才弹窗，忽略过的版本或没网都不打扰
+                LaunchedEffect(Unit) { vm.checkLauncherUpdate(prompt = true) }
 
                 LaunchedEffect(showWorkshop) {
                     if (showWorkshop) {
@@ -71,6 +75,7 @@ class MainActivity : ComponentActivity() {
                         onRestoreLatest = { vm.optsRestoreLatest() },
                         onDump = { vm.optsDump() },
                         onSetIntroSkip = { vm.optsSetIntroSkip(it) },
+                        onSetScreenFill = { vm.optsSetScreenFill(it) },
                         onSetFont = { vm.optsSetFont(it) },
                     )
                 } else if (showSettings) {
@@ -79,6 +84,9 @@ class MainActivity : ComponentActivity() {
                         state = state,
                         ws = ws,
                         onBack = { showSettings = false },
+                        onKillGame = { vm.killGame() },
+                        onRemovePack = { vm.removeDataPack() },
+                        onOverlayPermission = { askForOverlay() },
                         onLogin = { vm.steamShowLogin(true) },
                         onLogout = { vm.steamLogout() },
                         onOpenWorkshop = {
@@ -89,9 +97,12 @@ class MainActivity : ComponentActivity() {
                         onClearCache = { vm.clearWorkshopCache() },
                         onLoadLauncherLog = { vm.loadLauncherLog() },
                         onLoadGameLog = { vm.loadGameLog() },
+                        onLoadCrashLog = { vm.loadCrashLog() },
+                        onCloseLog = { vm.closeLog() },
                         onClearLogs = { vm.clearLauncherLog() },
                         onCheckLauncherUpdate = { vm.checkLauncherUpdate() },
                         onDownloadLauncherUpdate = { vm.downloadLauncherUpdate() },
+                        onClearSkippedUpdate = { vm.clearSkippedUpdateVersion() },
                     )
                 } else if (showWorkshop) {
                     // 系统返回键：详情 -> 列表 -> 主界面，而不是直接退出 App
@@ -113,7 +124,10 @@ class MainActivity : ComponentActivity() {
                         onSetTag = { vm.wsSetTag(it) },
                         onSetCollection = { vm.wsSetCollection(it) },
                         onLoadMore = { vm.wsLoadMore() },
-                        onOnlineSearch = { vm.wsSearchOnline() },
+                        // 输入框和这个按钮都走同一条「提交搜索」：先落草稿，再拉第一页
+                        onOnlineSearch = { vm.wsSubmitQuery() },
+                        onSubmitQuery = { vm.wsSubmitQuery() },
+                        onClearQuery = { vm.wsClearQuery() },
                         onResetSource = { vm.wsResetSource() },
                         onDownload = { vm.wsDownload() },
                         onCloseDetail = { vm.wsCloseDetail() },
@@ -145,6 +159,12 @@ class MainActivity : ComponentActivity() {
                             if (ok) vm.setDownloadGroup(vm.state.value.groups.groups.lastOrNull()?.id)
                             ok
                         },
+                        initialScrollIndex = vm.wsListIndex,
+                        initialScrollOffset = vm.wsListOffset,
+                        onSaveScroll = { index, offset ->
+                            vm.wsListIndex = index
+                            vm.wsListOffset = offset
+                        },
                     )
                 } else {
                     ModsApp(
@@ -152,16 +172,12 @@ class MainActivity : ComponentActivity() {
                         onGrant = { askForAccess() },
                         onRefresh = { vm.refresh() },
                         onLaunch = { vm.launch() },
-                        onKillGame = { vm.killGame() },
-                        onOverlayPermission = { askForOverlay() },
-                        onSetLoadOrder = { vm.setLoadOrder(it) },
                         onToggle = { mod, on -> vm.toggle(mod, on) },
                         onRenameMod = { id, name -> vm.renameMod(id, name) },
                         onDelete = { vm.delete(it) },
                         onImport = { vm.importZips(it) },
                         onImportPack = { uri -> vm.importDataPack(uri) },
                         onCheckPack = { vm.checkAndImportDataPack() },
-                        onRemovePack = { vm.removeDataPack() },
                         onOpenWorkshop = { showWorkshop = true },
                         onOpenSettings = { showSettings = true },
                         onUpdateMod = { vm.updateMod(it) },
@@ -175,6 +191,7 @@ class MainActivity : ComponentActivity() {
                         exportNote = state.saveNote,
                         onLoadLauncherLog = { vm.loadLauncherLog() },
                         onLoadGameLog = { vm.loadGameLog() },
+                        onLoadCrashLog = { vm.loadCrashLog() },
                         onCloseLog = { vm.closeLog() },
                         onOpenGameSettings = { showGameSettings = true },
                         onCreateGroup = { vm.createGroup(it) },
@@ -183,6 +200,9 @@ class MainActivity : ComponentActivity() {
                         onMoveGroup = { from, to -> vm.moveGroup(from, to) },
                         onMoveModsToGroup = { ids, gid -> vm.moveModsToGroup(ids, gid) },
                         onReorderGroup = { gid, ids -> vm.reorderGroup(gid, ids) },
+                        onForceSync = { vm.forceSyncMods() },
+                        onSelectSlot = { vm.setActiveSlot(it) },
+                        onDismissSyncReport = { vm.dismissSyncReport() },
                     )
                 }
 
@@ -194,6 +214,18 @@ class MainActivity : ComponentActivity() {
                         onGuard = { vm.steamLoginGuard(it) },
                     )
                 }
+
+                state.updatePrompt?.let { prompt ->
+                    UpdatePromptDialog(
+                        release = prompt,
+                        currentVersion = "启动器 ${AppViewModel.LAUNCHER_VERSION}",
+                        downloading = state.launcherUpdate.downloading,
+                        progress = state.launcherUpdate.progress,
+                        onUpdate = { vm.installUpdateFromPrompt() },
+                        onLater = { vm.dismissUpdatePrompt() },
+                        onSkipVersion = { vm.dismissUpdatePromptForever() },
+                    )
+                }
             }
         }
     }
@@ -201,6 +233,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         vm.refresh()
+        vm.checkGameCrash()
     }
 
     /** 已经在运行时再 `am start ... -e dl` 也要认，否则只能杀进程重开 */
@@ -224,6 +257,18 @@ class MainActivity : ComponentActivity() {
      *
      * 日志都落在 /sdcard/Android/data/com.darkestdungeon.launcher/files/ddlauncher.log。
      */
+    private fun devCopy(src: String) {
+        Thread {
+            runCatching {
+                val s = java.io.File(src)
+                val dst = java.io.File(DataPack.dir(this), "exefs/main")
+                dst.parentFile?.mkdirs()
+                s.inputStream().use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
+                DdLog.i(this, "dev", "copied ${s.length()} bytes -> ${dst.absolutePath}")
+            }.onFailure { DdLog.i(this, "dev", "copy failed: $it") }
+        }.start()
+    }
+
     private fun handleDebugIntent(intent: Intent?) {
         val dl = intent?.getStringExtra("dl")?.trim()?.toLongOrNull()
         val check = intent?.getStringExtra("checkupdates") != null
@@ -237,18 +282,21 @@ class MainActivity : ComponentActivity() {
         val skipIntro = intent?.getStringExtra("skipintro")?.trim()?.toBooleanStrictOrNull()
         val fontPct = intent?.getStringExtra("fontpct")?.trim()?.toIntOrNull()
         val launcherCheck = intent?.getStringExtra("launchercheck") != null
+        // -e devfile /sdcard/xxx ：把外部文件塞进数据包（调试引擎用）
+        val devFile = intent?.getStringExtra("devfile")?.trim()?.takeIf { it.isNotEmpty() }
         val launchGame = intent?.getStringExtra("launchgame") != null
         val dumpSave = intent?.getStringExtra("dumpsave") != null
         // -e optset music_volume=35 ：改一个游戏设置键（值按原类型回转）
         val optSet = intent?.getStringExtra("optset")?.trim()?.takeIf { it.contains('=') }
         if (dl == null && !check && !backup && restore == null && selftest == null && !selfcheck &&
             wsq == null && !dumpOpts && optSet == null && skipIntro == null && !launchGame &&
-            !dumpSave && fontPct == null && !launcherCheck
+            !dumpSave && fontPct == null && !launcherCheck && devFile == null
         ) return
         DdLog.i(this, "adb", "intent dl=$dl checkupdates=$check backup=$backup restore=$restore selftest=$selftest")
         // 等 ViewModel 起来再动手，不然沙盒还没准备好
         window.decorView.postDelayed({
             when {
+                devFile != null -> devCopy(devFile)
                 dl != null -> vm.installFromWorkshop(dl)
                 selfcheck -> vm.runWorkshopSelfCheck()
                 wsq != null -> vm.debugSearch(wsq, wsqt)

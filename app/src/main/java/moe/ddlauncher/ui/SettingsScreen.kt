@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -29,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,10 +43,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import moe.ddlauncher.About
 import moe.ddlauncher.AppViewModel
+import moe.ddlauncher.ExitOverlay
 import moe.ddlauncher.WattAccelerator
 import moe.ddlauncher.DdLog
 
@@ -58,6 +64,9 @@ fun SettingsScreen(
     state: AppViewModel.Ui,
     ws: AppViewModel.WorkshopState,
     onBack: () -> Unit,
+    onKillGame: () -> Unit,
+    onRemovePack: () -> Unit,
+    onOverlayPermission: () -> Unit,
     onLogin: () -> Unit,
     onLogout: () -> Unit,
     onOpenWorkshop: () -> Unit,
@@ -65,13 +74,31 @@ fun SettingsScreen(
     onClearCache: () -> Unit,
     onLoadLauncherLog: () -> Unit,
     onLoadGameLog: () -> Unit,
+    onLoadCrashLog: () -> Unit,
+    onCloseLog: () -> Unit,
     onClearLogs: () -> Unit,
     onCheckLauncherUpdate: () -> Unit,
     onDownloadLauncherUpdate: () -> Unit,
+    onClearSkippedUpdate: () -> Unit,
 ) {
     val ctx = LocalContext.current
-    var showHelp by remember { mutableStateOf(false) }
+    var showLog by remember { mutableStateOf(false) }
     var logBytes by remember { mutableStateOf(-1L) }
+    // 从哪个按钮打开的日志面板，默认就选中那个标签
+    var logTab by remember { mutableStateOf(0) }
+    var confirmRemovePack by remember { mutableStateOf(false) }
+    var overlayGranted by remember { mutableStateOf(ExitOverlay.canDraw(ctx)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                overlayGranted = ExitOverlay.canDraw(ctx)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(Unit) {
         logBytes = withContext(Dispatchers.IO) {
@@ -98,6 +125,46 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            item { SectionLabel("游戏") }
+            item {
+                Card {
+                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                        SettingActionRow(
+                            title = "结束游戏",
+                            subtitle = "直接结束游戏进程，回到启动器",
+                            action = "结束",
+                            enabled = state.packInstalled,
+                            onClick = onKillGame,
+                        )
+                        HorizontalDivider(Modifier.padding(vertical = 10.dp))
+                        SettingActionRow(
+                            title = "删除数据包",
+                            subtitle = if (state.packInstalled) {
+                                "删除约 3.5 GB 游戏数据，mod 和存档保留"
+                            } else {
+                                "当前没有导入数据包"
+                            },
+                            action = "删除",
+                            enabled = state.packInstalled,
+                            danger = true,
+                            onClick = { confirmRemovePack = true },
+                        )
+                        HorizontalDivider(Modifier.padding(vertical = 10.dp))
+                        SettingActionRow(
+                            title = "悬浮退出钮",
+                            subtitle = if (overlayGranted) {
+                                "已开启 · 游戏内右上角显示退出按钮"
+                            } else {
+                                "游戏里没有退出入口时，用它退出"
+                            },
+                            action = if (overlayGranted) "已开启" else "开启",
+                            enabled = !overlayGranted,
+                            onClick = onOverlayPermission,
+                        )
+                    }
+                }
+            }
+
             item { SectionLabel("STEAM 账号") }
             item {
                 Card {
@@ -134,8 +201,7 @@ fun SettingsScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "不登录也能用内置目录和下过的东西，但搜不了整个工坊、读不到订阅，" +
-                                    "「需拥有游戏」的条目也下不了。",
+                                "公开条目不登录也能搜、能下；登录后能读订阅、订阅 mod，「需拥有游戏」的条目也下得了。",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -196,10 +262,25 @@ fun SettingsScreen(
                             )
                         }
                         Spacer(Modifier.height(10.dp))
-                        OutlinedButton(onClick = onClearCache) { Text("清理下载缓存") }
+                        OutlinedButton(
+                            onClick = {
+                                onClearCache()
+                            },
+                            enabled = !state.cacheBusy,
+                        ) {
+                            Text(if (state.cacheBusy) "清理中…" else "清理下载缓存")
+                        }
+                        state.cacheNote?.let { msg ->
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                msg,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "只删临时解出来的文件，已装进 mods 的不动。",
+                            "只删临时解出来的文件（工坊下载缓存、更新包、导入临时包），已装进 mods 的不动。",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -218,8 +299,21 @@ fun SettingsScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = onLoadLauncherLog) { Text("启动器日志") }
-                            OutlinedButton(onClick = onLoadGameLog) { Text("游戏日志") }
+                            OutlinedButton(onClick = {
+                                logTab = 0
+                                showLog = true
+                                onLoadLauncherLog()
+                            }) { Text("启动器日志") }
+                            OutlinedButton(onClick = {
+                                logTab = 1
+                                showLog = true
+                                onLoadGameLog()
+                            }) { Text("游戏日志") }
+                            OutlinedButton(onClick = {
+                                logTab = 2
+                                showLog = true
+                                onLoadCrashLog()
+                            }) { Text("崩溃诊断") }
                         }
                         Spacer(Modifier.height(2.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -239,31 +333,11 @@ fun SettingsScreen(
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "游戏日志里找 `nx: started true` 和 `nx: mods:` 那几行，就能确定游戏有没有起来、" +
-                                "哪些 mod 被认出来了。",
+                            "崩溃诊断会记录本次启用的 MOD、加载顺序、冲突，以及 FATAL/native 崩溃堆栈；" +
+                                "游戏闪退后优先看这里。",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    }
-                }
-            }
-
-            item { SectionLabel("帮助") }
-            item {
-                Card {
-                    Row(
-                        Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("使用说明", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "数据包、mod 放哪、启用与转换、存档位置",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        TextButton(onClick = { showHelp = true }) { Text("打开") }
                     }
                 }
             }
@@ -335,6 +409,20 @@ fun SettingsScreen(
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 },
                             )
+                        }
+                        if (state.skipUpdateVersion.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "已忽略版本 ${state.skipUpdateVersion}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = onClearSkippedUpdate) {
+                                    Text("恢复提示", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
                         }
                     }
                 }
@@ -437,8 +525,68 @@ fun SettingsScreen(
         }
     }
 
-    if (showHelp) {
-        HelpDialog { showHelp = false }
+    if (showLog) {
+        LogDialog(
+            text = state.logText,
+            busy = state.logBusy,
+            onLoadLauncher = onLoadLauncherLog,
+            onLoadGame = onLoadGameLog,
+            onLoadCrash = onLoadCrashLog,
+            initialTab = logTab,
+            onDismiss = {
+                showLog = false
+                onCloseLog()
+            },
+        )
+    }
+
+    if (confirmRemovePack) {
+        AlertDialog(
+            onDismissRequest = { confirmRemovePack = false },
+            title = { Text("删除数据包？") },
+            text = { Text("会删掉 3.5 GB 的游戏本体数据，mod 和存档不动。之后可以再导入。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRemovePack = false
+                    onRemovePack()
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRemovePack = false }) { Text("取消") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SettingActionRow(
+    title: String,
+    subtitle: String,
+    action: String,
+    enabled: Boolean,
+    danger: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        TextButton(onClick = onClick, enabled = enabled) {
+            Text(
+                action,
+                color = if (danger) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.primary,
+            )
+        }
     }
 }
 

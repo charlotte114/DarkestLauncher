@@ -35,3 +35,8 @@ Thumbs.db
 
 # 逆向分析的临时数据库
 androguard.db
+
+# 一次性改动脚本 / 本机补丁素材（不入库）
+cut.py
+runtime_patch/
+runtime_patch_uikit/

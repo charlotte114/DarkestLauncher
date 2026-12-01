@@ -4,7 +4,7 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * 把启动器里的 mod 启用状态和顺序写进每个存档的 `persist.game.json`。
+ * 把启动器里的 mod 启用状态和顺序写进**指定存档槽位**的 `persist.game.json`。
  *
  * 游戏（包括这个 Switch 移植版）的 mod 优先级是**每个存档单独一份**，存在：
  *
@@ -34,6 +34,8 @@ object ModOrderSync {
     private const val LOCAL_SOURCE = "mod_local_source"
 
     data class Result(
+        /** 这次针对的存档槽位（0 基） */
+        val slot: Int = 0,
         val saves: Int = 0,
         val changed: Int = 0,
         val mods: Int = 0,
@@ -42,31 +44,34 @@ object ModOrderSync {
     ) {
         val summary: String
             get() = when {
-                saves == 0 -> "没找到可同步的存档"
-                changed == 0 && skipped.size >= saves -> "$saves 个存档都跳过了（结构不认识）"
-                changed == 0 -> "$saves 个存档的启用状态和顺序已经一致（$mods 个 mod）"
-                else -> "已同步 $changed/$saves 个存档，$mods 个 mod 的启用状态和顺序"
+                saves == 0 -> "存档 ${slot + 1} 还不存在，进游戏建一个档再同步"
+                changed == 0 && skipped.size >= saves -> "存档 ${slot + 1} 结构不认识，跳过了"
+                changed == 0 -> "存档 ${slot + 1} 的启用状态和顺序已经一致（$mods 个 mod）"
+                else -> "已同步存档 ${slot + 1}，$mods 个 mod 的启用状态和顺序"
             }
     }
 
-    /** 按启动器里从上到下的顺序同步；[ordered] 必须是最终显示顺序 */
-    fun sync(ordered: List<ModInfo>): Result {
+    /**
+     * 同步**一个**存档槽位：[ordered] 是这个槽位下的最终显示顺序。
+     *
+     * 别的存档位一律不碰 —— 游戏里每个存档各有一份 mod 顺序，一份顺序刷所有存档
+     * 才是「三个存档顺序互相打架」的根源。
+     */
+    fun sync(ordered: List<ModInfo>, slot: Int = 0): Result {
         val enabled = ordered.filter { it.enabled }
+        val file = SaveSlots.gameFile(slot)
+        if (!file.isFile) return Result(slot = slot, skipped = listOf(file.absolutePath))
 
-        val files = saveFiles()
-        if (files.isEmpty()) return Result(skipped = listOf("没有 persist.game.json"))
-
-        var changed = 0
-        val skipped = ArrayList<String>()
         val notes = ArrayList<String>()
-        for (file in files) {
-            when (val r = syncOne(file, enabled, notes)) {
-                true -> changed++
-                false -> Unit
-                null -> skipped.add(file.absolutePath)
-            }
-        }
-        return Result(files.size, changed, enabled.size, skipped, notes)
+        val r = syncOne(file, enabled, notes)
+        return Result(
+            slot = slot,
+            saves = 1,
+            changed = if (r == true) 1 else 0,
+            mods = enabled.size,
+            skipped = if (r == null) listOf(file.absolutePath) else emptyList(),
+            notes = notes,
+        )
     }
 
     /** true=改了，false=本来就一致，null=结构不认识没动 */
@@ -274,20 +279,6 @@ object ModOrderSync {
             file.copyTo(out, overwrite = true)
             notes.add("已复制一份到 ${out.absolutePath}")
         }.onFailure { notes.add("复制失败：${it.message}") }
-    }
-
-    /** 存档可能是 `profile_0/persist.game.json`，也可能是单档的 `save/persist.game.json` */
-    private fun saveFiles(): List<File> {
-        val dir = Game.saveDir()
-        if (!dir.isDirectory) return emptyList()
-        val direct = File(dir, "persist.game.json")
-        val out = ArrayList<File>()
-        if (direct.isFile) out.add(direct)
-        dir.listFiles().orEmpty()
-            .filter { it.isDirectory && it.name.matches(Regex("profile_\\d+")) }
-            .sortedBy { it.name }
-            .forEach { p -> File(p, "persist.game.json").takeIf { it.isFile }?.let(out::add) }
-        return out
     }
 
     /** 工坊 mod 在存档里可能记 folder 名，也可能记 PublishedFileId */

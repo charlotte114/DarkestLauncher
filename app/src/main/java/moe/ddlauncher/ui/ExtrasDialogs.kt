@@ -1,6 +1,8 @@
 package moe.ddlauncher.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -203,47 +205,121 @@ fun LogDialog(
     busy: Boolean,
     onLoadLauncher: () -> Unit,
     onLoadGame: () -> Unit,
+    onLoadCrash: () -> Unit,
     onDismiss: () -> Unit,
+    /** 打开时默认选中哪一份：0 启动器 / 1 游戏 / 2 崩溃诊断 */
+    initialTab: Int = 0,
 ) {
+    // 记录当前在看哪一份，好高亮选中的按钮
+    var tab by remember(initialTab) { mutableStateOf(initialTab) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("运行日志", fontWeight = FontWeight.SemiBold) },
         text = {
-            Column {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onLoadLauncher, enabled = !busy) { Text("启动器日志") }
-                    OutlinedButton(onClick = onLoadGame, enabled = !busy) { Text("游戏日志") }
+            Column(Modifier.fillMaxWidth()) {
+                // 三个按钮等宽平分整行。以前是按内容宽度排在一行，
+                // 窄屏上「崩溃诊断」被挤得一个字一行，看着像个竖条。
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    LogTabButton("启动器日志", selected = tab == 0, enabled = !busy, modifier = Modifier.weight(1f)) {
+                        tab = 0
+                        onLoadLauncher()
+                    }
+                    LogTabButton("游戏日志", selected = tab == 1, enabled = !busy, modifier = Modifier.weight(1f)) {
+                        tab = 1
+                        onLoadGame()
+                    }
+                    LogTabButton("崩溃诊断", selected = tab == 2, enabled = !busy, modifier = Modifier.weight(1f)) {
+                        tab = 2
+                        onLoadCrash()
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
+                    // 给一个足够高的阅读区：以前只有 max、没有 min，内容少时框会塌成一条
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 460.dp),
                 ) {
-                    Box(Modifier.padding(8.dp)) {
-                        if (busy) {
-                            Text("读取中…", style = MaterialTheme.typography.bodySmall)
-                        } else if (text.isNullOrEmpty()) {
-                            Text(
-                                "选上面两个按钮之一。排查进不去游戏时，看「游戏日志」里有没有 " +
-                                    "nx: the APK carries 0 files of the data 和 nx: started true。",
+                    Box(Modifier.padding(8.dp).fillMaxWidth()) {
+                        when {
+                            busy -> Text("读取中…", style = MaterialTheme.typography.bodySmall)
+                            text.isNullOrEmpty() -> Text(
+                                "闪退时点「崩溃诊断」：会整理本次启用的 MOD、加载顺序、冲突、" +
+                                    "FATAL/native 崩溃堆栈，并对比上次正常退出标出新增或版本变化的 MOD。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                        } else {
-                            Text(
-                                text,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp,
-                                ),
-                                modifier = Modifier.verticalScroll(rememberScrollState()),
-                            )
+                            else -> LogText(text)
                         }
                     }
                 }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
+    )
+}
+
+/** 日志面板顶部那个等宽小按钮，选中态用实心背景标出来 */@Composable
+private fun LogTabButton(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val container = if (selected) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant
+    }
+    Surface(
+        color = container,
+        shape = RoundedCornerShape(8.dp),
+        modifier = modifier.clickable(enabled = enabled, onClick = onClick),
+    ) {
+        Box(
+            Modifier.padding(vertical = 8.dp, horizontal = 4.dp).fillMaxWidth(),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                color = if (enabled) {
+                    if (selected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                },
+            )
+        }
+    }
+}
+
+/**
+ * 日志正文。等宽小字、可上下滚。
+ *
+ * 崩溃诊断里有很长的堆栈行和文件路径，这里让它横向也能滑（而不是硬换行把一行折成七八行），
+ * 但默认仍按宽度换行——窄屏上大部分内容才看得见。
+ */
+@Composable
+private fun LogText(text: String) {
+    val hScroll = rememberScrollState()
+    val vScroll = rememberScrollState()
+    Text(
+        text,
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp,
+            lineHeight = 14.sp,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(hScroll)
+            .verticalScroll(vScroll),
     )
 }

@@ -31,9 +31,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -64,6 +67,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -73,6 +77,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -99,6 +104,8 @@ fun WorkshopScreen(
     onSetCollection: (String?) -> Unit,
     onLoadMore: () -> Unit,
     onOnlineSearch: () -> Unit,
+    onSubmitQuery: () -> Unit,
+    onClearQuery: () -> Unit,
     onResetSource: () -> Unit,
     onDownload: () -> Unit,
     onCloseDetail: () -> Unit,
@@ -122,8 +129,22 @@ fun WorkshopScreen(
     downloadGroup: String? = null,
     onSetDownloadGroup: (String?) -> Unit = {},
     onCreateGroup: (String) -> Boolean = { false },
+    initialScrollIndex: Int = 0,
+    initialScrollOffset: Int = 0,
+    onSaveScroll: (Int, Int) -> Unit = { _, _ -> },
 ) {
     var keyDraft by remember { mutableStateOf(state.apiKey) }
+    // 放在详情切换之外，返回列表时不丢滚动位置
+    val browseListState = rememberLazyListState(initialScrollIndex, initialScrollOffset)
+
+    androidx.compose.runtime.DisposableEffect(browseListState) {
+        onDispose {
+            onSaveScroll(
+                browseListState.firstVisibleItemIndex,
+                browseListState.firstVisibleItemScrollOffset,
+            )
+        }
+    }
 
     LaunchedEffect(state.showSettings) {
         if (state.showSettings) keyDraft = state.apiKey
@@ -174,6 +195,7 @@ fun WorkshopScreen(
             } else {
                 BrowsePane(
                     state = state,
+                    listState = browseListState,
                     onQueryChange = onQueryChange,
                     onOpen = onOpen,
                     onLookup = onLookup,
@@ -183,6 +205,8 @@ fun WorkshopScreen(
                     onSetCollection = onSetCollection,
                     onLoadMore = onLoadMore,
                     onOnlineSearch = onOnlineSearch,
+                    onSubmitQuery = onSubmitQuery,
+                    onClearQuery = onClearQuery,
                     onResetSource = onResetSource,
                     onShowLogin = onShowLogin,
                     onMySubs = onMySubs,
@@ -203,7 +227,7 @@ fun WorkshopScreen(
             text = {
                 Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                     Text(
-                        "填了就能搜索整个工坊（8000+ 个 mod）。不填也能用——内置了 670 个热门条目，支持本地搜索。",
+                        "搜索不需要 Key：填不填都能搜整个工坊。填了只是多一条备用链路（Web API 直连）。",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Spacer(Modifier.height(10.dp))
@@ -317,6 +341,7 @@ fun WorkshopScreen(
 @Composable
 private fun BrowsePane(
     state: AppViewModel.WorkshopState,
+    listState: androidx.compose.foundation.lazy.LazyListState,
     onQueryChange: (String) -> Unit,
     onOpen: (WorkshopCatalog.Entry) -> Unit,
     onLookup: () -> Unit,
@@ -326,6 +351,8 @@ private fun BrowsePane(
     onSetCollection: (String?) -> Unit,
     onLoadMore: () -> Unit,
     onOnlineSearch: () -> Unit,
+    onSubmitQuery: () -> Unit,
+    onClearQuery: () -> Unit,
     onResetSource: () -> Unit,
     onShowLogin: () -> Unit,
     onMySubs: () -> Unit,
@@ -335,16 +362,20 @@ private fun BrowsePane(
     onCheckUpdates: () -> Unit,
     onUpdateAll: () -> Unit,
 ) {
-    val listState = rememberLazyListState()
-
-    // 滚到底附近自动加载：内置目录是「多显示 36 个」，联网结果要去问下一页
-    LaunchedEffect(listState, state.visible, state.total, state.onlineTotal, state.results.size) {
+    // 滚到底附近才自动翻页。
+    // - 打字只改 queryDraft，不动 results，不会连锁触发请求；
+    // - 这里只以「可见项下标变化」为准（也就是用户真的滚了），
+    //   不要把 results.size 当 key，否则每加载一页效果就重启一次，会自己连翻到底。
+    val latestState = rememberUpdatedState(state)
+    LaunchedEffect(listState) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
             .distinctUntilChanged()
             .collect { last ->
-                val loaded = state.results.size
-                val moreOnline = state.onlineSource && loaded < state.onlineTotal
-                val moreLocal = !state.onlineSource && state.visible < state.total
+                val s = latestState.value
+                if (s.loadingList || s.onlineLoadingMore) return@collect
+                val loaded = s.results.size
+                val moreOnline = s.onlineSource && s.visible >= loaded && loaded < s.onlineTotal
+                val moreLocal = !s.onlineSource && s.visible < s.total
                 if (last >= loaded - 3 && (moreOnline || moreLocal)) onLoadMore()
             }
     }
@@ -357,17 +388,31 @@ private fun BrowsePane(
     ) {
         item {
             OutlinedTextField(
-                value = state.query,
+                value = state.queryDraft,
                 onValueChange = onQueryChange,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 leadingIcon = { Icon(Icons.Filled.Search, null) },
                 placeholder = { Text("搜标题 / 标签，或粘贴工坊链接") },
+                // 打字阶段只改草稿，不联网；按键盘「搜索」键才提交
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSubmitQuery() }),
                 trailingIcon = {
-                    // 只有看起来像 ID / 链接时才给「打开」，避免搜关键词时误触
-                    if (WorkshopRepo.parseId(state.query) != null) {
-                        TextButton(onClick = onLookup, enabled = !state.looking) {
-                            Text(if (state.looking) "…" else "打开")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (state.queryDraft.isNotEmpty()) {
+                            IconButton(onClick = onClearQuery) {
+                                Icon(Icons.Filled.Close, contentDescription = "清空")
+                            }
+                        }
+                        // 看着像 ID / 链接才给「打开」，避免搜关键词时误触
+                        if (WorkshopRepo.parseId(state.queryDraft) != null) {
+                            TextButton(onClick = onLookup, enabled = !state.looking) {
+                                Text(if (state.looking) "…" else "打开")
+                            }
+                        } else {
+                            TextButton(onClick = onSubmitQuery, enabled = !state.loadingList) {
+                                Text("搜索")
+                            }
                         }
                     }
                 },
@@ -458,13 +503,10 @@ private fun BrowsePane(
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
                 }
+                // 匿名也能搜（CM / 网页兜底），所以这里不再挂「需登录」
                 TextButton(onClick = onOnlineSearch, enabled = !state.loadingList) {
                     Text(
-                        when {
-                            state.loggedIn -> "搜索整个工坊"
-                            state.apiKey.isBlank() -> "联网搜（需登录）"
-                            else -> "联网搜索"
-                        },
+                        if (state.loadingList) "搜索中…" else "搜索整个工坊",
                         style = MaterialTheme.typography.labelMedium,
                     )
                 }
@@ -498,7 +540,13 @@ private fun BrowsePane(
             ModCard(entry = entry, installedAt = state.installed[entry.id], onClick = { onOpen(entry) })
         }
 
-        if (state.onlineSource && state.results.size < state.onlineTotal) {
+        if (state.onlineSource && state.visible < state.results.size) {
+            item {
+                TextButton(onClick = onLoadMore, modifier = Modifier.fillMaxWidth()) {
+                    Text("再显示 36 个（还有 ${state.results.size - state.visible}）")
+                }
+            }
+        } else if (state.onlineSource && state.results.size < state.onlineTotal) {
             item {
                 if (state.onlineLoadingMore || state.loadingList) {
                     Row(
@@ -524,8 +572,8 @@ private fun BrowsePane(
         if (state.total == 0 && state.error == null) {
             item {
                 Text(
-                    if (!state.loggedIn && state.apiKey.isBlank())
-                        "工坊内容来自 Steam，需要先登录 Steam（右上角「登录」）——登录后这里会显示热门 mod，也能直接搜。"
+                    if (state.query.isBlank() && !state.onlineSource)
+                        "工坊是空的：点上面的「搜索整个工坊」拉热门 mod，或者在输入框里打字后点「搜索」（匿名也能搜）。"
                     else "没有匹配的条目。换个词，或者点上面的排序重新加载。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

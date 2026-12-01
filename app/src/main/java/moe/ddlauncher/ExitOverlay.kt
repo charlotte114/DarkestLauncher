@@ -206,6 +206,7 @@ class ExitOverlayService : Service() {
         bubble = null
 
         val pids = gamePids()
+        CrashLog.markCleanExit(this)
         DdLog.i(this, "game", "exit overlay: kill :nx pids=$pids")
         pids.forEach { pid -> runCatching { android.os.Process.killProcess(pid) } }
 

@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -23,7 +24,10 @@ import kotlinx.coroutines.withTimeout
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val LAUNCHER_VERSION = "1.3"
+        const val LAUNCHER_VERSION = "1.4"
+
+        /** 用户点过「忽略这个版本」的那个版本号 */
+        private const val KEY_SKIP_UPDATE = "skip_update_version"
 
         /**
          * 搜索硬超时。正常网络 1~3 秒就出结果；这个上限只兜「CM 两次重连 + 网页兜底」的
@@ -45,6 +49,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         /** 已导入数据包对应的游戏版本（2.2.1 / 2.2.2 …）；读不出来就是 null */
         val gameVersion: String? = null,
         val launcherUpdate: LauncherUpdate.Status = LauncherUpdate.Status(),
+        /**
+         * 启动时自动检查到的、值得弹窗提示的新版本。
+         * 已经「忽略这个版本」或者当前就是最新时保持 null，界面就不会弹。
+         */
+        val updatePrompt: LauncherUpdate.Release? = null,
+        /** 用户点过「忽略这个版本」的版本号（空 = 没忽略）；设置页可撤销 */
+        val skipUpdateVersion: String = "",
         /** 工坊更新检查：mod 目录名 → 工坊最新 time_updated */
         val updates: Map<String, Long> = emptyMap(),
         val updateBusy: Boolean = false,
@@ -55,13 +66,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val saveBusy: Boolean = false,
         /** 导出存档的结果，显示在存档面板里 */
         val saveNote: String? = null,
+        /** 清理下载缓存的结果，显示在设置页那张卡里 */
+        val cacheNote: String? = null,
+        val cacheBusy: Boolean = false,
         /** 看日志用的文本，非空就弹日志框 */
         val logText: String? = null,
         val logBusy: Boolean = false,
+        /** logText 是哪一份日志：launcher / game / crash（决定日志面板默认选中哪栏） */
+        val logSource: String = "launcher",
         /** 自定义分组：组列表 + 归属 + 组内顺序 + 下载目标组 */
         val groups: ModGroups.Snapshot = ModGroups.Snapshot(),
-        /** mod 详情里改分组后，重新按组排好的段落（给 UI 直接用） */
+        /** mod 详情里改分组后，重新按组排好的段落（给 UI 直接用）；按当前存档位排 */
         val sections: List<ModGroups.Section> = emptyList(),
+        /** 存档槽位（游戏里能建几个就有几个），顺序是每个位子各一份 */
+        val saveSlots: List<SaveSlots.Slot> = emptyList(),
+        /** 当前在编辑 / 同步哪个存档位 */
+        val activeSlot: Int = 0,
+        /** 手动「强制同步」正在进行 */
+        val syncRunning: Boolean = false,
+        /** 同步结果，非空就弹对话框 */
+        val syncReport: String? = null,
     )
 
     private val repo = ModRepo()
@@ -119,6 +143,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     groups = groupStore.also { it.invalidate() }.snapshot(),
                 )
             }
+            val slotInfo = withContext(Dispatchers.IO) { SaveSlots.list() }
             _state.update {
                 it.copy(
                     loading = false,
@@ -128,7 +153,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     packSize = fast.size,
                     gameVersion = fast.version,
                     groups = fast.groups,
-                    sections = fast.groups.arrange(fast.mods),
+                    activeSlot = fast.groups.activeSlot,
+                    saveSlots = slotInfo,
+                    sections = fast.groups.arrangeForSlot(fast.mods, fast.groups.activeSlot),
                 )
             }
             DdLog.i(
@@ -151,7 +178,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         ui.copy(
                             mods = patched,
                             conflicts = analysis.conflicts,
-                            sections = ui.groups.arrange(patched),
+                            sections = ui.groups.arrangeForSlot(patched, ui.activeSlot),
                         )
                     }
                     DdLog.i(
@@ -207,50 +234,107 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun versionName(): String = "启动器 $LAUNCHER_VERSION"
 
     fun checkLauncherUpdate() {
+        checkLauncherUpdate(prompt = false)
+    }
+
+    /**
+     * 检查启动器更新。
+     *
+     * [prompt] = true 是启动时那个自动检查：有新版本就设 [Ui.updatePrompt] 让界面弹窗；
+     * 用户点过「忽略这个版本」的版本不再弹（见 [dismissUpdatePrompt]）。
+     * 手动点设置里的「检查更新」走 prompt = false，只更新设置页那一块状态。
+     */
+    fun checkLauncherUpdate(prompt: Boolean) {
         if (_state.value.launcherUpdate.busy) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
-            _state.update {
-                it.copy(
-                    launcherUpdate = LauncherUpdate.Status(
-                        checking = true,
-                        message = "正在检查 GitHub Releases…",
-                    ),
-                )
+            // 启动时静默检查：别把「正在检查」的文案塞进设置页，用户还没打开它
+            if (!prompt) {
+                _state.update {
+                    it.copy(
+                        launcherUpdate = LauncherUpdate.Status(
+                            checking = true,
+                            message = "正在检查 GitHub Releases…",
+                        ),
+                    )
+                }
             }
             val result = withContext(Dispatchers.IO) {
                 runCatching { LauncherUpdate.latest() }
             }
             result.onSuccess { release ->
                 val newer = LauncherUpdate.isNewer(release.version, LAUNCHER_VERSION)
+                val skipped = skippedVersion()
                 _state.update {
                     it.copy(
-                        launcherUpdate = LauncherUpdate.Status(
+                        launcherUpdate = it.launcherUpdate.copy(
+                            checking = false,
                             release = release.takeIf { newer },
                             message = if (newer) {
                                 "发现新版本 ${release.version}"
                             } else {
                                 "当前已是最新版本 $LAUNCHER_VERSION"
                             },
+                            isError = false,
                         ),
+                        updatePrompt = if (newer && prompt && release.version != skipped) release else it.updatePrompt,
                     )
                 }
                 DdLog.i(
                     ctx, "update",
-                    "launcher current=$LAUNCHER_VERSION latest=${release.version} newer=$newer",
+                    "launcher current=$LAUNCHER_VERSION latest=${release.version} newer=$newer " +
+                        "prompt=$prompt skipped=${skipped.ifEmpty { "-" }}",
                 )
             }.onFailure { e ->
-                _state.update {
-                    it.copy(
-                        launcherUpdate = LauncherUpdate.Status(
-                            message = "检查更新失败：${FailText.of(e)}",
-                            isError = true,
-                        ),
-                    )
+                // 启动时的静默检查失败不打扰用户（没网是常态），只落日志
+                if (!prompt) {
+                    _state.update {
+                        it.copy(
+                            launcherUpdate = it.launcherUpdate.copy(
+                                checking = false,
+                                message = "检查更新失败：${FailText.of(e)}",
+                                isError = true,
+                            ),
+                        )
+                    }
                 }
                 DdLog.e(ctx, "update", e)
             }
         }
+    }
+
+    /** 用户关掉更新弹窗（「以后再说」）：这次不装了，下次启动还会提示 */
+    fun dismissUpdatePrompt() {
+        _state.update { it.copy(updatePrompt = null) }
+    }
+
+    /** 用户选了「忽略这个版本」：记下版本号，以后不再为它弹窗 */
+    fun dismissUpdatePromptForever() {
+        val version = _state.value.updatePrompt?.version ?: return
+        settings.edit().putString(KEY_SKIP_UPDATE, version).apply()
+        DdLog.i(getApplication(), "update", "skip version=$version")
+        _state.update { it.copy(updatePrompt = null, skipUpdateVersion = version) }
+    }
+
+    private fun skippedVersion(): String =
+        settings.getString(KEY_SKIP_UPDATE, "").orEmpty().trim()
+
+    /** 设置页显示用：用户之前「忽略」掉的那个版本，空 = 没忽略过 */
+    fun skippedUpdateVersion(): String = skippedVersion()
+
+    /** 取消「忽略这个版本」，下次启动重新提示 */
+    fun clearSkippedUpdateVersion() {
+        settings.edit().remove(KEY_SKIP_UPDATE).apply()
+        DdLog.i(getApplication(), "update", "clear skipped version")
+        _state.update { it.copy(skipUpdateVersion = "") }
+        note("已取消忽略，下次启动会重新提示")
+    }
+
+    /** 从弹窗直接下载安装：弹窗留着显示进度，下完（成功或失败）再关掉 */
+    fun installUpdateFromPrompt() {
+        val release = _state.value.updatePrompt ?: return
+        _state.update { it.copy(launcherUpdate = it.launcherUpdate.copy(release = release)) }
+        downloadLauncherUpdate()
     }
 
     fun downloadLauncherUpdate() {
@@ -302,6 +386,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             result.onSuccess { file ->
                 _state.update {
                     it.copy(
+                        // 装上了就没什么可提示的，把启动弹窗收掉，别压在安装器后面
+                        updatePrompt = null,
                         launcherUpdate = it.launcherUpdate.copy(
                             downloading = false,
                             progress = 100,
@@ -332,6 +418,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 DdLog.e(ctx, "update", e)
+                note("更新下载失败：${FailText.of(e)}（设置 → 启动器更新，可看详情或去发布页手动下）")
             }
         }
     }
@@ -447,7 +534,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val mods = ui.mods.map {
                 if (it.id == id) it.copy(customName = alias) else it
             }
-            ui.copy(mods = mods, sections = ui.groups.arrange(mods))
+            ui.copy(mods = mods, sections = ui.groups.arrangeForSlot(mods, ui.activeSlot))
         }
         note("自定义名称 ${mod.originalName} -> ${alias.ifBlank { mod.originalName }}", "mods")
         return true
@@ -458,7 +545,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 分组只影响启动器里的列表，不动 mods 目录结构（游戏只认平铺的 mod 文件夹） */
     private fun syncGroups() {
         val snap = groupStore.snapshot()
-        _state.update { it.copy(groups = snap, sections = snap.arrange(it.mods)) }
+        _state.update {
+            it.copy(
+                groups = snap,
+                activeSlot = snap.activeSlot,
+                sections = snap.arrangeForSlot(it.mods, snap.activeSlot),
+            )
+        }
+    }
+
+    /** 切存档位：列表顺序、拖动排序、同步目标全跟着换 */
+    fun setActiveSlot(slot: Int) {
+        val slots = _state.value.saveSlots
+        if (slots.isNotEmpty() && slots.none { it.index == slot }) return
+        groupStore.setActiveSlot(slot)
+        DdLog.i(getApplication(), "slot", "active=$slot")
+        syncGroups()
     }
 
     fun createGroup(name: String): Boolean {
@@ -487,9 +589,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         syncGroups()
     }
 
-    /** 拖动排序落库：整组的顺序覆盖写 */
+    /**
+     * 拖动排序落库。**只写当前存档位**的顺序：游戏里每个存档各有一份 mod 顺序，
+     * 以前这里写的是全局一份、同步时刷进所有存档，所以三个存档会互相打架。
+     *
+     * [ids] 是这一组拖动后的完整段内顺序。把这一段替换进「当前槽位的整体顺序」里，
+     * 别的段原样保留，这样跨组拖动和段间顺序都不会被冲掉。
+     */
     fun reorderGroup(groupId: String?, ids: List<String>) {
+        val snap = groupStore.snapshot()
+        val sections = snap.arrangeForSlot(_state.value.mods, snap.activeSlot)
+        val isTarget = { s: ModGroups.Section -> (s.group?.id.orEmpty()) == groupId.orEmpty() }
+        val next = ArrayList<String>()
+        for (s in sections) {
+            if (isTarget(s)) next.addAll(ids) else next.addAll(s.mods.map { it.id })
+        }
         groupStore.setOrder(groupId, ids)
+        groupStore.setSlotOrder(snap.activeSlot, next)
         syncGroups()
     }
 
@@ -498,10 +614,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         syncGroups()
     }
 
-    /** 单独的加载顺序：只影响写进存档的优先级，不影响列表分组 */
-    fun setLoadOrder(ids: List<String>) {
-        groupStore.setLoadOrder(ids)
-        syncGroups()
+    /**
+     * 手动强制同步：把启动器里「哪些 mod 开着 + 它们的顺序」重新写进**当前存档位**。
+     *
+     * 和启动前那次自动同步走同一条路（[ModOrderSync.sync]），区别是：
+     * 先重新扫盘拿最新的 project.xml / project.xml.off 状态，再把结果原样报给用户，
+     * 所以游戏里没勾上 / 顺序不对时，点一下就能对齐，不用靠猜。
+     * 游戏里每个存档的 mod 顺序是各一份的，这里只同步 UI 上选中的那个位子。
+     */
+    fun forceSyncMods() {
+        if (_state.value.syncRunning) return
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            _state.update { it.copy(syncRunning = true) }
+            val report = withContext(Dispatchers.IO) {
+                runCatching {
+                    val aliases = aliasStore.load()
+                    val mods = repo.scan().map { mod ->
+                        aliases[mod.id]?.let { mod.copy(customName = it) } ?: mod
+                    }
+                    groupStore.invalidate()
+                    val snap = groupStore.snapshot()
+                    val slot = snap.activeSlot
+                    // 当前存档位下的列表顺序（段间按分组，段内按这个位子排过的顺序）
+                    val ordered = snap.arrangeForSlot(mods, slot).flatMap { it.mods }
+                    _state.update {
+                        it.copy(
+                            mods = mods, groups = snap, activeSlot = slot,
+                            saveSlots = SaveSlots.list(),
+                            sections = snap.arrangeForSlot(mods, slot),
+                        )
+                    }
+                    if (ordered.isEmpty()) return@runCatching "没有 Mod 可以同步"
+                    val r = ModOrderSync.sync(ordered, slot)
+                    DdLog.i(ctx, "modorder", "manual slot=$slot: ${r.summary}")
+                    r.notes.forEach { DdLog.i(ctx, "modorder", it) }
+                    val names = ordered.filter { it.enabled }
+                        .map { m -> m.title.trim().ifBlank { m.dir.name } }
+                    buildString {
+                        append(r.summary)
+                        append("\n\n写入存档 ${slot + 1} 的顺序：")
+                        append(if (names.isEmpty()) "（全部关闭）" else names.joinToString(" > "))
+                        append("\n\n其它存档位不受影响：每个存档各有一份 mod 顺序，切到那个位子再排。")
+                    }
+                }.getOrElse { "同步失败：${it.message ?: it.javaClass.simpleName}" }
+            }
+            _state.update { it.copy(syncRunning = false, syncReport = report) }
+        }
+    }
+
+    fun dismissSyncReport() {
+        _state.update { it.copy(syncReport = null) }
     }
 
     fun moveGroup(from: Int, to: Int) {
@@ -719,7 +882,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     else f.readLines().takeLast(2000).joinToString("\n")
                 }.getOrElse { "读日志失败：${it.message}" }
             }
-            _state.update { it.copy(logBusy = false, logText = text) }
+            _state.update { it.copy(logBusy = false, logText = text, logSource = "launcher") }
         }
     }
 
@@ -745,7 +908,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     else lines.takeLast(1500).joinToString("\n")
                 }.getOrElse { "读系统日志失败：${it.message}" }
             }
-            _state.update { it.copy(logBusy = false, logText = text) }
+            _state.update { it.copy(logBusy = false, logText = text, logSource = "game") }
+        }
+    }
+
+    /** 抓本次游戏会话的崩溃诊断；即使游戏已经退出，也会从 crash buffer 找回堆栈。 */
+    fun loadCrashLog() {
+        viewModelScope.launch {
+            _state.update { it.copy(logBusy = true, logText = "") }
+            val text = withContext(Dispatchers.IO) {
+                runCatching { CrashLog.reportNow(getApplication()) }
+                    .getOrElse { "生成崩溃诊断失败：${it.message ?: it.javaClass.simpleName}" }
+            }
+            _state.update { it.copy(logBusy = false, logText = text, logSource = "crash") }
+        }
+    }
+
+    /**
+     * 游戏退出、启动器回到前台时调用。若上次启动没有正常结束且系统日志里有崩溃标记，
+     * 自动生成报告并放进日志面板；普通返回桌面/划掉进程不会误报。
+     */
+    private var crashCheckJob: kotlinx.coroutines.Job? = null
+
+    fun checkGameCrash() {
+        crashCheckJob?.cancel()
+        crashCheckJob = viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            var result = withContext(Dispatchers.IO) { CrashLog.checkPending(ctx) }
+            if (result.retryAfterMs > 0) {
+                delay(result.retryAfterMs + 300)
+                result = withContext(Dispatchers.IO) { CrashLog.checkPending(ctx) }
+            }
+            if (result.hasCrash && result.report != null) {
+                _state.update { it.copy(logText = result.report, logBusy = false, logSource = "crash") }
+                note(
+                    "检测到游戏异常退出，已生成崩溃诊断；" +
+                        "设置 → 运行日志 → 崩溃诊断可查看",
+                    "crash",
+                )
+            }
         }
     }
 
@@ -757,6 +958,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.IO) {
                 val ctx = getApplication<Application>()
                 DdLog.clear(ctx)
+                CrashLog.clear(ctx)
                 runCatching { java.io.File(DdLog.path(ctx) + ".old").delete() }
             }
             _state.update { it.copy(logText = null) }
@@ -820,6 +1022,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------- 工坊 ----------------
 
     data class WorkshopState(
+        /** 输入框里的字。打字只改它，不动列表、不联网 */
+        val queryDraft: String = "",
+        /** 已提交的搜索词：只有点「搜索」/回车 才会从 queryDraft 落到这里 */
         val query: String = "",
         /** 当前列表（已按 query/tag/sort 过滤好） */
         val results: List<WorkshopCatalog.Entry> = emptyList(),
@@ -874,6 +1079,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _ws = MutableStateFlow(WorkshopState())
     val ws: StateFlow<WorkshopState> = _ws.asStateFlow()
+
+    /** 工坊列表的滚动位置。进详情、去设置再返回时不跳回顶部。 */
+    var wsListIndex = 0
+    var wsListOffset = 0
 
     private val prefs get() = getApplication<Application>().getSharedPreferences("workshop", 0)
     private val settings get() = getApplication<Application>().getSharedPreferences("settings", 0)
@@ -1122,9 +1331,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 输入框打字：只更新草稿。
+     *
+     * 这里以前每敲一个字就 `recompute()`，而 `recompute()` 会改 `results.size` /
+     * `visible`，工坊页那个「滚到底自动翻页」的 LaunchedEffect 就被连锁唤醒，
+     * 于是打一个字母就发一次联网请求 —— 用户看到的就是「自己拼字自己搜」。
+     * 现在打字只落草稿，真正搜索由 [wsSubmitQuery]（搜索按钮 / 键盘回车）触发。
+     */
     fun wsSetQuery(text: String) {
-        _ws.update { it.copy(query = text, error = null) }
-        recompute()
+        _ws.update { it.copy(queryDraft = text, error = null) }
+    }
+
+    /** 提交搜索：把草稿落成正式搜索词，然后拉第一页 */
+    fun wsSubmitQuery() {
+        val text = _ws.value.queryDraft
+        if (text == _ws.value.query && _ws.value.loadingList) return
+        _ws.update {
+            it.copy(query = text, queryDraft = text, onlinePage = 0, showSubs = false)
+        }
+        wsSearchOnline(append = false)
+    }
+
+    /** 清空输入框：草稿和已提交的词一起清，列表回到浏览态 */
+    fun wsClearQuery() {
+        _ws.update { it.copy(queryDraft = "", query = "") }
+    }
+
+    /** 输入框里是工坊 ID / 链接时点「打开」：清掉草稿，避免链接被当成搜索词 */
+    private fun consumeDraftQuery() {
+        _ws.update { it.copy(queryDraft = "", query = "") }
     }
 
     fun wsSetSort(sort: WorkshopCatalog.Sort) {
@@ -1144,14 +1380,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun wsLoadMore() {
         val s = _ws.value
-        // 联网结果：本地只有已拉到的那几页，滚到底就该去问下一页，而不是把 visible 加大
+        // 联网结果：本地只有已拉到的那几页。先把已加载的显示完，显示完了才去问下一页，
+        // 否则「打字 -> 列表变化 -> 滚到底判定」会连锁触发一串没人要的请求。
         if (s.onlineSource) {
-            val loaded = s.results.size
-            if (s.visible >= loaded && loaded < s.onlineTotal && !s.loadingList && !s.onlineLoadingMore) {
-                _ws.update { it.copy(onlineLoadingMore = true) }
-                wsSearchOnline(append = true)
+            when {
+                s.visible < s.results.size -> _ws.update { it.copy(visible = it.visible + 36) }
+                s.results.size < s.onlineTotal && !s.loadingList && !s.onlineLoadingMore -> {
+                    _ws.update { it.copy(onlineLoadingMore = true) }
+                    wsSearchOnline(append = true)
+                }
+                else -> Unit
             }
-            _ws.update { it.copy(visible = it.visible + 36) }
             return
         }
         _ws.update { it.copy(visible = it.visible + 36) }
@@ -1160,7 +1399,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 清掉筛选重新拉第一页 */
     fun wsResetSource() {
         _ws.update {
-            it.copy(collection = null, tag = null, query = "", onlinePage = 0)
+            it.copy(collection = null, tag = null, queryDraft = "", query = "", onlinePage = 0)
         }
         wsReload()
     }
@@ -1191,11 +1430,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 先当"合集"试一次（合集能一次带出几十上百个 mod），不是合集再当单条查。
      */
     fun wsLookup() {
-        val id = WorkshopRepo.parseId(_ws.value.query)
+        val id = WorkshopRepo.parseId(_ws.value.queryDraft.ifBlank { _ws.value.query })
         if (id == null) {
             _ws.update { it.copy(error = "认不出工坊 ID，贴链接或纯数字都行", item = null) }
             return
         }
+        consumeDraftQuery()
         viewModelScope.launch {
             _ws.update {
                 it.copy(
@@ -1220,7 +1460,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         looking = false, status = "",
                         collectionEntries = entries,
-                        collection = null, tag = null, query = "",
+                        collection = null, tag = null, query = "", queryDraft = "",
                         onlineSource = false, onlineTotal = 0, onlinePage = 0,
                     )
                 }
@@ -1323,19 +1563,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             res.onSuccess { result ->
                 DdLog.i(ctx, "search", "ok items=${result.items.size} total=${result.total}")
                 val entries = result.items.map { it.toEntry() }
-                val merged = if (append) _ws.value.collectionEntries + entries else entries
+                val merged = if (append) {
+                    (_ws.value.results + entries).distinctBy { e -> e.id }
+                } else {
+                    entries
+                }
+                // 服务端已经按关键词筛过一遍，这里**不能**再用本地目录的「标题/摘要包含」规则
+                // 二次过滤：CM 的相关性看的是全文和标签，本地只看标题+160 字摘要，
+                // 一过滤就会把真结果全吃掉，表现出来就是「搜到了却是空列表」。
                 _ws.update {
                     it.copy(
                         loadingList = false,
                         onlineLoadingMore = false,
-                        collectionEntries = merged.distinctBy { e -> e.id }.toMutableList(),
-                        query = it.query,
+                        collectionEntries = merged.toMutableList(),
                         onlinePage = page,
                         onlineTotal = result.total,
                         onlineSource = true,
+                        results = merged,
+                        visible = merged.size.coerceAtLeast(36),
                     )
                 }
-                recompute(keepVisible = append)
                 if (entries.isEmpty() && !append) {
                     _ws.update { it.copy(error = "没有匹配的 mod") }
                 }
@@ -1362,7 +1609,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** adb 调试：直接跑一次联网搜索并把结果写进日志 */
     fun debugSearch(text: String, queryType: Int? = null) {
         val ctx = getApplication<Application>()
-        _ws.update { it.copy(query = text) }
+        _ws.update { it.copy(queryDraft = text, query = text) }
         viewModelScope.launch {
             val account = SteamAuth.load(ctx)
             val key = _ws.value.apiKey.trim()
@@ -1431,6 +1678,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 打开设置页时轻量同步一次（只读本地，不联网、不拉列表） */
     fun settingsInit() {
         steamInit()
+        _state.update { it.copy(skipUpdateVersion = skippedVersion(), cacheNote = null) }
         _ws.update {
             it.copy(
                 chunkConcurrency = chunkConcurrency(),
@@ -1439,21 +1687,50 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 清掉 cacheDir/workshop 里解压出来的临时文件；已经装进 mods 的不动 */
+    /** 清掉 cacheDir 下下载相关的临时文件；已经装进 mods 的不动 */
     fun clearWorkshopCache() {
+        if (_state.value.cacheBusy) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
-            val freed = withContext(Dispatchers.IO) {
-                val dir = File(ctx.cacheDir, "workshop")
-                val size = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-                dir.deleteRecursively()
-                size
+            _state.update { it.copy(cacheBusy = true, cacheNote = "正在清理…") }
+            val report = withContext(Dispatchers.IO) {
+                runCatching {
+                    // workshop/ = 工坊 mod 的 chunk 缓存，updates/ = 启动器更新的 APK，
+                    // import-*.zip = 导入时解出来的临时包
+                    val targets = listOf(
+                        File(ctx.cacheDir, "workshop"),
+                        File(ctx.cacheDir, "updates"),
+                    )
+                    var freed = 0L
+                    var files = 0
+                    for (dir in targets) {
+                        if (!dir.exists()) continue
+                        dir.walkTopDown().forEach { f ->
+                            if (f.isFile) {
+                                freed += f.length()
+                                files++
+                            }
+                        }
+                        dir.deleteRecursively()
+                    }
+                    ctx.cacheDir.listFiles().orEmpty()
+                        .filter { it.isFile && it.name.startsWith("import-") }
+                        .forEach { f ->
+                            freed += f.length()
+                            files++
+                            f.delete()
+                        }
+                    freed to files
+                }
             }
-            DdLog.i(ctx, "cache", "cleared $freed")
-            note(
-                if (freed > 0) "已清理 ${repo.humanSize(freed)} 下载缓存"
-                else "没有可清理的下载缓存"
-            )
+            val (freed, files) = report.getOrElse { -1L to 0 }
+            val text = when {
+                freed < 0 -> "清理失败：${report.exceptionOrNull()?.message ?: "未知原因"}"
+                files == 0 -> "没有可清理的下载缓存（已经是干净的）"
+                else -> "已清理 ${repo.humanSize(freed)} 下载缓存（$files 个文件）"
+            }
+            DdLog.i(ctx, "cache", "clear: $text")
+            _state.update { it.copy(cacheBusy = false, cacheNote = text) }
         }
     }
 
@@ -1657,7 +1934,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         // 订阅列表当成数据源，不然列表还停在 670 条内置目录上
                         collectionEntries = entries,
                         onlineSource = false, onlineTotal = 0, onlinePage = 0,
-                        query = "",
+                        query = "", queryDraft = "",
                         tag = null,
                         collection = null,
                     )
@@ -1685,7 +1962,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         } else if (s.subscriptions.isNotEmpty()) {
             // 已经拉过一次就直接切显示，别每次都重连 CM（很慢，会 timeout）
             _ws.update {
-                it.copy(showSubs = true, collectionEntries = s.subscriptions, query = "", tag = null, collection = null, error = null)
+                it.copy(
+                    showSubs = true, collectionEntries = s.subscriptions,
+                    query = "", queryDraft = "", tag = null, collection = null, error = null,
+                )
             }
             recompute()
         } else {
@@ -1873,6 +2153,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val introSkipAvailable: Boolean = false,
         val introSkipEnabled: Boolean = false,
         val introSkipPath: String = "",
+        val screenFill: Boolean = true,
+        val screenFillAvailable: Boolean = false,
         val font: GameFont.Status = GameFont.Status(),
         val fontBusy: Boolean = false,
         val fontMessage: String? = null,
@@ -1894,6 +2176,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val backups = withContext(Dispatchers.IO) { GameOptions.listBackups() }
             val intro = withContext(Dispatchers.IO) { IntroSkip.status(ctx) }
             val font = withContext(Dispatchers.IO) { GameFont.status(ctx) }
+            val fill = ScreenFill.enabled(ctx)
+            val fillOk = withContext(Dispatchers.IO) { ScreenFill.available(ctx) }
             _opts.update {
                 it.copy(
                     loading = false,
@@ -1904,6 +2188,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     introSkipAvailable = intro.available,
                     introSkipEnabled = intro.enabled,
                     introSkipPath = intro.path,
+                    screenFill = fill,
+                    screenFillAvailable = fillOk,
                     font = font,
                     error = loaded.error,
                     backups = backups,
@@ -1926,6 +2212,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 optsLoad()
                 _opts.update {
                     it.copy(message = if (enabled) "开屏动画已跳过，下次启动游戏生效" else "开屏动画已恢复")
+                }
+            } else {
+                _opts.update { it.copy(message = err) }
+            }
+        }
+    }
+
+    fun optsSetScreenFill(enabled: Boolean) {
+        if (_opts.value.saving) return
+        viewModelScope.launch {
+            _opts.update { it.copy(saving = true, message = null) }
+            val ctx = getApplication<Application>()
+            val err = withContext(Dispatchers.IO) { ScreenFill.setEnabled(ctx, enabled) }
+            _opts.update { it.copy(saving = false) }
+            if (err == null) {
+                note(if (enabled) "画面已设为铺满屏幕" else "画面已恢复 16:9 居中")
+                optsLoad()
+                _opts.update {
+                    it.copy(
+                        message = if (enabled) {
+                            "已铺满屏幕，下次启动游戏生效（16:9 画面会略微横向拉伸）"
+                        } else {
+                            "已恢复原生 16:9，下次启动游戏生效（两边留黑边）"
+                        },
+                    )
                 }
             } else {
                 _opts.update { it.copy(message = err) }
@@ -2072,6 +2383,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (pid == android.os.Process.myPid()) return@forEach
             runCatching { android.os.Process.killProcess(pid) }
         }
+        CrashLog.markCleanExit(ctx)
         DdLog.i(ctx, "game", "kill :nx pid=$pids")
         note("已结束游戏进程，下次启动会重新读存档和排序")
     }
@@ -2082,18 +2394,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { IntroSkip.applySavedPreference(ctx) }
             .onSuccess { err -> if (err != null) DdLog.i(ctx, "introskip", err) }
             .onFailure { DdLog.e(ctx, "introskip", it) }
-        // 游戏里的 mod 优先级是每个存档各一份，启动前把启动器里的顺序写进去
+        // 画面铺满/原生 16:9：数据包重导会覆盖引擎，这里每次启动对齐一次
+        runCatching { ScreenFill.applySaved(ctx) }
+            .onFailure { DdLog.e(ctx, "screen", it) }
+        // 游戏里的 mod 优先级是每个存档各一份，启动前把**当前存档位**的顺序写进去
         runCatching {
             // 用磁盘上的 project.xml / project.xml.off 重新扫一遍，避免刚切开关就点启动时用到旧状态
-            val ordered = runBlocking(Dispatchers.IO) {
+            val prepared = runBlocking(Dispatchers.IO) {
                 val mods = repo.scan()
-                groupStore.also { it.invalidate() }.snapshot().loadOrderOf(mods)
+                val snap = groupStore.also { it.invalidate() }.snapshot()
+                val slot = snap.activeSlot
+                // 和主页列表一致：段间按分组，段内按这个存档位排过的顺序
+                snap.arrangeForSlot(mods, slot).flatMap { it.mods } to slot
             }
+            val ordered = prepared.first
+            val slot = prepared.second
+            CrashLog.begin(ctx, ordered, _state.value.conflicts)
             if (ordered.isEmpty()) return@runCatching
-            val r = runBlocking(Dispatchers.IO) { ModOrderSync.sync(ordered) }
+            val r = runBlocking(Dispatchers.IO) { ModOrderSync.sync(ordered, slot) }
             DdLog.i(ctx, "modorder", r.summary)
             r.notes.forEach { DdLog.i(ctx, "modorder", it) }
-            if (r.skipped.isNotEmpty()) DdLog.i(ctx, "modorder", "跳过 ${r.skipped.size} 个存档")
+            if (r.skipped.isNotEmpty()) DdLog.i(ctx, "modorder", "存档 ${slot + 1} 跳过（结构不认识或还没建）")
             DdLog.i(
                 ctx, "modorder",
                 ordered.filter { it.enabled }
