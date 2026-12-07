@@ -658,6 +658,17 @@ object WorkshopRepo {
         }
     }
 
+    /**
+     * 预热 CM 节点目录：拉一次 ISteamDirectory/GetCMListForConnect 缓存进 SteamDirectoryClient
+     * （所有搜索/下载路径共用这份缓存）。App 启动时后台调用，进工坊页就不用干等目录拉取。
+     * 返回耗时 ms；失败抛给调用方自己吞掉。
+     */
+    suspend fun warmCmDirectory(): Long {
+        val started = System.currentTimeMillis()
+        top.apricityx.workshop.steam.protocol.SteamDirectoryClient(client).loadServers()
+        return System.currentTimeMillis() - started
+    }
+
     data class InstallResult(val ok: Boolean, val message: String, val dirName: String? = null)
 
     /**

@@ -79,7 +79,6 @@ fun GameSettingsScreen(
     onRestoreLatest: () -> Unit,
     onDump: () -> Unit,
     onSetIntroSkip: (Boolean) -> Unit,
-    onSetScreenFill: (Boolean) -> Unit,
     onSetFont: (Int) -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -165,12 +164,6 @@ fun GameSettingsScreen(
                 IntroSkipCard(
                     state = state,
                     onToggle = onSetIntroSkip,
-                )
-            }
-            item {
-                ScreenFillCard(
-                    state = state,
-                    onToggle = onSetScreenFill,
                 )
             }
             item {
@@ -354,11 +347,11 @@ private fun IntroSkipCard(
                 Text(
                     when {
                         !state.introSkipAvailable ->
-                            "没找到数据包里的开屏视频，先导入数据包"
+                            "没找到数据包里的开屏时长表，先导入数据包"
                         state.introSkipEnabled ->
-                            "已用 0.5 秒黑屏替换 house_of_ruin / old_road 片头。关闭后恢复原视频。"
+                            "开屏的 logo、动画和开场描述都压到 1 秒内，保留原画面，不换黑屏。关闭后恢复原时长。"
                         else ->
-                            "跳过 house_of_ruin 和 old_road 两段片头，保留正常主菜单和语言。"
+                            "把开屏的 logo、动画和开场描述的等待时间压到 1 秒内，保留原画面，不换黑屏。"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -368,42 +361,6 @@ private fun IntroSkipCard(
             Switch(
                 checked = state.introSkipEnabled,
                 enabled = state.introSkipAvailable && !state.saving,
-                onCheckedChange = onToggle,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ScreenFillCard(
-    state: AppViewModel.Opts,
-    onToggle: (Boolean) -> Unit,
-) {
-    Card {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text("画面铺满屏幕", style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    when {
-                        !state.screenFillAvailable ->
-                            "先导入数据包，才能改引擎的画面适配"
-                        state.screenFill ->
-                            "已铺满整块屏。游戏本身按 16:9 设计，所以画面会横向拉宽约 25%。"
-                        else ->
-                            "原生比例：左右各留一条黑边（引擎固定按 16:9 居中绘制）。"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            Switch(
-                checked = state.screenFill,
-                enabled = state.screenFillAvailable && !state.saving,
                 onCheckedChange = onToggle,
             )
         }

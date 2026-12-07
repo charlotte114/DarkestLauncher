@@ -51,6 +51,7 @@ import kotlinx.coroutines.withContext
 import moe.ddlauncher.About
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.ExitOverlay
+import moe.ddlauncher.GamePadOverlay
 import moe.ddlauncher.WattAccelerator
 import moe.ddlauncher.DdLog
 
@@ -151,16 +152,14 @@ fun SettingsScreen(
                         )
                         HorizontalDivider(Modifier.padding(vertical = 10.dp))
                         SettingActionRow(
-                            title = "悬浮退出钮",
-                            subtitle = if (overlayGranted) {
-                                "已开启 · 游戏内右上角显示退出按钮"
-                            } else {
-                                "游戏里没有退出入口时，用它退出"
-                            },
-                            action = if (overlayGranted) "已开启" else "开启",
-                            enabled = !overlayGranted,
-                            onClick = onOverlayPermission,
+                            title = "返回键退出确认",
+                            subtitle = "游戏里按手机返回键，弹出「退出游戏？」确认框",
+                            action = "已开启",
+                            enabled = false,
+                            onClick = {},
                         )
+                        HorizontalDivider(Modifier.padding(vertical = 10.dp))
+                        GamePadSettings(overlayGranted = overlayGranted)
                     }
                 }
             }
@@ -613,4 +612,83 @@ private fun fmtBytes(n: Long): String = when {
     n < 1024 -> "$n B"
     n < 1024 * 1024 -> "${n / 1024} KB"
     else -> String.format(java.util.Locale.US, "%.1f MB", n / 1048576.0)
+}
+
+/**
+ * 虚拟手柄开关：总开关 + 三个分组（十字键 / ABXY / 肩键摇杆）。
+ *
+ * 手柄键位全部放在游戏画面两侧的黑边里，不挡画面。
+ */
+@Composable
+private fun GamePadSettings(overlayGranted: Boolean) {
+    val ctx = LocalContext.current
+    var on by remember { mutableStateOf(GamePadOverlay.isEnabled(ctx)) }
+    var dpad by remember { mutableStateOf(GamePadOverlay.dpadOn(ctx)) }
+    var face by remember { mutableStateOf(GamePadOverlay.faceOn(ctx)) }
+    var shoulder by remember { mutableStateOf(GamePadOverlay.shoulderOn(ctx)) }
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("虚拟手柄", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    if (on && overlayGranted) {
+                        "已开启 · 十字键在左黑边，ABXY 在右黑边"
+                    } else if (!overlayGranted) {
+                        "需要「显示在其他应用上层」权限"
+                    } else {
+                        "游戏内用虚拟手柄操作，键位放在两侧黑边"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = on,
+                enabled = overlayGranted,
+                onCheckedChange = {
+                    on = it
+                    GamePadOverlay.setEnabled(ctx, it)
+                },
+            )
+        }
+        if (on) {
+            Spacer(Modifier.height(8.dp))
+            GamePadGroupRow("左摇杆", "方向 / 移动（可连续走）", dpad) {
+                dpad = it
+                GamePadOverlay.setDpad(ctx, it)
+            }
+            GamePadGroupRow("ABXY", "确认 / 取消 / 切换面板", face) {
+                face = it
+                GamePadOverlay.setFace(ctx, it)
+            }
+            GamePadGroupRow("肩键与摇杆", "L / R / ZL / ZR / 摇杆按下", shoulder) {
+                shoulder = it
+                GamePadOverlay.setShoulder(ctx, it)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GamePadGroupRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(start = 12.dp, top = 2.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
 }

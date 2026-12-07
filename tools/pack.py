@@ -34,6 +34,9 @@ import zipfile
 from pathlib import Path
 
 # 这些条目来自游戏安装包，launcher 源码里没有
+# 注意：不带 assets/nx/exefs/main（18MB）——游戏会改读手机数据包里的
+# files/nx/exefs/main（NxActivity.data() 分支），包小 18MB，功能一样。
+# 数据包没导的全新手机反正要先导数据包才能玩，所以永远不需要带它。
 RUNTIME = [
     "classes4.dex",
     "lib/arm64-v8a/libc++_shared.so",
@@ -42,7 +45,6 @@ RUNTIME = [
     "lib/arm64-v8a/libddport.so",
     "assets/base_png.txt",
     "assets/layout_keys.txt",
-    "assets/nx/exefs/main",
     "assets/pc_fonts.zip",
     "assets/ui_merge_base.zip",
 ]
@@ -190,7 +192,7 @@ def gradle_build(root: Path, offline: bool):
     run(cmd, cwd=root)
 
 
-def merge(start: Path, src: Path, stage: Path, skip_exefs: bool = False):
+def merge(start: Path, src: Path, stage: Path):
     """把运行时按原样塞进 launcher 产物，顺手去掉旧签名文件"""
     stage.parent.mkdir(parents=True, exist_ok=True)
     if stage.exists():
@@ -199,9 +201,6 @@ def merge(start: Path, src: Path, stage: Path, skip_exefs: bool = False):
     with zipfile.ZipFile(start) as z:
         runtime = []
         for n in RUNTIME:
-            if skip_exefs and n == "assets/nx/exefs/main":
-                info("跳过 assets/nx/exefs/main（改读 files/nx/exefs/main）")
-                continue
             override = repo_root() / "runtime_patch" / n
             if override.is_file():
                 info(f"运行时覆盖 {n} <- runtime_patch/")
@@ -249,11 +248,6 @@ def main():
     ap.add_argument("--from", dest="source", help="运行时来源 apk（默认自动查找）")
     ap.add_argument("--offline", default="true", help="gradle 是否离线，默认 true")
     ap.add_argument("--out", help="输出路径，默认 dist/DD-DarkestLauncher.apk")
-    ap.add_argument(
-        "--no-exefs",
-        action="store_true",
-        help="不把 assets/nx/exefs/main 合进包，让游戏改读 files/nx/exefs/main（包会小 18MB）",
-    )
     args = ap.parse_args()
 
     t0 = time.time()
@@ -278,7 +272,7 @@ def main():
     info(f"运行时来源 {source.name}（{source.stat().st_size / 1048576:.1f} MB）")
 
     info("合并运行时")
-    n = merge(source, src_apk, stage, skip_exefs=args.no_exefs)
+    n = merge(source, src_apk, stage)
     info(f"合入 {n} 个运行时条目")
 
     if aligned.exists():

@@ -94,6 +94,23 @@
                 android:value="in-game exit button" />
         </service>
 
+        <!-- 游戏运行时叠在画面上的虚拟手柄（两侧黑边里） -->
+        <service
+            android:name=".GamePadOverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="in-game virtual gamepad" />
+        </service>
+
+        <!-- 手柄按键注入入口：声明在 :nx 进程，代码跑在游戏进程内 -->
+        <provider
+            android:name=".NxPadProvider"
+            android:authorities="${applicationId}.nxpad"
+            android:exported="false"
+            android:process=":nx" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

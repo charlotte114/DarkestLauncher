@@ -47,6 +47,7 @@ object SaveRepo {
                 "imported" -> "导入的存档"
                 "before-launch" -> "启动前自动备份"
                 "before-update" -> "更新 mod 前自动备份"
+                "before-delete" -> "删除存档前自动备份"
                 else -> reason
             }
     }
@@ -244,6 +245,18 @@ object SaveRepo {
 
     fun delete(snapshot: Snapshot) {
         snapshot.file.delete()
+    }
+
+    /**
+     * 一键清空备份历史：删掉所有旧快照，只留最新一份（它就是当前存档的完整副本）。
+     * 游戏当前存档（files/nx/save）完全不碰。
+     */
+    fun wipeHistory(): Int {
+        val snaps = list()
+        require(snaps.isNotEmpty()) { "还没有备份，没有历史可清" }
+        var n = 0
+        snaps.drop(1).forEach { if (runCatching { it.file.delete() }.getOrDefault(false)) n++ }
+        return n
     }
 
     /** 只留最近 KEEP 份，别把存储塞满 */

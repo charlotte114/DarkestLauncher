@@ -12,6 +12,13 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,6 +48,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -100,6 +108,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.layout.ContentScale
@@ -135,7 +144,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ModsApp(
     state: AppViewModel.Ui,
@@ -145,6 +154,7 @@ fun ModsApp(
     onToggle: (ModInfo, Boolean) -> Unit,
     onRenameMod: (String, String) -> Boolean,
     onDelete: (ModInfo) -> Unit,
+    onDeleteMany: (List<ModInfo>) -> Unit = {},
     onImport: (List<Uri>) -> Unit,
     onImportPack: (Uri) -> Unit,
     onCheckPack: () -> Unit,
@@ -152,17 +162,20 @@ fun ModsApp(
     onOpenSettings: () -> Unit,
     onUpdateMod: (String) -> Unit,
     onToggleAllMods: (Boolean) -> Unit,
+    onPreconvertMod: (String) -> Unit = {},
+    onPreconvertAll: () -> Unit = {},
     onLoadSnapshots: () -> Unit,
     onBackupSaves: () -> Unit,
     onImportSave: (Uri) -> Unit,
     onRestoreSave: (String) -> Unit,
     onDeleteSave: (String) -> Unit,
+    onWipeSnapshots: () -> Unit,
     onExportSave: (String, Uri?) -> Unit,
     exportNote: String?,
-    onLoadLauncherLog: () -> Unit,
-    onLoadGameLog: () -> Unit,
-    onLoadCrashLog: () -> Unit,
-    onCloseLog: () -> Unit,
+    onLoadModsSnapshots: () -> Unit,
+    onBackupMods: () -> Unit,
+    onRestoreModsBackup: (String) -> Unit,
+    onDeleteModsBackup: (String) -> Unit,
     onOpenGameSettings: () -> Unit,
     onCreateGroup: (String) -> Boolean,
     onRenameGroup: (String, String) -> Boolean,
@@ -177,8 +190,10 @@ fun ModsApp(
     var detailId by remember { mutableStateOf<String?>(null) }
     var showGroups by remember { mutableStateOf(false) }
     var showSaves by remember { mutableStateOf(false) }
-    var showLog by remember { mutableStateOf(false) }
+    var showModsBackup by remember { mutableStateOf(false) }
     var pendingExportId by remember { mutableStateOf<String?>(null) }
+    // 多选批量删除：先记下要删的 mod，弹确认框确认后才真删
+    var pendingDeleteIds by remember { mutableStateOf<List<String>?>(null) }
 
     // 游戏版本以导入的数据包为准（从包里的清单读出来的），不再用 APK 的 versionName 冒充
     val launcherVer = state.versionName.ifBlank { "启动器" }
@@ -249,6 +264,14 @@ fun ModsApp(
                     IconButton(onClick = onOpenSettings) {
                         Icon(Icons.Filled.Settings, contentDescription = "设置")
                     }
+                    // 图标分组：工坊/设置是一组，刷新单独隔开
+                    Box(
+                        Modifier
+                            .padding(horizontal = 2.dp)
+                            .width(1.dp)
+                            .height(18.dp)
+                            .background(MaterialTheme.colorScheme.outlineVariant),
+                    )
                     IconButton(onClick = onRefresh) {
                         Icon(Icons.Filled.Refresh, contentDescription = "刷新")
                     }
@@ -288,6 +311,10 @@ fun ModsApp(
                         selected.clear()
                         selecting = false
                         onMoveModsToGroup(ids, gid)
+                    },
+                    onDelete = {
+                        val ids = selected.keys.toList()
+                        if (ids.isNotEmpty()) pendingDeleteIds = ids
                     },
                     onCancel = {
                         selected.clear()
@@ -347,6 +374,8 @@ fun ModsApp(
                         selected.clear()
                         selecting = true
                     },
+                    onPreconvertAll = onPreconvertAll,
+                    preconvertBusy = state.busy != null,
                 )
             }
 
@@ -357,13 +386,29 @@ fun ModsApp(
                         onLoadSnapshots()
                         showSaves = true
                     },
-                    onLog = { showLog = true },
+                    onModsBackup = {
+                        onLoadModsSnapshots()
+                        showModsBackup = true
+                    },
                     onGroups = { showGroups = true },
                 )
             }
 
             if (state.hasAccess && state.mods.isEmpty() && !state.loading) {
-                item { EmptyHint() }
+                item {
+                    EmptyHint(
+                        onImport = {
+                            picker.launch(
+                                arrayOf(
+                                    "application/zip",
+                                    "application/x-zip-compressed",
+                                    "application/octet-stream",
+                                    "*/*",
+                                )
+                            )
+                        },
+                    )
+                }
             }
 
             val sections = state.sections
@@ -373,7 +418,7 @@ fun ModsApp(
             if (state.mods.isNotEmpty()) sections.forEach { section ->
                 val key = section.group?.id.orEmpty()
                 val isOpen = expanded[key] ?: defaultOpen
-                item(key = "hdr:$key") {
+                stickyHeader(key = "hdr:$key") {
                     GroupHeader(
                         title = section.group?.name ?: ModGroups.UNGROUPED,
                         count = section.mods.size,
@@ -393,18 +438,20 @@ fun ModsApp(
                             dragging = draggingId == mod.id,
                             selectionMode = selecting,
                             selected = selected.containsKey(mod.id),
-                            modifier = if (selecting) {
-                                Modifier
-                            } else {
-                                Modifier.modDragToSort(
-                                    modId = mod.id,
-                                    listState = listState,
-                                    scope = dragScope,
-                                    sections = { latestSections.value },
-                                    onReorder = { group, ids -> latestReorder.value(group, ids) },
-                                    onDragState = { on -> draggingId = if (on) mod.id else null },
-                                )
-                            },
+                            modifier = Modifier.animateItem().then(
+                                if (selecting) {
+                                    Modifier
+                                } else {
+                                    Modifier.modDragToSort(
+                                        modId = mod.id,
+                                        listState = listState,
+                                        scope = dragScope,
+                                        sections = { latestSections.value },
+                                        onReorder = { group, ids -> latestReorder.value(group, ids) },
+                                        onDragState = { on -> draggingId = if (on) mod.id else null },
+                                    )
+                                },
+                            ),
                             onToggle = { onToggle(mod, it) },
                             onClick = {
                                 if (selecting) {
@@ -436,6 +483,8 @@ fun ModsApp(
                 detailId = null
                 onDelete(detailMod)
             },
+            onPreconvert = { onPreconvertMod(detailMod.id) },
+            preconverting = state.busy != null,
         )
     }
 
@@ -465,6 +514,7 @@ fun ModsApp(
             },
             onRestore = onRestoreSave,
             onDelete = onDeleteSave,
+            onWipe = onWipeSnapshots,
             onExport = { id ->
                 pendingExportId = id
                 exportPicker.launch(null)
@@ -475,18 +525,38 @@ fun ModsApp(
         )
     }
 
-    if (showLog) {
-        LogDialog(
-            text = state.logText,
-            busy = state.logBusy,
-            onLoadLauncher = onLoadLauncherLog,
-            onLoadGame = onLoadGameLog,
-            onLoadCrash = onLoadCrashLog,
-            // 崩溃自动检测会直接把报告塞进 logText，这时默认应该停在「崩溃诊断」那一栏
-            initialTab = if (state.logSource == "crash") 2 else 0,
-            onDismiss = {
-                showLog = false
-                onCloseLog()
+    if (showModsBackup) {
+        ModsBackupDialog(
+            snapshots = state.modsSnaps,
+            busy = state.modsBackupBusy,
+            onBackup = onBackupMods,
+            onRestore = onRestoreModsBackup,
+            onDelete = onDeleteModsBackup,
+            onDismiss = { showModsBackup = false },
+        )
+    }
+
+    pendingDeleteIds?.let { ids ->
+        val targets = state.mods.filter { ids.contains(it.id) }
+        AlertDialog(
+            onDismissRequest = { pendingDeleteIds = null },
+            title = { Text("删除 ${targets.size} 个 mod？") },
+            text = {
+                Text(
+                    "会删掉这些 mod 的整个文件夹，以及移植层为它们生成的转换备份（.port-nx-original）。不可恢复。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDeleteIds = null
+                    selected.clear()
+                    selecting = false
+                    onDeleteMany(targets)
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteIds = null }) { Text("取消") }
             },
         )
     }
@@ -612,6 +682,17 @@ private fun GameCard(
 
         Spacer(Modifier.height(16.dp))
 
+        // 启动按钮轻微呼吸，视线引导到主操作；数据包没导入时保持静止
+        val pulse = rememberInfiniteTransition(label = "launchPulse")
+        val breath by pulse.animateFloat(
+            initialValue = 1f,
+            targetValue = 1.012f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1600, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "launchScale",
+        )
         Button(
             onClick = onLaunch,
             enabled = packInstalled,
@@ -623,7 +704,14 @@ private fun GameCard(
                 disabledContentColor = Color(0xFF04302C).copy(alpha = 0.55f),
             ),
             contentPadding = PaddingValues(vertical = 13.dp),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    if (packInstalled) {
+                        scaleX = breath
+                        scaleY = breath
+                    }
+                },
         ) {
             Icon(Icons.Filled.PlayArrow, null, Modifier.size(20.dp))
             Spacer(Modifier.width(7.dp))
@@ -708,21 +796,6 @@ private fun SlotPickerRow(
 ) {
     if (slots.isEmpty()) return
     Column {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "存档位",
-                style = MaterialTheme.typography.labelMedium,
-                letterSpacing = 1.2.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                "每个存档的 mod 顺序是分开的",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-        }
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             slots.forEach { slot ->
@@ -757,11 +830,14 @@ private fun SummaryRow(
     onForceSync: () -> Unit,
     syncRunning: Boolean,
     onStartSelecting: () -> Unit,
+    onPreconvertAll: () -> Unit = {},
+    preconvertBusy: Boolean = false,
 ) {
     val enabled = mods.count { it.enabled }
     val allOn = mods.isNotEmpty() && enabled == mods.size
     // sizeBytes < 0 表示后台还没统计完
     val pending = mods.any { it.sizeBytes < 0 }
+    val toConvert = mods.count { it.enabled && !it.prepared }
     val total = mods.sumOf { if (it.sizeBytes > 0) it.sizeBytes else 0L }
 
     Column {
@@ -778,6 +854,19 @@ private fun SummaryRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.weight(1f))
+            if (toConvert > 0) {
+                TextButton(
+                    onClick = onPreconvertAll,
+                    enabled = !preconvertBusy,
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                ) {
+                    Text(
+                        if (preconvertBusy) "转换中…" else "预转换 $toConvert 个",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+            }
             if (mods.isNotEmpty()) {
                 TextButton(
                     onClick = onForceSync,
@@ -848,17 +937,18 @@ private fun StatPill(
 private fun ToolsRow(
     onGame: () -> Unit,
     onSaves: () -> Unit,
-    onLog: () -> Unit,
+    onModsBackup: () -> Unit,
     onGroups: () -> Unit,
 ) {
+    // 运行日志挪到设置页了（那里有启动器/游戏/崩溃诊断三个入口），这里保持一排四个
     Row(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         ToolButton(Icons.Filled.Build, "游戏设置", onGame, Modifier.weight(1f))
         ToolButton(Icons.Filled.DateRange, "存档备份", onSaves, Modifier.weight(1f))
+        ToolButton(Icons.Filled.Done, "Mods备份", onModsBackup, Modifier.weight(1f))
         ToolButton(Icons.Filled.Menu, "分组", onGroups, Modifier.weight(1f))
-        ToolButton(Icons.Filled.List, "运行日志", onLog, Modifier.weight(1f))
     }
 }
 
@@ -1063,6 +1153,8 @@ private fun ModSheet(
     onToggle: (Boolean) -> Unit,
     onRename: (String) -> Boolean,
     onDelete: () -> Unit,
+    onPreconvert: () -> Unit = {},
+    preconverting: Boolean = false,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var confirmDelete by remember { mutableStateOf(false) }
@@ -1171,6 +1263,23 @@ private fun ModSheet(
                 }
             }
 
+            // 预转换：在启动器里先转成手机格式，启动游戏时引擎就不用现场转了
+            if (mod.enabled && !mod.prepared) {
+                Spacer(Modifier.height(14.dp))
+                Button(
+                    onClick = onPreconvert,
+                    enabled = !preconverting,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (preconverting) "正在转换…" else "现在就转换（不用等进游戏）")
+                }
+                Text(
+                    "也可以不转：点「启动游戏」时启动器会自动转换，游戏本身也会兜底",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             Spacer(Modifier.height(18.dp))
             HorizontalDivider()
             Spacer(Modifier.height(16.dp))
@@ -1266,20 +1375,27 @@ private fun RenameModDialog(
                         )
                     },
                 )
+                if (mod.hasCustomName) {
+                    TextButton(
+                        onClick = { onSave("") },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            "恢复原名",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
             TextButton(onClick = { onSave(name) }) { Text("保存") }
         },
         dismissButton = {
-            Row {
-                if (mod.hasCustomName) {
-                    TextButton(onClick = { onSave("") }) {
-                        Text("恢复原名", color = MaterialTheme.colorScheme.error)
-                    }
-                }
-                TextButton(onClick = onDismiss) { Text("取消") }
-            }
+            // 这里只放一个按钮：AlertDialog 会把 confirmButton / dismissButton 排进同一个
+            // FlowRow，塞两个就会在窄屏上挤成两行。「恢复原名」放到上面的输入框下面。
+            TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
 }
@@ -1302,19 +1418,36 @@ private fun InfoLine(label: String, value: String) {
 }
 
 @Composable
-private fun EmptyHint() {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(14.dp),
+private fun EmptyHint(onImport: () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)),
+        shape = RoundedCornerShape(18.dp),
     ) {
-        Column(Modifier.fillMaxWidth().padding(20.dp)) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(
+                Icons.Filled.Add,
+                contentDescription = null,
+                modifier = Modifier.size(34.dp),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(Modifier.height(10.dp))
             Text("还没有 mod", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(6.dp))
             Text(
-                "点右下角「导入 zip」。工坊下载的包直接选就行；解压过的文件夹请先压成 zip。",
+                "从工坊下载，或把 zip 导进来。解压过的文件夹请先压成 zip。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
             )
+            Spacer(Modifier.height(14.dp))
+            Button(onClick = onImport, shape = RoundedCornerShape(50)) {
+                Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("导入 zip")
+            }
         }
     }
 }
@@ -1350,7 +1483,8 @@ private fun GroupHeader(
     onMoveAll: (String?) -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth()) {
+    // 吸顶段头需要不透明底挡住滚过来的列表内容；用页面背景色，观感和普通段头一致，不产生色带
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -1380,11 +1514,18 @@ private fun GroupHeader(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.width(6.dp))
-                Text(
-                    "$count",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                        .padding(horizontal = 7.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        "$count",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
             if (ungrouped && groups.isNotEmpty() && count > 0) {
                 Box {
@@ -1443,7 +1584,7 @@ private fun GroupMenu(
     }
 }
 
-/** 多选模式下贴底的操作条：全选 / 整体移动到某个组 / 取消 */
+/** 多选模式下贴底的操作条：全选 / 整体移动到某个组 / 批量删除 / 取消 */
 @Composable
 private fun SelectionBar(
     count: Int,
@@ -1451,6 +1592,7 @@ private fun SelectionBar(
     groups: List<ModGroup>,
     onSelectAll: () -> Unit,
     onMove: (String?) -> Unit,
+    onDelete: () -> Unit,
     onCancel: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -1492,6 +1634,18 @@ private fun SelectionBar(
                         menu = false
                         onMove(gid)
                     },
+                )
+            }
+            TextButton(
+                onClick = onDelete,
+                enabled = count > 0,
+                contentPadding = PaddingValues(horizontal = 8.dp),
+            ) {
+                Text(
+                    "删除",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (count > 0) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             TextButton(

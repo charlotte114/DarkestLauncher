@@ -15,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import moe.ddlauncher.ui.DDLTheme
 import moe.ddlauncher.ui.GameSettingsScreen
@@ -45,8 +46,24 @@ class MainActivity : ComponentActivity() {
 
                 LaunchedEffect(Unit) { vm.loadWorkshopInstalled() }
 
+                // 启动时后台预热工坊：CM 节点目录 + 登录 token，进工坊页少等几十秒
+                LaunchedEffect(Unit) { vm.warmWorkshop() }
+
                 // 启动时静默查一次启动器更新：有新版本才弹窗，忽略过的版本或没网都不打扰
                 LaunchedEffect(Unit) { vm.checkLauncherUpdate(prompt = true) }
+
+                // 虚拟手柄：开了就常驻一个前台服务，游戏进程出现时自动显示手柄
+                val appCtx = LocalContext.current
+                LaunchedEffect(Unit) {
+                    if (GamePadOverlay.isEnabled(appCtx) && GamePadOverlay.canDraw(appCtx)) {
+                        GamePadOverlay.start(appCtx)
+                    }
+                }
+
+                // 返回键退出确认：常驻，游戏进程起来后自动把返回键接管掉
+                LaunchedEffect(Unit) {
+                    ExitOverlay.start(appCtx)
+                }
 
                 LaunchedEffect(showWorkshop) {
                     if (showWorkshop) {
@@ -75,7 +92,6 @@ class MainActivity : ComponentActivity() {
                         onRestoreLatest = { vm.optsRestoreLatest() },
                         onDump = { vm.optsDump() },
                         onSetIntroSkip = { vm.optsSetIntroSkip(it) },
-                        onSetScreenFill = { vm.optsSetScreenFill(it) },
                         onSetFont = { vm.optsSetFont(it) },
                     )
                 } else if (showSettings) {
@@ -175,6 +191,7 @@ class MainActivity : ComponentActivity() {
                         onToggle = { mod, on -> vm.toggle(mod, on) },
                         onRenameMod = { id, name -> vm.renameMod(id, name) },
                         onDelete = { vm.delete(it) },
+                        onDeleteMany = { vm.deleteMany(it) },
                         onImport = { vm.importZips(it) },
                         onImportPack = { uri -> vm.importDataPack(uri) },
                         onCheckPack = { vm.checkAndImportDataPack() },
@@ -182,17 +199,20 @@ class MainActivity : ComponentActivity() {
                         onOpenSettings = { showSettings = true },
                         onUpdateMod = { vm.updateMod(it) },
                         onToggleAllMods = { vm.setAllMods(it) },
+                        onPreconvertMod = { vm.preconvertMod(it) },
+                        onPreconvertAll = { vm.preconvertAll() },
                         onLoadSnapshots = { vm.loadSnapshots() },
                         onBackupSaves = { vm.backupSaves() },
                         onImportSave = { vm.importSave(it) },
                         onRestoreSave = { vm.restoreSave(it) },
                         onDeleteSave = { vm.deleteSave(it) },
+                        onWipeSnapshots = { vm.wipeSnapshots() },
                         onExportSave = { id, uri -> vm.exportSave(id, uri) },
                         exportNote = state.saveNote,
-                        onLoadLauncherLog = { vm.loadLauncherLog() },
-                        onLoadGameLog = { vm.loadGameLog() },
-                        onLoadCrashLog = { vm.loadCrashLog() },
-                        onCloseLog = { vm.closeLog() },
+                        onLoadModsSnapshots = { vm.loadModsSnapshots() },
+                        onBackupMods = { vm.backupMods() },
+                        onRestoreModsBackup = { vm.restoreModsBackup(it) },
+                        onDeleteModsBackup = { vm.deleteModsBackup(it) },
                         onOpenGameSettings = { showGameSettings = true },
                         onCreateGroup = { vm.createGroup(it) },
                         onRenameGroup = { id, name -> vm.renameGroup(id, name) },
@@ -355,12 +375,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 「显示在其他应用上层」：游戏内悬浮退出钮要用 */
+    /** 「显示在其他应用上层」：游戏内虚拟手柄要用 */
     private fun askForOverlay() {
         if (ExitOverlay.canDraw(this)) {
             android.widget.Toast.makeText(
                 this,
-                "已授权：启动游戏后右上角会出现「退出」钮",
+                "已授权：启动游戏后会出现虚拟手柄",
                 android.widget.Toast.LENGTH_SHORT,
             ).show()
             return

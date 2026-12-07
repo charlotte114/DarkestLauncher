@@ -24,7 +24,7 @@ import kotlinx.coroutines.withTimeout
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val LAUNCHER_VERSION = "1.4"
+        const val LAUNCHER_VERSION = "1.5"
 
         /** 用户点过「忽略这个版本」的那个版本号 */
         private const val KEY_SKIP_UPDATE = "skip_update_version"
@@ -66,6 +66,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val saveBusy: Boolean = false,
         /** 导出存档的结果，显示在存档面板里 */
         val saveNote: String? = null,
+        /** mods 备份快照列表（新的在前） */
+        val modsSnaps: List<ModsBackup.Snapshot> = emptyList(),
+        val modsBackupBusy: Boolean = false,
         /** 清理下载缓存的结果，显示在设置页那张卡里 */
         val cacheNote: String? = null,
         val cacheBusy: Boolean = false,
@@ -423,9 +426,81 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---------- MOD 预转换 ----------
+
+    /**
+     * 在启动器里把 PC 格式 mod 预先转成手机格式（调移植层自己的 NxMods.prepare）。
+     * 成功后列表里那个 mod 的状态从「进游戏时转换」变成「已转换」，点启动时引擎直接跳过转换。
+     */
+    fun preconvertMod(id: String) {
+        val mod = _state.value.mods.firstOrNull { it.id == id } ?: return
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            _state.update { it.copy(busy = "正在转换 ${mod.displayName}…") }
+            val result = withContext(Dispatchers.IO) {
+                ModPreconvert.prepareOne(ctx, mod.dir)
+            }
+            _state.update { it.copy(busy = null) }
+            if (result.ok) {
+                DdLog.i(ctx, "preconvert", "${result.id} ok ${result.ms}ms\n  ${result.notes.joinToString("\n  ")}")
+                note("${mod.displayName} 已转换为手机格式（${result.ms / 1000} 秒）")
+            } else {
+                ModPreconvert.logSummary(ctx, "preconvert", ModPreconvert.Summary(listOf(result), 0, 1, 0, result.ms))
+                note("转换失败：${result.notes.firstOrNull() ?: "未知原因"}（进游戏时会再试一次）")
+            }
+            refresh()
+        }
+    }
+
+    /** 把列表里所有「启用中但未转换」的 mod 依次转一遍（单个失败不中断） */
+    fun preconvertAll() {
+        val pending = _state.value.mods.filter { it.enabled && !it.prepared }
+        if (pending.isEmpty()) {
+            note("没有需要转换的 mod（都转过了）")
+            return
+        }
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            _state.update { it.copy(busy = "正在转换 ${pending.size} 个 mod…") }
+            val summary = withContext(Dispatchers.IO) {
+                ModPreconvert.prepareBatch(
+                    ctx,
+                    targets = pending.map { it.dir },
+                    onProgress = { done, total, name ->
+                        _state.update {
+                            it.copy(busy = "正在转换 ${done + 1}/$total：$name")
+                        }
+                    },
+                )
+            }
+            _state.update { it.copy(busy = null) }
+            ModPreconvert.logSummary(ctx, "preconvert", summary)
+            note("预转换完成：${summary.line()}")
+            refresh()
+        }
+    }
+
+    /**
+     * 启动前自动预转换：把待转清单静默转完再拉起游戏。
+     * 失败不拦启动 —— 引擎启动时会对没指纹的 mod 自己再转一遍，这里失败的大概率游戏也转不动，
+     * 拦下来只会让玩家卡在启动器里。
+     */
+    private suspend fun preconvertBeforeLaunch(ctx: android.content.Context) {
+        val pending = withContext(Dispatchers.IO) {
+            _state.value.mods.filter { it.enabled && !it.prepared }.map { it.dir }
+        }
+        if (pending.isEmpty()) return
+        val summary = withContext(Dispatchers.IO) {
+            ModPreconvert.prepareBatch(ctx, targets = pending)
+        }
+        ModPreconvert.logSummary(ctx, "preconvert", summary)
+        if (summary.failCount > 0) {
+            DdLog.i(ctx, "preconvert", "启动前有 ${summary.failCount} 个转换失败，交给游戏启动时兜底")
+        }
+    }
+
     /** 一键开启 / 关闭全部 mod（改 project.xml 后缀，启动游戏时同步进存档） */
-    fun setAllMods(enabled: Boolean) {
-        val targets = _state.value.mods.filter { it.enabled != enabled }
+    fun setAllMods(enabled: Boolean) {        val targets = _state.value.mods.filter { it.enabled != enabled }
         if (targets.isEmpty()) {
             note(if (enabled) "已经全部开启了" else "已经全部关闭了")
             return
@@ -510,9 +585,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _state.update { it.copy(busy = "正在删除 ${info.displayName}") }
             val ok = withContext(Dispatchers.IO) { repo.delete(info) }
-            if (ok) aliasStore.remove(info.id)
+            if (ok) {
+                aliasStore.remove(info.id)
+                // 工坊安装记录一并清掉，工坊页不再显示「已安装」
+                val key = prefs.all.keys.firstOrNull {
+                    it.startsWith("dir_") && prefs.getString(it, null) == info.dir.name
+                }
+                if (key != null) {
+                    prefs.edit().remove(key.removePrefix("dir_")).remove(key).apply()
+                }
+                loadWorkshopInstalled()
+            }
             _state.update { it.copy(busy = null) }
             note(if (ok) "已删除 ${info.displayName}" else "删除不完整，可能有文件被占用")
+            refresh()
+        }
+    }
+
+    /**
+     * 多选批量删除：一次删掉选中的所有 mod。
+     * 每个 mod 单独走一遍删除流程（目录、转换备份、别名、工坊安装记录），
+     * 中途某个失败不影响其他，最后统一报结果。
+     */
+    fun deleteMany(infos: List<ModInfo>) {
+        if (infos.isEmpty()) return
+        viewModelScope.launch {
+            _state.update { it.copy(busy = "正在删除 ${infos.size} 个 mod…") }
+            var failed = 0
+            for (info in infos) {
+                val ok = withContext(Dispatchers.IO) { repo.delete(info) }
+                if (ok) {
+                    aliasStore.remove(info.id)
+                    val key = prefs.all.keys.firstOrNull {
+                        it.startsWith("dir_") && prefs.getString(it, null) == info.dir.name
+                    }
+                    if (key != null) {
+                        prefs.edit().remove(key.removePrefix("dir_")).remove(key).apply()
+                    }
+                } else {
+                    failed++
+                }
+            }
+            loadWorkshopInstalled()
+            _state.update { it.copy(busy = null) }
+            note(
+                if (failed == 0) "已删除 ${infos.size} 个 mod"
+                else "已删除 ${infos.size - failed} 个，$failed 个删除不完整（可能有文件被占用）"
+            )
             refresh()
         }
     }
@@ -835,6 +954,86 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 一键清空备份历史：删掉旧快照，保留最新一份；游戏当前存档不受影响 */
+    fun wipeSnapshots() {
+        if (_state.value.saveBusy) return
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            _state.update { it.copy(saveBusy = true) }
+            val r = withContext(Dispatchers.IO) { runCatching { SaveRepo.wipeHistory() } }
+            _state.update { it.copy(saveBusy = false) }
+            r.onSuccess { n ->
+                DdLog.i(ctx, "save", "wipe-history ok deleted=$n")
+                loadSnapshots()
+                note(if (n > 0) "已清空历史备份（删了 $n 份，最新一份和当前存档都保留）" else "历史备份已经是空的")
+            }.onFailure {
+                DdLog.e(ctx, "save", it)
+                note("清空失败：${it.message ?: it.javaClass.simpleName}")
+            }
+        }
+    }
+
+    // ---------------- Mods 备份 ----------------
+    // mods 在 media 目录，卸载 App 会被连删（丢过一次 14 个 mod），所以必须能备份到 Documents。
+
+    fun loadModsSnapshots() {
+        viewModelScope.launch {
+            val list = withContext(Dispatchers.IO) {
+                runCatching { ModsBackup.list() }.getOrDefault(emptyList())
+            }
+            _state.update { it.copy(modsSnaps = list) }
+        }
+    }
+
+    fun backupMods() {
+        if (_state.value.modsBackupBusy) return
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            _state.update { it.copy(modsBackupBusy = true) }
+            val r = withContext(Dispatchers.IO) { runCatching { ModsBackup.create() } }
+            _state.update { it.copy(modsBackupBusy = false) }
+            r.onSuccess { s ->
+                DdLog.i(ctx, "modsbackup", "ok ${s.id} ${SaveRepo.sizeText(s.sizeBytes)}")
+                loadModsSnapshots()
+                note("mods 已备份（${SaveRepo.sizeText(s.sizeBytes)}），存在 Documents/DarkestMods")
+            }.onFailure {
+                DdLog.e(ctx, "modsbackup", it)
+                note("备份失败：${it.message ?: it.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** 还原 mods 备份：整目录换入，游戏开着会因文件被占用失败，弹窗里已提醒 */
+    fun restoreModsBackup(id: String) {
+        if (_state.value.modsBackupBusy) return
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val snap = _state.value.modsSnaps.firstOrNull { it.id == id } ?: return@launch
+            _state.update { it.copy(modsBackupBusy = true, busy = "正在还原 mods…") }
+            val r = withContext(Dispatchers.IO) { runCatching { ModsBackup.restore(snap) } }
+            _state.update { it.copy(modsBackupBusy = false, busy = null) }
+            r.onSuccess {
+                DdLog.i(ctx, "modsbackup", "restore ok ${snap.id}")
+                loadModsSnapshots()
+                refresh()
+                note("mods 已还原自 ${snap.timeText} 的备份")
+            }.onFailure {
+                DdLog.e(ctx, "modsbackup", it)
+                note("还原失败：${it.message ?: it.javaClass.simpleName}")
+            }
+        }
+    }
+
+    fun deleteModsBackup(id: String) {
+        if (_state.value.modsBackupBusy) return
+        viewModelScope.launch {
+            val snap = _state.value.modsSnaps.firstOrNull { it.id == id } ?: return@launch
+            withContext(Dispatchers.IO) { runCatching { ModsBackup.delete(snap) } }
+            loadModsSnapshots()
+            note("已删除这个 mods 备份")
+        }
+    }
+
     /**
      * 存档备份/还原自检：写测试文件 → 备份 → 篡改 → 还原 → 校验 → 清理。
      * 只由 adb 入口触发（`-e selftest save`），正常使用永远不会跑到。
@@ -1088,9 +1287,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val settings get() = getApplication<Application>().getSharedPreferences("settings", 0)
 
     fun loadWorkshopInstalled() {
+        val root = Game.modsDir()
         val map = prefs.all.mapNotNull { (k, v) ->
             val id = k.toLongOrNull() ?: return@mapNotNull null
-            id to (v as? Long ?: 0L)
+            val at = v as? Long ?: 0L
+            // 目录已经不在了（在启动器里删的、或外部文件管理器删的）就顺手清掉记录，
+            // 工坊页不再显示「已安装」。没有 dir_ 记录的老条目（0.4.0 之前）没法校验，保持原样。
+            val dirName = prefs.getString("dir_$id", null)
+            if (dirName != null && !File(root, dirName).isDirectory) {
+                prefs.edit().remove(id.toString()).remove("dir_$id").apply()
+                return@mapNotNull null
+            }
+            id to at
         }.toMap()
         _ws.update { it.copy(installed = map) }
     }
@@ -1101,11 +1309,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun installedWorkshopMap(): Map<String, Pair<Long, Long>> {
         val out = LinkedHashMap<String, Pair<Long, Long>>()
+        val root = Game.modsDir()
         val all = prefs.all
         all.forEach { (k, v) ->
             if (!k.startsWith("dir_")) return@forEach
             val id = k.removePrefix("dir_").toLongOrNull() ?: return@forEach
             val name = v as? String ?: return@forEach
+            // 目录已经没了的记录：跳过并清掉，检查更新不再把它们算进来
+            if (!File(root, name).isDirectory) {
+                prefs.edit().remove(id.toString()).remove("dir_$id").apply()
+                return@forEach
+            }
             val installedAt = (all[id.toString()] as? Long) ?: 0L
             out[name] = id to installedAt
         }
@@ -1285,14 +1499,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 进工坊页时调用：解析内置目录（一次），把 key 一起读出来 */
     fun wsInit() {
-        // 只用创意工坊的在线内容，内置那 670 条目录不再参与列表
+        // 只用创意工坊的在线内容，内置那 670 条目录不再参与列表。
+        // 注意：这里**不**自动拉列表——进页就联网（首次连 CM 要 ~64s）又慢又挡路。
+        // 列表空着只显示提示，用户点「搜索整个工坊」/ 打字搜索 / 点「刷新」才联网。
         _ws.update {
             it.copy(
                 apiKey = settings.getString("steam_api_key", "").orEmpty(),
                 chunkConcurrency = chunkConcurrency(),
             )
         }
-        if (_ws.value.results.isEmpty() && !_ws.value.loadingList) wsReload()
     }
 
     /** 重新拉第一页（切排序、切时间窗、或者列表空着的时候用） */
@@ -1745,6 +1960,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * App 启动时后台预热工坊链路：CM 节点目录 + 登录态的 access token。
+     * 失败一律静默（没网/没登录都不打扰），只是让之后进工坊页少等。
+     */
+    fun warmWorkshop() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            val t0 = System.currentTimeMillis()
+            val dirMs = runCatching { WorkshopRepo.warmCmDirectory() }
+                .onFailure { DdLog.i(ctx, "warm", "CM 目录预热失败：${it.message}") }
+                .getOrNull()
+            var tokenOk = false
+            if (SteamAuth.load(ctx) != null) {
+                tokenOk = runCatching { ensureAccessToken() }.isSuccess
+            }
+            DdLog.i(
+                ctx, "warm",
+                "预热完成 dir=${dirMs ?: -1}ms token=$tokenOk total=${System.currentTimeMillis() - t0}ms",
+            )
+        }
+    }
+
     fun steamShowLogin(open: Boolean) {
         if (!open) {
             pendingLogin?.close()
@@ -2021,95 +2258,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun wsDownload() {
-
         val item = _ws.value.item ?: return
         if (_ws.value.downloading) return
+        val ctx0 = getApplication<Application>()
+        DdLog.i(ctx0, "dl", "==== start id=${item.id} title=${item.title} ====")
         wsDownloadJob = viewModelScope.launch {
-            val ctx = getApplication<Application>()
-            val outDir = java.io.File(ctx.cacheDir, "workshop/${item.id}")
-            // 不删缓存：引擎会按 chunk 复用（.chunks/*.chunk），删了就等于每次从零下，
-            // 网络一抖就白费。成功安装后再清，失败/取消留着下次续传。
-            outDir.mkdirs()
-            DdLog.i(ctx, "dl", "==== start id=${item.id} title=${item.title} ====")
-            DdLog.i(ctx, "dl", "cacheDir=$outDir sdk=${Build.VERSION.SDK_INT} chunks=${chunkConcurrency()} loggedIn=${_ws.value.loggedIn}")
             _ws.update {
-                it.copy(
-                    downloading = true, status = "查询元数据", detail = "", progress = null,
-                    error = null,
-                )
+                it.copy(downloading = true, status = "查询元数据", detail = "", progress = null, error = null)
             }
             try {
-                val account = SteamAuth.load(ctx)?.takeIf { _ws.value.loggedIn }?.toSession("DD Launcher")
-                // 进度刷新节流 + 速度采样：每块完成都重组整页太浪费，200ms 一次足够
-                var lastUiAt = 0L
-                var sampleAt = System.currentTimeMillis()
-                var sampleBytes = 0L
-                var speed = 0L
-                WorkshopRepo.download(
-                    item, outDir, account, chunkConcurrency(), SteamIdentity.of(ctx),
-                ).collect { ev ->
-                    when (ev) {
-                        is top.apricityx.workshop.workshop.DownloadEvent.StateChanged ->
-                            _ws.update { it.copy(status = WorkshopRepo.stateLabel(ev.state)) }
-
-                        is top.apricityx.workshop.workshop.DownloadEvent.Progress -> {
-                            val total = ev.totalBytes
-                            val ratio = if (total != null && total > 0) {
-                                (ev.writtenBytes.toFloat() / total).coerceIn(0f, 1f)
-                            } else null
-                            val now = System.currentTimeMillis()
-                            val finished = ev.totalChunks != null && ev.completedChunks == ev.totalChunks
-                            if (finished || now - lastUiAt >= 200) {
-                                lastUiAt = now
-                                val dt = now - sampleAt
-                                if (dt >= 500) {
-                                    speed = ((ev.writtenBytes - sampleBytes) * 1000 / dt).coerceAtLeast(0)
-                                    sampleAt = now
-                                    sampleBytes = ev.writtenBytes
-                                }
-                                _ws.update {
-                                    it.copy(
-                                        progress = ratio,
-                                        detail = buildString {
-                                            append(DataPack.gb(ev.writtenBytes))
-                                            if (total != null && total > 0) append(" / ${DataPack.gb(total)}")
-                                            if (speed > 0) append(" · ${DataPack.gb(speed)}/s")
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        is top.apricityx.workshop.workshop.DownloadEvent.FileCompleted -> Unit
-
-                        // 文件名 / 分块细节只进日志，不往界面上刷（界面上只看进度）
-                        is top.apricityx.workshop.workshop.DownloadEvent.LogAppended ->
-                            DdLog.i(ctx, "dl", ev.line)
-
-                        is top.apricityx.workshop.workshop.DownloadEvent.Completed ->
-                            _ws.update { it.copy(status = "整理文件", detail = "") }
-
-                        is top.apricityx.workshop.workshop.DownloadEvent.Failed ->
-                            throw IllegalStateException(ev.message)
+                val installed = wsDownloadOne(item) { status, ratio, detail ->
+                    _ws.update { st ->
+                        st.copy(
+                            status = status ?: st.status,
+                            progress = ratio ?: st.progress,
+                            detail = detail ?: st.detail,
+                        )
                     }
                 }
-
-                _ws.update { it.copy(status = "安装中") }
-                val prevDir = prefs.getString("dir_${item.id}", null)
-                val installed = withContext(Dispatchers.IO) {
-                    WorkshopRepo.install(ctx, repo, item, outDir, prevDir)
-                }
-                DdLog.i(ctx, "dl", "install ok=${installed.ok} msg=${installed.message}")
-                if (installed.ok) {
-                    prefs.edit()
-                        .putLong(item.id.toString(), item.updated)
-                        .putString("dir_${item.id}", installed.dirName)
-                        .apply()
-                    groupNewInstall(installed.dirName)
-                    loadWorkshopInstalled()
-                }
-                // 装成功才清缓存；装了失败也保留，下次还能复用已下好的 chunk
-                if (installed.ok) outDir.deleteRecursively()
+                loadWorkshopInstalled()
                 _ws.update {
                     it.copy(
                         downloading = false,
@@ -2123,10 +2290,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 refresh()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 // 取消当暂停：不清缓存，下次点下载接着下
-                DdLog.i(ctx, "dl", "cancelled by user（保留缓存，可续传）")
+                DdLog.i(ctx0, "dl", "cancelled by user（保留缓存，可续传）")
                 throw e
             } catch (e: Throwable) {
-                DdLog.e(ctx, "dl", e)
+                DdLog.e(ctx0, "dl", e)
                 // 失败也保留缓存：已完成的 chunk 下次直接复用，不用从头再下
                 _ws.update {
                     it.copy(
@@ -2142,6 +2309,92 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 单个工坊条目的下载 + 安装，[wsDownload]（单个）和 [wsDownloadAll]（批量）共用。
+     * onStage(status, ratio, detail)：null 表示保持现状不动。
+     */
+    private suspend fun wsDownloadOne(
+        item: WorkshopRepo.Item,
+        onStage: (String?, Float?, String?) -> Unit,
+    ): WorkshopRepo.InstallResult {
+        val ctx = getApplication<Application>()
+        val outDir = java.io.File(ctx.cacheDir, "workshop/${item.id}")
+        // 不删缓存：引擎会按 chunk 复用（.chunks/*.chunk），删了就等于每次从零下，
+        // 网络一抖就白费。成功安装后再清，失败/取消留着下次续传。
+        outDir.mkdirs()
+        DdLog.i(ctx, "dl", "cacheDir=$outDir sdk=${Build.VERSION.SDK_INT} chunks=${chunkConcurrency()} loggedIn=${_ws.value.loggedIn}")
+        // 进度刷新节流 + 速度采样：每块完成都重组整页太浪费，200ms 一次足够
+        var lastUiAt = 0L
+        var sampleAt = System.currentTimeMillis()
+        var sampleBytes = 0L
+        var speed = 0L
+        val account = SteamAuth.load(ctx)?.takeIf { _ws.value.loggedIn }?.toSession("DD Launcher")
+        WorkshopRepo.download(
+            item, outDir, account, chunkConcurrency(), SteamIdentity.of(ctx),
+        ).collect { ev ->
+            when (ev) {
+                is top.apricityx.workshop.workshop.DownloadEvent.StateChanged ->
+                    onStage(WorkshopRepo.stateLabel(ev.state), null, null)
+
+                is top.apricityx.workshop.workshop.DownloadEvent.Progress -> {
+                    val total = ev.totalBytes
+                    val ratio = if (total != null && total > 0) {
+                        (ev.writtenBytes.toFloat() / total).coerceIn(0f, 1f)
+                    } else null
+                    val now = System.currentTimeMillis()
+                    val finished = ev.totalChunks != null && ev.completedChunks == ev.totalChunks
+                    if (finished || now - lastUiAt >= 200) {
+                        lastUiAt = now
+                        val dt = now - sampleAt
+                        if (dt >= 500) {
+                            speed = ((ev.writtenBytes - sampleBytes) * 1000 / dt).coerceAtLeast(0)
+                            sampleAt = now
+                            sampleBytes = ev.writtenBytes
+                        }
+                        onStage(
+                            null,
+                            ratio,
+                            buildString {
+                                append(DataPack.gb(ev.writtenBytes))
+                                if (total != null && total > 0) append(" / ${DataPack.gb(total)}")
+                                if (speed > 0) append(" · ${DataPack.gb(speed)}/s")
+                            },
+                        )
+                    }
+                }
+
+                is top.apricityx.workshop.workshop.DownloadEvent.FileCompleted -> Unit
+
+                // 文件名 / 分块细节只进日志，不往界面上刷（界面上只看进度）
+                is top.apricityx.workshop.workshop.DownloadEvent.LogAppended ->
+                    DdLog.i(ctx, "dl", ev.line)
+
+                is top.apricityx.workshop.workshop.DownloadEvent.Completed ->
+                    onStage("整理文件", null, null)
+
+                is top.apricityx.workshop.workshop.DownloadEvent.Failed ->
+                    throw IllegalStateException(ev.message)
+            }
+        }
+
+        onStage("安装中", null, null)
+        val prevDir = prefs.getString("dir_${item.id}", null)
+        val installed = withContext(Dispatchers.IO) {
+            WorkshopRepo.install(ctx, repo, item, outDir, prevDir)
+        }
+        DdLog.i(ctx, "dl", "install ok=${installed.ok} msg=${installed.message}")
+        if (installed.ok) {
+            prefs.edit()
+                .putLong(item.id.toString(), item.updated)
+                .putString("dir_${item.id}", installed.dirName)
+                .apply()
+            groupNewInstall(installed.dirName)
+            // 装成功才清缓存；装失败也保留，下次还能复用已下好的 chunk
+            outDir.deleteRecursively()
+        }
+        return installed
+    }
+
     // ---------------- 游戏内设置（persist.options.json） ----------------
 
     data class Opts(
@@ -2153,8 +2406,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val introSkipAvailable: Boolean = false,
         val introSkipEnabled: Boolean = false,
         val introSkipPath: String = "",
-        val screenFill: Boolean = true,
-        val screenFillAvailable: Boolean = false,
         val font: GameFont.Status = GameFont.Status(),
         val fontBusy: Boolean = false,
         val fontMessage: String? = null,
@@ -2176,8 +2427,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val backups = withContext(Dispatchers.IO) { GameOptions.listBackups() }
             val intro = withContext(Dispatchers.IO) { IntroSkip.status(ctx) }
             val font = withContext(Dispatchers.IO) { GameFont.status(ctx) }
-            val fill = ScreenFill.enabled(ctx)
-            val fillOk = withContext(Dispatchers.IO) { ScreenFill.available(ctx) }
             _opts.update {
                 it.copy(
                     loading = false,
@@ -2188,8 +2437,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     introSkipAvailable = intro.available,
                     introSkipEnabled = intro.enabled,
                     introSkipPath = intro.path,
-                    screenFill = fill,
-                    screenFillAvailable = fillOk,
                     font = font,
                     error = loaded.error,
                     backups = backups,
@@ -2212,31 +2459,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 optsLoad()
                 _opts.update {
                     it.copy(message = if (enabled) "开屏动画已跳过，下次启动游戏生效" else "开屏动画已恢复")
-                }
-            } else {
-                _opts.update { it.copy(message = err) }
-            }
-        }
-    }
-
-    fun optsSetScreenFill(enabled: Boolean) {
-        if (_opts.value.saving) return
-        viewModelScope.launch {
-            _opts.update { it.copy(saving = true, message = null) }
-            val ctx = getApplication<Application>()
-            val err = withContext(Dispatchers.IO) { ScreenFill.setEnabled(ctx, enabled) }
-            _opts.update { it.copy(saving = false) }
-            if (err == null) {
-                note(if (enabled) "画面已设为铺满屏幕" else "画面已恢复 16:9 居中")
-                optsLoad()
-                _opts.update {
-                    it.copy(
-                        message = if (enabled) {
-                            "已铺满屏幕，下次启动游戏生效（16:9 画面会略微横向拉伸）"
-                        } else {
-                            "已恢复原生 16:9，下次启动游戏生效（两边留黑边）"
-                        },
-                    )
                 }
             } else {
                 _opts.update { it.copy(message = err) }
@@ -2333,9 +2555,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 点「启动」：原来的 Toast 提示改写到日志里 */
+    /**
+     * 点「启动」：先做启动前预转换（有 pending 才有这一步），完成后再拉起游戏。
+     * 转换放在协程里跑，UI 显示「正在转换 N/M」；没有待转 mod 时和以前一样直接启动。
+     */
     fun launch() {
-        note(launchGame().ifBlank { "正在启动游戏…" })
+        val ctx = getApplication<Application>()
+        val pending = _state.value.mods.any { it.enabled && !it.prepared }
+        if (!pending || !_state.value.packInstalled) {
+            note(launchGame().ifBlank { "正在启动游戏…" })
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(busy = "启动前转换 mod…") }
+            runCatching { preconvertBeforeLaunch(ctx) }
+                .onFailure { DdLog.e(ctx, "preconvert", it) }
+            _state.update { it.copy(busy = null) }
+            note(launchGame().ifBlank { "正在启动游戏…" })
+        }
     }
 
     /** 调试：把当前存档的 persist.game.json 拷到 files/，方便 adb 拉下来分析结构 */
@@ -2394,9 +2631,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { IntroSkip.applySavedPreference(ctx) }
             .onSuccess { err -> if (err != null) DdLog.i(ctx, "introskip", err) }
             .onFailure { DdLog.e(ctx, "introskip", it) }
-        // 画面铺满/原生 16:9：数据包重导会覆盖引擎，这里每次启动对齐一次
-        runCatching { ScreenFill.applySaved(ctx) }
-            .onFailure { DdLog.e(ctx, "screen", it) }
         // 游戏里的 mod 优先级是每个存档各一份，启动前把**当前存档位**的顺序写进去
         runCatching {
             // 用磁盘上的 project.xml / project.xml.off 重新扫一遍，避免刚切开关就点启动时用到旧状态
@@ -2427,11 +2661,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         return try {
             ctx.startActivity(intent)
-            // 游戏里没有退出入口，叠一个悬浮「退出」钮（没授权就不显示）
-            if (ExitOverlay.canDraw(ctx)) {
-                ExitOverlay.start(ctx)
-            } else {
-                DdLog.i(ctx, "game", "overlay not granted, skip exit bubble")
+            // 返回键退出确认（装在游戏进程里，不需要悬浮权限）
+            ExitOverlay.start(ctx)
+            // 虚拟手柄（两侧黑边里）：设置里开了才起
+            if (GamePadOverlay.isEnabled(ctx) && GamePadOverlay.canDraw(ctx)) {
+                GamePadOverlay.start(ctx)
             }
             // 顺手在后台留一份存档快照（6 小时内已备份过就跳过），mod 把存档搞坏时能退回去
             viewModelScope.launch(Dispatchers.IO) {
@@ -2445,8 +2679,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }.onFailure { DdLog.e(getApplication(), "save", it) }
             }
-            if (ExitOverlay.canDraw(ctx)) "" else
-                "已启动游戏 · 想要游戏内退出钮，先给启动器「显示在其他应用上层」权限"
+            ""
         } catch (t: Throwable) {
             "启动失败：${t.message ?: t.javaClass.simpleName}"
         }

@@ -11,8 +11,9 @@ import java.util.Locale
  * 关键事实（从游戏 dex / 原生库确认）：
  *  - 游戏只在文件夹里存在 project.xml 时才把它当 mod  → 所以「禁用」= 把 project.xml 改名，
  *    这是全量可逆的，不动游戏私有存档，也不需要 root。
- *  - 每次启动游戏都会跑 NxMods.prepareAll()，把 PC 格式 mod 转成手机版并写 .port-switch 指纹，
- *    所以启动器不需要自己转换，只负责「把文件夹放对」。
+ *  - 游戏启动时会跑 NxMods.prepareAll()，把 PC 格式 mod 转成手机版并写 .port-switch 指纹；
+ *    启动器现在也能预转换（ModPreconvert，反射调同一个 prepare），启动前就转好，
+ *    引擎看到指纹直接跳过。
  */
 class ModRepo {
 

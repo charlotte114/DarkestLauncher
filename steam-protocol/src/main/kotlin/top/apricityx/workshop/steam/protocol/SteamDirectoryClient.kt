@@ -1,6 +1,8 @@
 package top.apricityx.workshop.steam.protocol
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -15,42 +17,64 @@ class SteamDirectoryClient(
     private val json: Json = Json { ignoreUnknownKeys = true },
     private val apiBaseUrl: HttpUrl = "https://api.steampowered.com/".toHttpUrl(),
 ) {
-    suspend fun loadServers(cellId: UInt = 0u, maxCount: UInt = 50u): List<CmServer> = withContext(Dispatchers.IO) {
-        val request = Request.Builder()
-            .url(
-                apiBaseUrl.newBuilder()
-                    .addPathSegments("ISteamDirectory/GetCMListForConnect/v1/")
-                    .addQueryParameter("format", "json")
-                    .addQueryParameter("cellid", cellId.toString())
-                    .addQueryParameter("maxcount", maxCount.toString())
-                    .build(),
-            )
-            .build()
+    companion object {
+        /**
+         * CM 节点目录内存缓存。loadServers 原来每个会话都重新拉一遍，而
+         * api.steampowered.com 在部分网络下挑 IP（几个 TLS 握手黑洞），冷启动能卡几十秒。
+         * 缓存 + 启动预热让进工坊的第一次搜索直接拿到节点列表。TTL 10 分钟，过期重新拉。
+         */
+        @Volatile private var cachedServers: List<CmServer>? = null
+        @Volatile private var cachedAt: Long = 0L
+        private val cacheMutex = Mutex()
+        private const val CACHE_TTL_MS = 10 * 60 * 1000L
 
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw SteamProtocolException("Steam directory request failed: ${response.code}")
-            }
-            val payload = response.body?.string().orEmpty()
-            val parsed = json.decodeFromString<CmDirectoryEnvelope>(payload)
-            // The closest region can be completely unreachable on the user's
-            // network. Interleave regions so the bounded connection race does
-            // not fill all its slots with ports on the same blocked hosts.
-            val byRegion = parsed.response.serverList
-                .filter { it.type == "websockets" }
-                .distinctBy { it.endpoint }
-                .groupBy { it.dc.ifBlank { it.endpoint.substringBefore(':') } }
-                .values.map { it.iterator() }
-            buildList {
-                while (byRegion.any { it.hasNext() }) {
-                    byRegion.forEach { region ->
-                        if (region.hasNext()) {
-                            val server = region.next()
-                            add(CmServer(endpoint = server.endpoint, type = server.type))
+        fun cachedServers(maxAgeMs: Long = CACHE_TTL_MS): List<CmServer>? =
+            cachedServers?.takeIf { System.currentTimeMillis() - cachedAt < maxAgeMs }
+    }
+
+    suspend fun loadServers(cellId: UInt = 0u, maxCount: UInt = 50u): List<CmServer> = withContext(Dispatchers.IO) {
+        cachedServers()?.let { return@withContext it }
+        cacheMutex.withLock {
+            cachedServers()?.let { return@withContext it }
+            val request = Request.Builder()
+                .url(
+                    apiBaseUrl.newBuilder()
+                        .addPathSegments("ISteamDirectory/GetCMListForConnect/v1/")
+                        .addQueryParameter("format", "json")
+                        .addQueryParameter("cellid", cellId.toString())
+                        .addQueryParameter("maxcount", maxCount.toString())
+                        .build(),
+                )
+                .build()
+
+            val servers = client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw SteamProtocolException("Steam directory request failed: ${response.code}")
+                }
+                val payload = response.body?.string().orEmpty()
+                val parsed = json.decodeFromString<CmDirectoryEnvelope>(payload)
+                // The closest region can be completely unreachable on the user's
+                // network. Interleave regions so the bounded connection race does
+                // not fill all its slots with ports on the same blocked hosts.
+                val byRegion = parsed.response.serverList
+                    .filter { it.type == "websockets" }
+                    .distinctBy { it.endpoint }
+                    .groupBy { it.dc.ifBlank { it.endpoint.substringBefore(':') } }
+                    .values.map { it.iterator() }
+                buildList {
+                    while (byRegion.any { it.hasNext() }) {
+                        byRegion.forEach { region ->
+                            if (region.hasNext()) {
+                                val server = region.next()
+                                add(CmServer(endpoint = server.endpoint, type = server.type))
+                            }
                         }
                     }
                 }
             }
+            cachedServers = servers
+            cachedAt = System.currentTimeMillis()
+            servers
         }
     }
 

@@ -7,36 +7,28 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
-import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.provider.Settings
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowManager
-import android.widget.TextView
 
 /**
- * 游戏内悬浮退出钮。
+ * 游戏内「手机返回键 = 退出确认」服务。
  *
- * 这个移植版的游戏里没有任何退出入口，只能从最近任务里划掉（大退）。启动器在
- * `launchGame()` 时起一个前台服务，在游戏画面上叠一个小圆钮：
- * 拖动可以挪位置，点一下变「确认?」，2.5 秒内再点一下就 kill 掉 `:nx` 进程。
+ * 之前这里是悬浮退出钮（右上角一个小圆钮），现在改成：
+ * **按手机返回键 → 弹「退出游戏？」对话框**，确认才退出。
  *
- * 需要「显示在其他应用上层」权限（SYSTEM_ALERT_WINDOW），没授权就不显示。
+ * 弹窗必须做在**游戏进程里**（游戏跑在 `:nx`），因为返回键事件只发给游戏自己的 Activity。
+ * 这个服务只负责在游戏进程活着时，把安装请求送进 `:nx`（[NxPad.installBackDialog]）。
+ *
+ * 悬浮退出钮已经删掉——手机上直接按返回键更顺手。
  */
 object ExitOverlay {
 
     fun canDraw(ctx: Context): Boolean =
-        runCatching { Settings.canDrawOverlays(ctx) }.getOrDefault(false)
+        runCatching { android.provider.Settings.canDrawOverlays(ctx) }.getOrDefault(false)
 
     fun start(ctx: Context) {
-        if (!canDraw(ctx)) return
         runCatching {
             val intent = Intent(ctx, ExitOverlayService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -54,41 +46,49 @@ object ExitOverlay {
 
 class ExitOverlayService : Service() {
 
-    private var wm: WindowManager? = null
-    private var bubble: TextView? = null
-    private var params: WindowManager.LayoutParams? = null
     private val handler = Handler(Looper.getMainLooper())
-    private var armed = false
 
-    private val disarm = Runnable {
-        armed = false
-        bubble?.text = "退出"
-    }
+    /** 返回键弹窗是否已装过（游戏重启后要重装）。 */
+    private var backInstalled = false
+    private var lastGamePid = 0
 
     private val watch = object : Runnable {
         override fun run() {
-            if (gamePids().isEmpty()) {
+            val pids = gamePids()
+            if (pids.isEmpty()) {
                 stopSelf()
                 return
             }
-            handler.postDelayed(this, 2000L)
+            val pid = pids.first()
+            // 手机返回键 → 弹窗问要不要退出游戏（装在游戏进程里，游戏重启要重装）
+            if (isForeground(pid) && (!backInstalled || pid != lastGamePid)) {
+                lastGamePid = pid
+                runCatching {
+                    if (NxPad.installBackDialog(this@ExitOverlayService)) backInstalled = true
+                }.onFailure { DdLog.e(this@ExitOverlayService, "exit", it) }
+            }
+            handler.postDelayed(this, 500L)
         }
+    }
+
+    private fun isForeground(pid: Int): Boolean {
+        val am = getSystemService(ActivityManager::class.java) ?: return false
+        return am.runningAppProcesses.orEmpty()
+            .firstOrNull { it.pid == pid }
+            ?.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundSafely()
-        if (bubble == null) showBubble()
         handler.removeCallbacks(watch)
-        handler.postDelayed(watch, 2000L)
+        handler.postDelayed(watch, 500L)
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        bubble?.let { v -> runCatching { wm?.removeView(v) } }
-        bubble = null
         super.onDestroy()
     }
 
@@ -104,119 +104,11 @@ class ExitOverlayService : Service() {
             val notif = Notification.Builder(this, channel)
                 .setSmallIcon(android.R.drawable.ic_menu_close_clear_cancel)
                 .setContentTitle("Darkest Dungeon 运行中")
-                .setContentText("游戏内右上角有「退出」钮")
+                .setContentText("按手机返回键可退出游戏")
                 .setOngoing(true)
                 .build()
             startForeground(0x6e78, notif)
         }
-    }
-
-    private fun showBubble() {
-        val ctx = this
-        val manager = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        wm = manager
-
-        val size = (52 * resources.displayMetrics.density).toInt()
-        val view = TextView(ctx).apply {
-            text = "退出"
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(170, 24, 24, 24))
-                setStroke((2 * resources.displayMetrics.density).toInt(), Color.argb(150, 220, 120, 60))
-            }
-        }
-
-        val lp = WindowManager.LayoutParams(
-            size,
-            size,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = (12 * resources.displayMetrics.density).toInt()
-            y = (96 * resources.displayMetrics.density).toInt()
-        }
-        params = lp
-
-        var downX = 0f
-        var downY = 0f
-        var startX = 0
-        var startY = 0
-        var moved = false
-
-        view.setOnTouchListener { _, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX
-                    downY = e.rawY
-                    startX = lp.x
-                    startY = lp.y
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = e.rawX - downX
-                    val dy = e.rawY - downY
-                    if (kotlin.math.abs(dx) > 12 || kotlin.math.abs(dy) > 12) moved = true
-                    if (moved) {
-                        // x 是从右边算的，往右拖要减小
-                        lp.x = (startX - dx).toInt()
-                        lp.y = (startY + dy).toInt()
-                        runCatching { wm?.updateViewLayout(view, lp) }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) tap()
-                    true
-                }
-                else -> true
-            }
-        }
-
-        runCatching { manager.addView(view, lp) }
-        bubble = view
-    }
-
-    private fun tap() {
-        if (!armed) {
-            armed = true
-            bubble?.text = "确认?"
-            handler.removeCallbacks(disarm)
-            handler.postDelayed(disarm, 2500L)
-            return
-        }
-        handler.removeCallbacks(disarm)
-        doExit()
-    }
-
-    /**
-     * 退出前先给存档打一份快照（存档目录只有几十 KB，很快），再杀进程。
-     * 游戏本身是边玩边 commit save 的，正常不会丢进度；快照只是防「正好写在
-     * 一半被杀」这种极端情况。
-     */
-    private fun doExit() {
-        // 先把钮收掉，手感上是「点一下就退了」
-        bubble?.let { v -> runCatching { wm?.removeView(v) } }
-        bubble = null
-
-        val pids = gamePids()
-        CrashLog.markCleanExit(this)
-        DdLog.i(this, "game", "exit overlay: kill :nx pids=$pids")
-        pids.forEach { pid -> runCatching { android.os.Process.killProcess(pid) } }
-
-        // 杀完再补一份快照（服务还活着，进程不会被回收）
-        Thread {
-            runCatching { SaveRepo.create("before-exit") }
-                .onSuccess { DdLog.i(this, "save", "snapshot before exit: ${it.file.name}") }
-                .onFailure { DdLog.e(this, "save", it) }
-            handler.post { stopSelf() }
-        }.start()
     }
 
     private fun gamePids(): List<Int> {

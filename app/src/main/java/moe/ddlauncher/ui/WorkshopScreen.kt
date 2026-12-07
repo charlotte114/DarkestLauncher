@@ -166,6 +166,20 @@ fun WorkshopScreen(
                 },
                 actions = {
                     if (state.item == null) {
+                        TextButton(onClick = onMySubs) {
+                            Text(
+                                when {
+                                    !state.loggedIn -> "订阅"
+                                    state.subsLoading -> "读取中…"
+                                    else -> "我的订阅"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (state.showSubs) FontWeight.Bold else null,
+                            )
+                        }
+                        IconButton(onClick = onResetSource) {
+                            Icon(Icons.Filled.Refresh, contentDescription = "刷新")
+                        }
                         if (!state.loggedIn) {
                             TextButton(onClick = onShowLogin) {
                                 Text("登录", style = MaterialTheme.typography.labelMedium)
@@ -209,7 +223,6 @@ fun WorkshopScreen(
                     onClearQuery = onClearQuery,
                     onResetSource = onResetSource,
                     onShowLogin = onShowLogin,
-                    onMySubs = onMySubs,
                     updates = updates,
                     updateBusy = updateBusy,
                     updateStatus = updateStatus,
@@ -355,7 +368,6 @@ private fun BrowsePane(
     onClearQuery: () -> Unit,
     onResetSource: () -> Unit,
     onShowLogin: () -> Unit,
-    onMySubs: () -> Unit,
     updates: Map<String, Long>,
     updateBusy: Boolean,
     updateStatus: String?,
@@ -457,36 +469,6 @@ private fun BrowsePane(
 
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                FilterChip(
-                    selected = state.showSubs,
-                    onClick = onMySubs,
-                    label = {
-                        Text(
-                            when {
-                                !state.loggedIn -> "我的订阅（需登录）"
-                                state.subsLoading -> "读取订阅…"
-                                state.subsTotal > 0 -> "我的订阅 ${state.subsTotal}"
-                                else -> "我的订阅"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                    },
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (state.showSubs) "订阅列表" else "创意工坊在线结果",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = onResetSource) {
-                    Text("刷新", style = MaterialTheme.typography.labelSmall)
-                }
-            }
-        }
-
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     when {
                         state.showSubs -> "我的订阅 ${state.total} 个"
@@ -569,12 +551,10 @@ private fun BrowsePane(
             }
         }
 
-        if (state.total == 0 && state.error == null) {
+        if (state.total == 0 && state.error == null && !state.loadingList && state.query.isNotBlank()) {
             item {
                 Text(
-                    if (state.query.isBlank() && !state.onlineSource)
-                        "工坊是空的：点上面的「搜索整个工坊」拉热门 mod，或者在输入框里打字后点「搜索」（匿名也能搜）。"
-                    else "没有匹配的条目。换个词，或者点上面的排序重新加载。",
+                    "没有匹配的条目。换个词，或者点上面的排序重新加载。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -763,8 +743,6 @@ private fun DetailPane(
                                 item.description,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 20,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Spacer(Modifier.height(12.dp))
