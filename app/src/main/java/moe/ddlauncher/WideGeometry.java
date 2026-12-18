@@ -59,6 +59,7 @@ final class WideGeometry {
         switch (rule) {
             case "center": out = x + extra / 2.0; break;
             case "right": out = x + extra; break;
+            case "townWindow": out = x + townShift(840); break;
             case "safeLeft": out = margin; break;
             case "safeRight": out = x + extra + 240 - margin; break;
             // 任务名的坐标是宽 220 的标签左侧。缩放标签中心后再减半宽。
@@ -90,6 +91,14 @@ final class WideGeometry {
         return mov(reg, (bits + 0x8000) >>> 16) | 0x00200000;
     }
 
+    // 小镇窗口原本为右侧名单留了位置，可见内容的中点不在画布中央。
+    // 建筑窗口约为 x=144..1536，角色详情约为 x=84..1556。按各自的可见中点
+    // 计算位移，不能都加 extra / 2。屏幕刚超过 16:9 时，右侧没有足够的空位，
+    // 窗口最多跟名单一起平移 extra，避免盖住头像或使关闭按钮无法点击。
+    private float townShift(int originalCenter) {
+        return Math.min(extra, width / 2f - originalCenter);
+    }
+
     byte[] instruction(String rule) {
         int word;
         switch (rule) {
@@ -100,12 +109,20 @@ final class WideGeometry {
             case "layerH": word = mov(1, layerH); break;
             case "scaleHi": word = high(9, (float) scale); break;
             case "scaleLo": word = low(9, (float) scale); break;
+            // 地牢有自己的透视相机。保持高度和纵向视角，横向投影系数乘原宽 / 实宽。
+            // 以下四个常量由 LDR S 读取，写入小端 float 原值，不能编码成 MOV 指令。
+            case "raidScaleX": word = Float.floatToIntBits(1920f / canvas); break;
+            case "rosterShift": word = Float.floatToIntBits(extra); break;
+            case "partyShift": word = Float.floatToIntBits(extra / 2f); break;
+            case "characterShift": word = Float.floatToIntBits(townShift(820)); break;
+            case "buildingHi": word = high(8, townShift(840)); break;
+            case "buildingLo": word = low(8, townShift(840)); break;
             // 标题图要保留城堡，沿用实测构图。在 16:9 一端，裁切量应收敛到零。
             case "titleY": word = decoration(10, -192.0 * extra / 483); break;
             case "loadY": word = high(9, loadY); break;
             case "logoHi": word = high(9, canvas / 2 - 11); break;
             case "logoLo": word = low(9, canvas / 2 - 11); break;
-            case "skyW": word = mov(8, width); break;
+            case "canvasW8": word = mov(8, width); break;
             case "skyH": word = mov(8, (int) Math.round(1080 * scale)); break;
             // 两块装饰随面板内侧走。720 是面板宽度，236 和 11 为各自素材的锚点。
             case "trimRight": word = decoration(9, width - margin - 720 - 236); break;
