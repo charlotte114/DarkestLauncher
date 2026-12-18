@@ -1,18 +1,11 @@
-# 2.2.1  ·  屏幕 2670 × 1200  ·  绘制层 1780 × 800  ·  逻辑画布 2403 × 1080
-# @相对 nx 的路径  原版 SHA-256  宽屏版 SHA-256
-# 其余行从左至右是原版文件的字节偏移、原值、宽屏值。main 使用十六进制字节，布局使用数字原文。
+# 2.2.1 · 画布高固定为 1080，宽度、背景缩放和 UI 锚点由 WideGeometry 依据当前屏幕计算。
+# @相对 nx 的路径  原版 SHA-256  已发布的固定宽屏版 SHA-256（仅供升级识别和回归校验）
+# 每行依次为原版字节偏移、原值、替换值或计算规则。main 采用小端字节，布局采用十进制原文。
 # 下列位置是文件偏移，换算为本版 ARM64 代码段内的偏移要减 0x108。换版本须重新定位。
 
 @exefs/main 4f8e01a518ead95457aa153bf58977581e7066f1fa8df6eb80c2f427e71d0760 7407a6b04ecafa15627a7e81009cf790660fc643ea1d4606f740fb87e07c8a6c
-# NSO 头里的代码段 SHA-256 覆盖 [0x108, 0xe67038)。修改指令后必须同步更新。
-0xA0 78ce1942 192c55e7
-0xA4 5918b943 3e04da25
-0xA8 e27ea88c 9d6d4a61
-0xAC 5ac3ba70 5a6d2b86
-0xB0 88ef4860 b9412e14
-0xB4 8b3e73ba 5159a7d7
-0xB8 85a0800a 71b3d9f8
-0xBC 2af5d139 5fd134a8
+# NSO 头 0xA0 的 32 字节是代码段 [0x108, 0xe67038) 的 SHA-256。全部指令就绪后再计算。
+0xA0 78ce19425918b943e27ea88c5ac3ba7088ef48608b3e73ba85a0800a2af5d139 $codeHash
 # 原代码在绘制层中再内接一个 16:9 矩形。直接使用整层宽高，保留原有居中计算，两轴偏移随之归零。
 0x8D9E90 e90e170b f303172a
 0x8D9E94 347d0453 f403082a
@@ -27,22 +20,22 @@
 0x8D9EB4 33fd61d3 098ea852
 0x8D9EB8 02000014 095d01b9
 0x8D9EBC f303172a c0035fd6
-# 保持逻辑高度 1080，宽度改为 1080 × 1780 / 800 = 2403。浮点变换和整数宽度必须一致。
-0x8DA09C 099ea8d2 c9a2a852
-0x8DA0A8 e990e8f2 09008672
+# 逻辑宽度 = 1080 × 横屏宽 / 横屏高。投影用浮点值，日志和绘制尺寸取最近的整数。
+0x8DA09C 099ea8d2 $canvasHi
+0x8DA0A8 e990e8f2 $canvasLo
 0x8DA0AC 090900f9 091100b9
 0x8DA0B0 099ea852 2201271e
-0x8DA0C0 2201271e 642c8152
+0x8DA0C0 2201271e $canvasInt
 0x8DA0DC 04f08052 091500b9
-# 两处 UI 绘制目标都使用 1780 × 800。只改视口会让按钮绘制与触控坐标错位。
-0x8DA224 00f08052 80de8052
-0x8DA228 01878052 01648052
-0x8DA248 00f08052 80de8052
-0x8DA24C 01878052 01648052
+# 两处 UI 绘制目标都必须和 Android 绘制层一致，不能保留 1920 × 1080。
+0x8DA224 00f08052 $layerW
+0x8DA228 01878052 $layerH
+0x8DA248 00f08052 $layerW
+0x8DA24C 01878052 $layerH
 # 原先按屏幕比例分支。统一进入 0x8F15FC，释放的比较指令区用于背景入队。
 0x8F15AC 0005402d 14000014
 # 先调用原绘制函数 0x72EE38，再修改刚入队的单个背景矩阵。队列索引必须小于 0x6000。
-# 后续调用依赖 x8 指向该槽位以及边界检查留下的标志位。背景两轴同乘 2403/1920，标题和按钮独立定位。
+# 后续调用依赖 x8 和边界检查留下的标志位。背景两轴同乘画布宽 / 1920，避免拉宽标题和按钮。
 0x8F15B0 28c79152 fe0f1ff8
 0x8F15B4 68fcb772 21f6f897
 0x8F15B8 0818211e fe0741f8
@@ -55,11 +48,11 @@
 0x8F15D4 0020211e 08c11391
 0x8F15D8 25010054 0a688052
 0x8F15DC c88c58d0 2821aa9b
-0x8F15E0 099ea852 09f4a752
-0x8F15E4 09990eb9 69668672
+0x8F15E0 099ea852 $scaleHi
+0x8F15E4 09990eb9 $scaleLo
 0x8F15E8 e890a852 092901b9
 0x8F15EC 0001271e 093d01b9
-0x8F15F0 888b8052 0a68b852
+0x8F15F0 888b8052 $titleY
 0x8F15F4 0140201e 0a5d01b9
 0x8F15F8 15000014 c0035fd6
 # 宽屏路径把实际逻辑宽高和零偏移传给投影更新，跳过旧的裁切计算。
@@ -72,9 +65,9 @@
 0x8F1614 099ea852 1f0500f9
 0x8F1618 c88c58d0 12000014
 # 左右面板内缘各复用一次现有装饰。渲染队列复制了前一条命令，调整副本位置后再入队。
-0x8F161C 08613a91 c993a852
+0x8F161C 08613a91 $trimRight
 0x8F1620 2101271e 02000014
-0x8F1624 090100b9 e98ba852
+0x8F1624 090100b9 $trimLeft
 0x8F1628 02102c1e e07bbea9
 0x8F162C 0018281e e91300b9
 0x8F1630 0108211e 02f6f897
@@ -82,12 +75,12 @@
 0x8F1638 e890b852 e07bc2a8
 0x8F163C 0001271e 091800b9
 0x8F1640 888c8052 fef5f817
-# 加载图等比放大后高约 1352。向上平移 (1352 − 1080) / 2 = 136，避免只裁下沿。
+# 加载底图上移超出高度的一半，避免只裁下沿。
 0x8F1644 2028201e fe0f1ff8
 0x8F1648 0008221e daffff97
 0x8F164C c98c58d0 fe0741f8
 0x8F1650 29012991 62000054
-0x8F1654 206928bc 0961b852
+0x8F1654 206928bc $loadY
 0x8F1658 089ea852 095d01b9
 0x8F165C 0001271e c0035fd6
 # 快速加载单独从对象 +0x260 读取底图。只改普通加载动画时，小镇加载画面仍偏左。
@@ -95,15 +88,15 @@
 # 标题画面两处背景调用转到 0x8F15B0，避免整体拉伸菜单。
 0x94A56C 3392f797 119cfe97
 0x94B5F8 108ef797 ee97fe97
-# Red Hook 开屏状态 0 原用动画骨骼半宽定位。可见标志比中心向右偏 11，故 x=2403/2−11。
+# Red Hook 状态 0 使用画布半宽，扣掉标志相对动画包围盒中心向右的 11 个逻辑单位。
 # 保留原纵坐标，其他动画状态继续使用原包围盒。盲目移动所有状态会连后面的片头一起挪动。
 0x94E1CC 0004402d 0088400c
 0x94E1D0 20d4a07e 20d4a02e
 0x94E1D4 020c412d 01f4030f
 0x94E1D8 62d4a27e 00dc212e
 0x94E1DC 01102c1e 88000035
-0x94E1E0 0008211e 8992a852
-0x94E1E4 4108211e 09009a72
+0x94E1E0 0008211e $logoHi
+0x94E1E4 4108211e $logoLo
 0x94E1E8 e03307bd 201d044e
 0x94E1EC e13707bd e09b03fd
 # 底栏装饰转到 0x8D9E9C。
@@ -116,10 +109,10 @@
 0xCA1F00 0001271e 08c10191
 0xCA1F04 e890a852 0005402d
 0xCA1F08 0101271e 1f2003d5
-# 城镇天空有独立的绘制矩形，按相同比例从 1920 × 1080 放大到 2403 × 1352。
-0xCA25A4 68af65f9 682c8152
+# 城镇天空有独立的绘制矩形，按画布宽度等比放大。
+0xCA25A4 68af65f9 $skyW
 0xCA25A8 00210091 0801221e
-0xCA25AC ff10ea97 08a98052
+0xCA25AC ff10ea97 $skyH
 0xCA25B0 f7e243f9 0901221e
 0xCA25B4 0840201e f7e243f9
 0xCA25B8 2940201e 1f2003d5
@@ -139,162 +132,162 @@
 0xD6734C bb1ee797 b428ee97
 0xD674F8 501ee797 4b28ee97
 
-# 布局以 1920 × 1080 为基准。新画布多出 483，水平居中项加 241.5，右侧锚点加 483。
+# 布局以 1920 × 1080 为基准。居中项移半个宽差，右侧锚点移整个宽差。
 # 同名配置在 romfs、overlay 和 DLC 下分别生效。保留原有文件结构、空白和换行。
 @aoc/dlc_the_color_of_madness/campaign/town/estate_summary/estate_summary.layout.darkest 94f1307d27e3419bcc9a3d29aecae480d05907dfd65a491389a2712c8ea23cd4 c4a11e6d62e1dec66f9f7bb753e42626b05fb8d5efc708a26edf03dc8c461488
-217 1800 2283
+217 1800 right
 
 # 任务地图随背景等比放大。宽 220 的标签以中心点计算 x，纵向保留顶部空隙，避免图标和地点错开。
 @aoc/dlc_the_color_of_madness/campaign/town/quest_select/com.quest_select.layout.darkest cdd0edb6dfed39224f0f4248eab0483f0bbcca1dc68c273fa1ccef96a2a38441 62d6e6b3d1667fc95aa2ff57bf7dd45aa82e7e05f2d71ee4bf1945c97d6feed8
-54 570 741
-58 600 615
-124 850 1091.5
-208 900 1126
-212 555 559
+54 570 labelX
+58 600 mapY
+124 850 center
+208 900 mapX
+212 555 mapY
 
 @aoc/dlc_the_crimson_court/features/crimson_court/campaign/town/quest_select/crimson_court.quest_select.layout.darkest a982384fb3d788aa9aaa44ac03abd546e1b66d4aaa5a9716134d651a227970a3 5e1014735fbfbd541b369f7ec1bad83c77e02847037419bc00a6f4db6b0ad963
-59 570 741
-63 330 278
-129 850 1091.5
-213 900 1126
-217 555 559
+59 570 labelX
+63 330 mapY
+129 850 center
+213 900 mapX
+217 555 mapY
 
 @overlay/aoc/dlc_the_color_of_madness/campaign/town/estate_summary/estate_summary.layout.darkest f958847f5ed6bf8446839dd8e80da834b84138e0b3239de3ea13435d01f53161 e72076b07dc6a65cc623fa1ab6e5ea02e3aa22b2760916ff2f9d0912c180ac54
-217 1800 2283
+217 1800 right
 
 @overlay/campaign/town/estate_summary/estate_summary.layout.darkest 74fe511a4f9744ca5f965493f24739ae67e716a790fe18e480f2d236503b87a0 12a81aeab3b20715dc5b7c8360ac8c82b5edcb068b0f03ac9409c493aa469761
-217 1800 2283
+217 1800 right
 
 @overlay/fe_flow/fe_flow.layout.darkest 644a823ce8e3e817a8b627f1b20cb2a59895e025e922ef33696c2356673c605d 9e5be07bb8f1ddb5944125db20ff1ceeee42fef8899aa2dd65264c0b3a616202
-886 544.5 786
-921 350 591.5
-992 960 1201.5
-1115 1775 2258
-1241 960 1201.5
-1306 24 265.5
-1579 200 441.5
-1709 1570 1811.5
-2203 960 1201.5
+886 544.5 center
+921 350 center
+992 960 center
+1115 1775 right
+1241 960 center
+1306 24 center
+1579 200 center
+1709 1570 center
+2203 960 center
 
 @romfs/campaign/town/estate_summary/estate_summary.layout.darkest 0ecc99e02eb6e89e3d1bc77d8b690c4c258b2b94b5a6869d397017e0c50a6fab 102d9d46a6d327861ae5d803dd2ad7e691c54b70432f6eb9a2ed767e97822b6e
-217 1800 2283
+217 1800 right
 
 @romfs/campaign/town/provision/provision.layout.darkest 7de54646fcda82fddf7e2d37901c2bb8e379a5f30cf94aab22d9604ecc22e444 342dc8f8f60bf0921a2c69509ab30606606713fda264750d2ec55ef64712821c
-70 1164 1405.5
-100 1300 1541.5
-160 1380 1621.5
-213 814 1055.5
-375 800 1041.5
+70 1164 center
+100 1300 center
+160 1380 center
+213 814 center
+375 800 center
 
 @romfs/campaign/town/quest_select/quest_select.layout.darkest 0d18b4aa6c2f51afe50d7e9d9b64d732466d87fc75fcdb7582c179206c2df661 f78250e5478d115f6b5bdca6269bd881448c6dc27e255f5806972e16a78c5cc5
-64 756 997.5
-129 1260 1605
-134 400 365
-200 850 1091.5
-284 1270 1589
-289 480 465
-381 940 1204
-385 220 168
-451 850 1091.5
-534 1050 1314
-539 260 208
-643 1260 1605
-648 100 48
-714 850 1091.5
-798 1230 1539
-803 70 18
-896 1260 1605
-901 750 803
-967 850 1091.5
-1051 630 788
-1055 728 775
-1152 815 1048
-1156 400 365
-1222 850 1091.5
-1306 720 901
-1310 460 440
-1405 1000 1279
-1410 525 521
-1476 850 1091.5
-1560 1000 1252
-1565 560 565
+64 756 center
+129 1260 labelX
+134 400 mapY
+200 850 center
+284 1270 mapX
+289 480 mapY
+381 940 labelX
+385 220 mapY
+451 850 center
+534 1050 mapX
+539 260 mapY
+643 1260 labelX
+648 100 mapY
+714 850 center
+798 1230 mapX
+803 70 mapY
+896 1260 labelX
+901 750 mapY
+967 850 center
+1051 630 mapX
+1055 728 mapY
+1152 815 labelX
+1156 400 mapY
+1222 850 center
+1306 720 mapX
+1310 460 mapY
+1405 1000 labelX
+1410 525 mapY
+1476 850 center
+1560 1000 mapX
+1565 560 mapY
 
 @romfs/campaign/town/town.layout.darkest b28e8deff42f0484ae71597c73ef381e43ac41f8a1f5779582230a3567d8c736 20196daaaa703baf0436ba9ae60eb3d93f3f6ca507857ababc7ac27f5bc4cd5c
-113 1550 2033
-288 876 1117.5
-317 144 385.5
-354 144 385.5
-408 754 995.5
+113 1550 right
+288 876 center
+317 144 center
+354 144 center
+408 754 center
 
 @romfs/fe_flow/fe_flow.layout.darkest ef120106c54ea3f5409505a269da3cf0cae7a8a372bcefd618ecf2e693e932f7 1e2574d9c3b8e5dc0d1a2c699f1e008da177810cccd7ade28f1378fd95684850
-911 544.5 786
-947 350 591.5
-1020 960 1201.5
-1146 1775 2258
-1276 960 1201.5
-1343 485 726.5
-1625 200 441.5
-1757 1520 1761.5
-2269 960 1201.5
+911 544.5 center
+947 350 center
+1020 960 center
+1146 1775 right
+1276 960 center
+1343 485 center
+1625 200 center
+1757 1520 center
+2269 960 center
 
 # 这里控制提示、标题和火把。底图由引擎单独绘制，见 0x8F18B0。
 @romfs/loading_screen/loading_screen.layout.darkest 63121f1774575cbfb30a1997252cf03c6de836e9c3706546803c9422e167a7b7 643ade38b1cce12ed5b17fa3a71b925e54fdd70601312b9f0e1bea41a3048dcf
-75 954.0 1195.5
-132 960.0 1201.5
-254 960.0 1201.5
+75 954.0 center
+132 960.0 center
+254 960.0 center
 
 @romfs/raid_results/raid_results.layout.darkest 802ca4e001c466b6f551075d08e4f81b1bdb1a74db5b8b3fa9cfe0a288388c67 217430298d306ab9d2fde94474e5b4767508ca279c59ca80d3fc578719d8237b
-52 0 241.5
-85 960 1201.5
-110 960 1201.5
-138 960 1201.5
-159 510 751.5
-188 0 241.5
-206 1870 2353
-256 1870 2353
+52 0 center
+85 960 center
+110 960 center
+138 960 center
+159 510 center
+188 0 center
+206 1870 right
+256 1870 right
 
 @romfs/scripts/layout/screen.raid.battle.darkest da75d6d14d1ffdea44d9ea1128a0f388d243cb4f490a28106a8bc99436b906c9 3886244360776112938aae1ec3813af7f1b2afcf05c07b2213d6f40bf775adc4
-30 960 1201.5
-204 960 1201.5
-808 946 1486
+30 960 center
+204 960 center
+808 946 safeRight
 
 # 战斗左右面板向外移，中央的火把、队伍与攻击演出仍以画面中心为锚点。
 @romfs/scripts/layout/screen.raid.darkest 1fbb83feadb63cbd77a410d3c678996285c3e825ef011e923ef0aa2321c113b1 ab1958b10f5e6b36c7b65e80098c9d61be61ebc5fb4204c5b59cc2209b7cfab4
-26 960 1201.5
-41 240 183
-57 1680 2220
-441 788 1029.5
-494 1050 1291.5
-1528 960 1201.5
-1640 1530 2013
-1901 1530 2013
-2165 1530 2013
-2638 1760 2243
-2896 572 813.5
-2936 960 1201.5
-2971 960 1201.5
-3002 1348 1589.5
-3307 1342 1583.5
-3868 1348 1589.5
-4616 1342 1583.5
-6628 920 1161.5
+26 960 center
+41 240 safeLeft
+57 1680 safeRight
+441 788 center
+494 1050 center
+1528 960 center
+1640 1530 right
+1901 1530 right
+2165 1530 right
+2638 1760 right
+2896 572 center
+2936 960 center
+2971 960 center
+3002 1348 center
+3307 1342 center
+3868 1348 center
+4616 1342 center
+6628 920 center
 
 @romfs/shared/app.darkest 8a96857385164ff93ebd01479b9fff3aeb2e059f7dc1003aa3557b7d37b60911 3c300619af6297d2109b89c6ea54d58d34a755dc0bda917ab2483fbc79d636fa
-176 960 1201.5
-292 960 1201.5
-412 960 1201.5
-524 960 1201.5
-637 960 1201.5
-756 960 1201.5
+176 960 center
+292 960 center
+412 960 center
+524 960 center
+637 960 center
+756 960 center
 
 @romfs/shared/confirm_dialog/confirm_dialog.layout.darkest fe6823202fea258a8910e43866e0003904dca87edf5f9777d873178c424a9f59 393f0fcc79e52a0f5b91194c0c73613f49bf1bc63f651469ee246252fdf05909
-35 960 1201.5
+35 960 center
 
 @romfs/shared/menu/menu.layout.darkest f36bd2313e374aafeeead9ab483514f6ccb9097d96a3278f370b6590e92d782f f63f8d150718540913e18ddb6c8b5c31bdad5e2f2fc6b4973c919899a13a07ca
-25 450 691.5
+25 450 center
 
 @romfs/shared/progression/progression.layout.darkest 147170c9fcffe71579ea4b20a59a726f5d2fbc40f9aea3d2e001ac6cddcc1e23 b0d7ac06f7e0fd2b5fa4487542a1d66f7842ab01d3e92941c1e40c137f421bfb
-104 790 1031.5
+104 790 center
 
 @romfs/shared/tutorial_popup/tutorial_popup.layout.darkest c71449ee22e354fc0adaa3137196117e7863e6c10a5a17126a507e3f05d42ea0 1148af4992981eb3933ec82d27084fca285d4b2e4e73ccc5af199ee976954d9e
-35 220 461.5
+35 220 center

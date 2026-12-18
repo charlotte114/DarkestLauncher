@@ -1,0 +1,117 @@
+package moe.ddlauncher;
+
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+
+/** 一次启动只计算一套尺寸，供 Android 绘制层、引擎投影和布局共用。 */
+final class WideGeometry {
+    final int layerW, layerH;
+    final float canvas;
+    private final int width, extra, margin, loadY;
+    private final double scale;
+
+    static boolean supports(int w, int h) {
+        // 原版已覆盖 16:9。窄屏要处理纵向布局，不能把横向差值当成负数套用。
+        // 2.4 是启动器 Manifest 的 maxAspectRatio，超过后系统可能另行限制窗口。
+        return h > 0 && w * 9L > h * 16L && w * 5L <= h * 12L;
+    }
+
+    WideGeometry(int w, int h) {
+        if (!supports(w, h)) throw new IllegalArgumentException("不支持的宽高比");
+        // 原运行时将宽高向下对齐到偶数，引擎又会把超过 1920 宽的目标退回 16:9。
+        // 在 800 高附近找最接近屏幕比例的偶数对。误差相同优先靠近 800，避免
+        // 高分屏无谓增加渲染开销。比较交叉乘积，不依赖浮点数是否恰好相等。
+        int bestW = 0, bestH = 0;
+        long bestError = 0;
+        for (int y = 720; y <= 900; y += 2) {
+            int x = 2 * (int) Math.round(w * (double) y / (2 * h));
+            // 普通 16:9 档位被取偶后，9w−16h 最大为 16，需与 LayerView 的判定一致。
+            x = Math.max(x, 2 * ((16 * y + 16) / 18 + 1));
+            if (x > 1920) continue;
+            long error = Math.abs((long) x * h - (long) y * w);
+            if (bestH == 0 || error * bestH < bestError * y ||
+                    (error * bestH == bestError * y && Math.abs(y - 800) < Math.abs(bestH - 800))) {
+                bestW = x;
+                bestH = y;
+                bestError = error;
+            }
+        }
+        layerW = bestW;
+        layerH = bestH;
+
+        // View 最终占满物理屏幕。投影必须使用屏幕比例，不能从取偶后的中间层反推。
+        // 例如 2400×1080 与 3200×1440 共用 2400 的画布，2670×1200 则为 2403。
+        canvas = (float) (1080.0 * w / h);
+        width = Math.round(canvas);
+        extra = width - 1920;
+        scale = canvas / 1920.0;
+        loadY = (int) Math.round(540 * (1 - scale));
+        // 以原版左右各 240、实测画布 2403 时各 183 为锚点，保持两侧对称。
+        margin = 240 - (int) Math.round(extra * 57.0 / 483);
+    }
+
+    /** 只在最终写回布局时取整。半像素中心要保留，否则奇数宽度会偏半格。 */
+    byte[] layout(String rule, String original) {
+        double x = Double.parseDouble(original);
+        double out;
+        switch (rule) {
+            case "center": out = x + extra / 2.0; break;
+            case "right": out = x + extra; break;
+            case "safeLeft": out = margin; break;
+            case "safeRight": out = x + extra + 240 - margin; break;
+            // 任务名的坐标是宽 220 的标签左侧。缩放标签中心后再减半宽。
+            case "labelX": out = Math.rint((x + 110) * scale - 110); break;
+            case "mapX": out = Math.rint(x * scale); break;
+            case "mapY": out = Math.rint(Math.max(x - 52, x * scale + loadY)); break;
+            default: throw new IllegalArgumentException("未知布局规则 " + rule);
+        }
+        return BigDecimal.valueOf(out).stripTrailingZeros().toPlainString().getBytes(StandardCharsets.US_ASCII);
+    }
+
+    // ARM64 的 MOVZ/MOVK 每条只能写 16 位立即数。两条配对时必须拆同一个 float，
+    // 包括低 16 位，否则比如 2403 会被截成 2400，投影、居中和点击就会用不同的宽度。
+    private static int mov(int reg, int value) {
+        return 0x52800000 | (value & 0xffff) << 5 | reg;
+    }
+
+    private static int high(int reg, float value) {
+        return mov(reg, Float.floatToIntBits(value) >>> 16) | 0x00200000;
+    }
+
+    private static int low(int reg, float value) {
+        return mov(reg, Float.floatToIntBits(value)) | 0x20000000;
+    }
+
+    // 装饰贴图只有一条 MOVZ 的空间，取最近的可表示值。不要用这个近似值移动控件。
+    private static int decoration(int reg, double value) {
+        int bits = Float.floatToIntBits((float) value);
+        return mov(reg, (bits + 0x8000) >>> 16) | 0x00200000;
+    }
+
+    byte[] instruction(String rule) {
+        int word;
+        switch (rule) {
+            case "canvasHi": word = high(9, canvas); break;
+            case "canvasLo": word = low(9, canvas); break;
+            case "canvasInt": word = mov(4, width); break;
+            case "layerW": word = mov(0, layerW); break;
+            case "layerH": word = mov(1, layerH); break;
+            case "scaleHi": word = high(9, (float) scale); break;
+            case "scaleLo": word = low(9, (float) scale); break;
+            // 标题图要保留城堡，沿用实测构图。在 16:9 一端，裁切量应收敛到零。
+            case "titleY": word = decoration(10, -192.0 * extra / 483); break;
+            case "loadY": word = high(9, loadY); break;
+            case "logoHi": word = high(9, canvas / 2 - 11); break;
+            case "logoLo": word = low(9, canvas / 2 - 11); break;
+            case "skyW": word = mov(8, width); break;
+            case "skyH": word = mov(8, (int) Math.round(1080 * scale)); break;
+            // 两块装饰随面板内侧走。720 是面板宽度，236 和 11 为各自素材的锚点。
+            case "trimRight": word = decoration(9, width - margin - 720 - 236); break;
+            case "trimLeft": word = decoration(9, margin + 720 - 11); break;
+            default: throw new IllegalArgumentException("未知绘制规则 " + rule);
+        }
+        return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(word).array();
+    }
+}

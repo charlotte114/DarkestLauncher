@@ -196,47 +196,71 @@ def gradle_build(root: Path, offline: bool):
 
 
 def wide_runtime(dex: bytes) -> bytes | None:
-    """只处理核对过的 2.2.1。未知版本保留原样，设置页不会开放宽屏开关。"""
-    # 版本号不够：即使 Java 代码没变，重新编译也可能让下面的字符串/方法索引失效。
-    # 先认整份 DEX，再按偏移改。二次合包时来源也可能是已经处理过的启动器。
-    patched_hash = "cd9a692119e9087974c83dfce0888c1d7c6331c0bc8366d89ce95a956ebc0ef1"
+    """按指纹识别 2.2.1 原版、#4 固定版和本版。未知来源原样保留。"""
+    # DEX 中的偏移、方法号和字符串索引都会随编译变化。不能仅凭 APK 版本号判断。
+    patched_hash = "11bb264ea11c9320d7938217163c09636b883f707e0f31ef76d2a80137167d23"
     digest = hashlib.sha256(dex).hexdigest()
     if digest == patched_hash:
         return dex
-    if digest != "8115a9884efc548e5941e7f49ae52ade0a9e3eb6cc81b29441a0f74e616f5a8f":
+    if digest not in {
+        "8115a9884efc548e5941e7f49ae52ade0a9e3eb6cc81b29441a0f74e616f5a8f",
+        "cd9a692119e9087974c83dfce0888c1d7c6331c0bc8366d89ce95a956ebc0ef1",
+    }:
         return None
 
-    # NxActivity.resolution() 会拒绝非 16:9 的 persist.options.json，失败时仍返回
-    # [1920,1080]。因此只改下拉框无效，而 layerSize() 用来计算备用尺寸的
-    # [110,152) 恰好可以复用。关闭时回到 +152 调原方法，保留用户的画质档位。
-    # 开启时跳到 +176，沿用原来的偶数对齐和 LAYER_W/H 赋值。1780×800 以 1.5 倍
-    # 等比铺满 2670×1200，对应 1080 高的逻辑画布宽 2403，须与数据补丁同时切换。
-    #
-    # 上述位置相对 insns 起点，以字节计。DEX 的分支位移以 16 位指令单元计，
-    # 所以 +132 到 +152 编码为 10，+144 到 +176 编码为 16。保留 21 个单元的长度。
-    code_item = 242176
-    words = (
-        0x031a, 2394,              # const-string v3, "resolution"
-        0x0412,                    # const/4 v4, 0
-        0x306e, 1415, 0x0439,      # v9.getSharedPreferences(v3, v4)
-        0x050c,                    # move-result-object v5
-        0x3072, 107, 0x0435,       # v5.getString(v3, null)
-        0x050c,                    # move-result-object v5
-        0x0538, 10,                # if-eqz v5, +152
-        0x0213, 1780, 0x0013, 800, # v2 = 1780, v0 = 800
-        0x1028, 0, 0, 0,           # goto +176, nop × 3
-    )
+    # 两个方法均原地替换，不移动后续代码。注释中的 +N 是距 insns 起始位置的
+    # 字节数，而分支指令的相对位移以 16 位单元计。空余位置用 nop 填充。
     result = bytearray(dex)
-    # 新增的两个 invoke 都有 3 个参数（含接收者），原方法只预留了 2 个寄存器。
-    struct.pack_into("<H", result, code_item + 4, 3)  # code_item.outs_size
-    struct.pack_into("<21H", result, code_item + 16 + 110, *words)
-    # Adler-32 的范围包含 SHA-1 字段，颠倒顺序会让 Android 拒绝加载 DEX。
+
+    def replace(code_item, start, end, words):
+        payload = struct.pack(f"<{len(words)}H", *words)
+        if len(payload) > end - start:
+            die("绘制层指令超过原方法的可用空间")
+        base = code_item + 16
+        result[base + start:base + end] = payload.ljust(end - start, bytes(1))
+
+    # NxActivity.layerSize() 的前半段原来只计算备用 16:9 尺寸。普通模式继续走
+    # +152 的 resolution()，它始终返回用户档位或 1920×1080。宽屏模式只读启动器
+    # 提交的内部 "宽x高" 值，不能读 persist.options.json，那里会过滤非 16:9。
+    # 复用已有的 split、parseInt 引用。#4 的 "1780x800" 也可直接读取。
+    struct.pack_into("<H", result, 242176 + 4, 3)  # outs_size 含接收者，原来只有 2
+    replace(242176, 0, 152, (
+        0x0213, 1920, 0x0013, 1080,  # v2/v0，保留旧方法的空值兜底
+        0x031a, 2394, 0x0412,        # v3 = "resolution", v4 = 0
+        0x306e, 1415, 0x0439, 0x050c,  # v5 = v9.getSharedPreferences(v3, 0)
+        0x3072, 107, 0x0435, 0x050c,   # v5 = v5.getString(v3, null)
+        0x0538, 61,                  # +30: if-eqz v5 -> +152
+        0x031a, 2730,                # v3 = "x"
+        0x206e, 618, 0x0035, 0x050c, # v5 = v5.split(v3)
+        0x0312, 0x0446, 0x0305,      # v4 = v5[0]
+        0x1071, 564, 4, 0x020a,      # v2 = Integer.parseInt(v4)
+        0x1312, 0x0446, 0x0305,      # v4 = v5[1]
+        0x1071, 564, 4, 0x000a,      # v0 = Integer.parseInt(v4)
+        0x3328,                      # +74 -> +176，沿用偶数对齐和 LAYER_W/H 赋值
+    ))
+
+    # LayerView.onMeasure()。原版宽高取偶之后，9W−16H 只能是 0 或 16
+    # （例如 1360×765 会被截成 1360×764）。WideGeometry 保证宽屏的差值 > 16。
+    # 宽屏直接使用 MeasureSpec 给出的整个 View，避免偶数绘制层与屏幕比例
+    # 不能精确约分时又留下黑边。普通档位仍按原公式内接，点击换算仍由 touch() 做。
+    replace(239192, 16, 94, (
+        0x0071, 1397, 0, 0x020a,    # v2 = LAYER_H
+        0x0071, 1398, 0, 0x040a,    # v4 = LAYER_W
+        0x00da, 0x0904,             # v0 = 9 * v4
+        0x01da, 0x1002, 0x01d8, 0x1001,  # v1 = 16 * v2 + 16
+        0x1036, 25,                 # +44: if-gt v0, v1 -> +94 setMeasuredDimension
+        0x0092, 0x0207,             # v0 = viewW * LAYER_H
+        0x0192, 0x0408,             # v1 = viewH * LAYER_W
+        0x1037, 5,                  # +56: if-le v0, v1 -> +66
+        0x0793, 0x0201, 0x0f28,     # v7 = v1 / LAYER_H, +64 -> +94
+        0x0893, 0x0400,             # v8 = v0 / LAYER_W
+    ))
+    # Adler-32 覆盖 SHA-1 字段，顺序不能反。
     result[12:32] = hashlib.sha1(result[32:]).digest()
     struct.pack_into("<I", result, 8, zlib.adler32(result[12:]))
     if hashlib.sha256(result).hexdigest() != patched_hash:
-        die("宽屏运行时与实测版本不一致，请检查 layerSize 指令及校验范围")
+        die("动态宽屏运行时校验失败，请重新核对两处指令和偏移")
     return bytes(result)
-
 
 def merge(start: Path, src: Path, stage: Path):
     """合入运行时，并只在配套运行时存在时标记宽屏可用。"""
@@ -285,11 +309,11 @@ def merge(start: Path, src: Path, stage: Path):
                 if info_.filename == "classes4.dex":
                     die("启动器已占用 classes4.dex，不能安全合入游戏运行时")
                 continue  # 产物里已有同名条目就保留产物自己的
-            if info_.filename == "classes4.dex" and "assets/wide-2670.patch" in written:
+            if info_.filename == "classes4.dex" and "assets/widescreen.patch" in written:
                 wide = wide_runtime(data)
                 if wide is not None:
                     data = wide
-                    dst.writestr("assets/wide-runtime", b"2670x1200-v1")
+                    dst.writestr("assets/wide-runtime", b"aspect-v2")
                     info("已接入 2.2.1 可选宽屏模式")
                 else:
                     info("未识别的运行时，保留原版显示方式")
