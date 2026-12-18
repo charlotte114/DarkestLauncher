@@ -1,25 +1,26 @@
 package moe.ddlauncher.ui
 
-import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -28,14 +29,17 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -46,6 +50,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Done
@@ -58,6 +63,7 @@ import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Warning
@@ -72,8 +78,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -103,23 +107,37 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -135,6 +153,8 @@ import moe.ddlauncher.R
 import moe.ddlauncher.ModRepo
 import moe.ddlauncher.SaveSlots
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -162,8 +182,7 @@ fun ModsApp(
     onOpenSettings: () -> Unit,
     onUpdateMod: (String) -> Unit,
     onToggleAllMods: (Boolean) -> Unit,
-    onPreconvertMod: (String) -> Unit = {},
-    onPreconvertAll: () -> Unit = {},
+    onToggleGroupMods: (String, List<String>) -> Unit = { _, _ -> },
     onLoadSnapshots: () -> Unit,
     onBackupSaves: () -> Unit,
     onImportSave: (Uri) -> Unit,
@@ -212,6 +231,25 @@ fun ModsApp(
     // 多选：点顶部“多选”进入，点条目勾选，底部条整体移动到某个组
     var selecting by remember { mutableStateOf(false) }
     val selected = remember { mutableStateMapOf<String, Boolean>() }
+    // 搜索：顶栏图标展开成输入框，只按已安装 mod 的名称过滤
+    var searching by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    val searchFocusRequester = remember { FocusRequester() }
+
+    // 打开搜索时自动聚焦并弹键盘，省一次点击
+    LaunchedEffect(searching) {
+        if (searching) runCatching { searchFocusRequester.requestFocus() }
+    }
+
+    // 返回键先关搜索 / 退出多选，别一键把 App 退了
+    BackHandler(enabled = searching) {
+        searching = false
+        query = ""
+    }
+    BackHandler(enabled = selecting && !searching) {
+        selected.clear()
+        selecting = false
+    }
     val latestSections = rememberUpdatedState(state.sections)
     val latestReorder = rememberUpdatedState(onReorderGroup)
     val latestMove = rememberUpdatedState(onMoveModsToGroup)
@@ -244,57 +282,51 @@ fun ModsApp(
                     containerColor = MaterialTheme.colorScheme.background,
                 ),
                 title = {
-                    Column {
-                        Text(
-                            "Darkest 启动器",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
+                    if (searching) {
+                        // 搜索态：标题换成玻璃搜索条，返回箭头收起搜索
+                        ModsSearchField(
+                            query = query,
+                            onQueryChange = { query = it },
+                            focusRequester = searchFocusRequester,
+                            onClear = { query = "" },
                         )
-                        Text(
-                            "$launcherVer · ${state.mods.size} 个 mod",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    } else {
+                        Column {
+                            Text(
+                                "Darkest 启动器",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                launcherVer,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 },
                 actions = {
-                    IconButton(onClick = onOpenWorkshop) {
-                        Icon(Icons.Filled.ShoppingCart, contentDescription = "创意工坊")
-                    }
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Filled.Settings, contentDescription = "设置")
-                    }
-                    // 图标分组：工坊/设置是一组，刷新单独隔开
-                    Box(
-                        Modifier
-                            .padding(horizontal = 2.dp)
-                            .width(1.dp)
-                            .height(18.dp)
-                            .background(MaterialTheme.colorScheme.outlineVariant),
-                    )
-                    IconButton(onClick = onRefresh) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "刷新")
+                    if (!searching) {
+                        IconButton(onClick = {
+                            // 进搜索时把多选关掉，两套交互别叠在一起
+                            selecting = false
+                            selected.clear()
+                            searching = true
+                        }) {
+                            Icon(Icons.Filled.Search, contentDescription = "搜索")
+                        }
+                        IconButton(onClick = onOpenWorkshop) {
+                            Icon(Icons.Filled.ShoppingCart, contentDescription = "创意工坊")
+                        }
+                        IconButton(onClick = onOpenSettings) {
+                            Icon(Icons.Filled.Settings, contentDescription = "设置")
+                        }
+                        IconButton(onClick = onRefresh) {
+                            Icon(Icons.Filled.Refresh, contentDescription = "刷新")
+                        }
                     }
                 }
             )
-        },
-        floatingActionButton = {
-            if (state.hasAccess && !selecting) {
-                ExtendedFloatingActionButton(
-                    onClick = {
-                        picker.launch(
-                            arrayOf(
-                                "application/zip",
-                                "application/x-zip-compressed",
-                                "application/octet-stream",
-                                "*/*",
-                            )
-                        )
-                    },
-                    icon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                    text = { Text("导入 zip") },
-                )
-            }
         },
         bottomBar = {
             if (selecting) {
@@ -327,16 +359,16 @@ fun ModsApp(
         LazyColumn(
             state = listState,
             modifier = Modifier.padding(inner),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+            // 块与块的留白由下面的 Spacer 控制，组内 mod 行要紧贴成一张卡
+            verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
-            if (!state.hasAccess) {
-                item { PermissionCard(onGrant) }
-            }
-
-            if (!state.packInstalled) {
+            if (!state.hasAccess || !state.packInstalled) {
                 item {
-                    DataPackMissingCard(
+                    SetupGuideCard(
+                        hasAccess = state.hasAccess,
+                        packInstalled = state.packInstalled,
+                        onGrant = onGrant,
                         onPick = {
                             packPicker.launch(
                                 arrayOf("application/vnd.android.package-archive", "application/zip", "application/octet-stream", "*/*")
@@ -345,58 +377,43 @@ fun ModsApp(
                         onCheck = onCheckPack,
                     )
                 }
+                item { Spacer(Modifier.height(18.dp)) }
             }
 
-            item {
-                GameCard(
-                    packInstalled = state.packInstalled,
-                    packSize = state.packSize,
-                    version = gameVer,
-                    onLaunch = onLaunch,
-                )
-            }
-
-            item {
-                SlotPickerRow(
-                    slots = state.saveSlots,
-                    active = state.activeSlot,
-                    onSelect = onSelectSlot,
-                )
-            }
-
-            item {
-                SummaryRow(
-                    mods = state.mods,
-                    onToggleAll = onToggleAllMods,
-                    onForceSync = onForceSync,
-                    syncRunning = state.syncRunning,
-                    onStartSelecting = {
-                        selected.clear()
-                        selecting = true
-                    },
-                    onPreconvertAll = onPreconvertAll,
-                    preconvertBusy = state.busy != null,
-                )
-            }
-
-            item {
-                ToolsRow(
-                    onGame = onOpenGameSettings,
-                    onSaves = {
-                        onLoadSnapshots()
-                        showSaves = true
-                    },
-                    onModsBackup = {
-                        onLoadModsSnapshots()
-                        showModsBackup = true
-                    },
-                    onGroups = { showGroups = true },
-                )
-            }
-
-            if (state.hasAccess && state.mods.isEmpty() && !state.loading) {
+            if (!searching) {
                 item {
-                    EmptyHint(
+                    GameCard(
+                        packInstalled = state.packInstalled,
+                        packSize = state.packSize,
+                        version = gameVer,
+                        onLaunch = onLaunch,
+                    )
+                }
+
+                item { Spacer(Modifier.height(16.dp)) }
+
+                item {
+                    SlotPickerRow(
+                        slots = state.saveSlots,
+                        active = state.activeSlot,
+                        pending = state.pendingSlotOrder,
+                        onSelect = onSelectSlot,
+                    )
+                }
+
+                item { Spacer(Modifier.height(14.dp)) }
+
+                item {
+                    SummaryRow(
+                        mods = state.mods,
+                        onToggleAll = onToggleAllMods,
+                        onForceSync = onForceSync,
+                        syncRunning = state.syncRunning,
+                        onStartSelecting = {
+                            selected.clear()
+                            selecting = true
+                        },
+                        canImport = state.hasAccess,
                         onImport = {
                             picker.launch(
                                 arrayOf(
@@ -409,15 +426,106 @@ fun ModsApp(
                         },
                     )
                 }
+
+                item { Spacer(Modifier.height(12.dp)) }
+
+                item {
+                    ToolsRow(
+                        onGame = onOpenGameSettings,
+                        onSaves = {
+                            onLoadSnapshots()
+                            showSaves = true
+                        },
+                        onModsBackup = {
+                            onLoadModsSnapshots()
+                            showModsBackup = true
+                        },
+                        onGroups = { showGroups = true },
+                    )
+                }
+
+                item { Spacer(Modifier.height(10.dp)) }
+
+                if (state.hasAccess && state.mods.isEmpty() && !state.loading) {
+                    item {
+                        EmptyHint(
+                            onImport = {
+                                picker.launch(
+                                    arrayOf(
+                                        "application/zip",
+                                        "application/x-zip-compressed",
+                                        "application/octet-stream",
+                                        "*/*",
+                                    )
+                                )
+                            },
+                        )
+                    }
+                }
+
             }
 
-            val sections = state.sections
+            // 搜索：只按名称过滤，过滤后重新分段（空组自动不显示）
+            val keyword = query.trim()
+            val hit = if (keyword.isEmpty()) emptyList() else
+                state.mods.filter { it.displayName.contains(keyword, ignoreCase = true) }
+            val sections = if (keyword.isEmpty()) {
+                state.sections
+            } else {
+                state.groups.arrangeForSlot(hit, state.groups.activeSlot)
+            }
+            if (keyword.isNotEmpty() && hit.isNotEmpty()) {
+                item {
+                    Text(
+                        "找到 ${hit.size} 个 mod",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(start = 4.dp, top = 2.dp, bottom = 6.dp),
+                    )
+                }
+            }
+            if (keyword.isNotEmpty() && hit.isEmpty() && state.mods.isNotEmpty()) {
+                item {
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 40.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(glassSurface()),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Filled.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "没有找到「$keyword」",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "只搜索已安装 mod 的名称",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
             // 有自定义分组时默认全部折叠，只看组名和条数，点开才展开；
             // 一个分组都没建的时候（只有「未分组」一段）没什么可折叠的，保持展开。
+            // 搜索时强制展开，否则搜到了还得一个个点开。
             val defaultOpen = state.groups.groups.isEmpty()
             if (state.mods.isNotEmpty()) sections.forEach { section ->
                 val key = section.group?.id.orEmpty()
-                val isOpen = expanded[key] ?: defaultOpen
+                val isOpen = if (keyword.isNotEmpty()) true else expanded[key] ?: defaultOpen
                 stickyHeader(key = "hdr:$key") {
                     GroupHeader(
                         title = section.group?.name ?: ModGroups.UNGROUPED,
@@ -425,12 +533,22 @@ fun ModsApp(
                         expanded = isOpen,
                         ungrouped = section.group == null,
                         groups = state.groups.groups,
-                        onToggle = { expanded[key] = !isOpen },
+                        // 搜索时分组头不可折叠，避免点了没有反应
+                        onToggle = { if (keyword.isEmpty()) expanded[key] = !isOpen },
                         onMoveAll = { target -> latestMove.value(section.mods.map { it.id }, target) },
+                        onToggleMods = if (keyword.isNotEmpty()) null else {
+                            {
+                                onToggleGroupMods(
+                                    section.group?.name ?: ModGroups.UNGROUPED,
+                                    section.mods.map { it.id },
+                                )
+                            }
+                        },
+                        enabledCount = section.mods.count { it.enabled },
                     )
                 }
                 if (isOpen) {
-                    items(section.mods, key = { "mod:${it.id}" }) { mod ->
+                    itemsIndexed(section.mods, key = { _, m -> "mod:${m.id}" }) { index, mod ->
                         ModRow(
                             mod = mod,
                             hasUpdate = state.updates.containsKey(mod.id),
@@ -438,7 +556,13 @@ fun ModsApp(
                             dragging = draggingId == mod.id,
                             selectionMode = selecting,
                             selected = selected.containsKey(mod.id),
-                            modifier = Modifier.animateItem().then(
+                            first = index == 0,
+                            last = index == section.mods.lastIndex,
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = tween(220),
+                                fadeOutSpec = tween(120),
+                            ).then(
                                 if (selecting) {
                                     Modifier
                                 } else {
@@ -483,8 +607,6 @@ fun ModsApp(
                 detailId = null
                 onDelete(detailMod)
             },
-            onPreconvert = { onPreconvertMod(detailMod.id) },
-            preconverting = state.busy != null,
         )
     }
 
@@ -538,7 +660,7 @@ fun ModsApp(
 
     pendingDeleteIds?.let { ids ->
         val targets = state.mods.filter { ids.contains(it.id) }
-        AlertDialog(
+        GlassDialog(
             onDismissRequest = { pendingDeleteIds = null },
             title = { Text("删除 ${targets.size} 个 mod？") },
             text = {
@@ -553,7 +675,7 @@ fun ModsApp(
                     selected.clear()
                     selecting = false
                     onDeleteMany(targets)
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                }) { Text("删除", color = dangerColor()) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteIds = null }) { Text("取消") }
@@ -562,15 +684,13 @@ fun ModsApp(
     }
 
     state.packProgress?.let { progress ->
-        AlertDialog(
+        GlassDialog(
             onDismissRequest = {},
             confirmButton = {},
             icon = { CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) },
             title = { Text("正在导入数据包") },
             text = {
                 Column {
-                    Text("3.5 GB，大概几分钟，别退出。", style = MaterialTheme.typography.bodySmall)
-                    Spacer(Modifier.height(8.dp))
                     Text(progress, style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(12.dp))
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -581,15 +701,57 @@ fun ModsApp(
 
     state.busy?.let { BusyDialog(it) }
 
-    state.syncReport?.let { text ->
-        AlertDialog(
+    state.syncReport?.let { report ->
+        val itemRegex = remember(report) { Regex("^\\d+\\.\\s+") }
+        val lines = remember(report) { report.lines().filter { it.isNotBlank() } }
+        val header = remember(report, lines) { lines.filterNot { itemRegex.containsMatchIn(it) } }
+        val names = remember(report, lines) {
+            lines.mapNotNull { line ->
+                itemRegex.find(line)?.let { line.substring(it.value.length) }
+            }
+        }
+        GlassDialog(
             onDismissRequest = onDismissSyncReport,
             title = { Text("Mod 同步结果") },
             text = {
-                Text(
-                    text,
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    header.forEachIndexed { i, line ->
+                        if (i > 0) Spacer(Modifier.height(6.dp))
+                        Text(
+                            line,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (line.startsWith("同步失败")) dangerColor()
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (names.isNotEmpty()) {
+                        Spacer(Modifier.height(14.dp))
+                        names.forEachIndexed { i, name ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Text(
+                                    "${i + 1}.",
+                                    modifier = Modifier.width(28.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    name,
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(onClick = onDismissSyncReport) { Text("知道了") }
@@ -599,33 +761,108 @@ fun ModsApp(
 }
 
 @Composable
-private fun PermissionCard(onGrant: () -> Unit) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+private fun SetupGuideCard(
+    hasAccess: Boolean,
+    packInstalled: Boolean,
+    onGrant: () -> Unit,
+    onPick: () -> Unit,
+    onCheck: () -> Unit,
+) {
+    Card(
+        colors = glassCardColors(),
+        border = glassCardBorder(),
+        shape = RoundedCornerShape(20.dp),
+    ) {
         Column(Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.onErrorContainer)
-                Spacer(Modifier.width(8.dp))
+            Text(
+                "准备工作",
+                style = MaterialTheme.typography.labelSmall,
+                letterSpacing = 1.4.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+            SetupStep(
+                index = 1,
+                title = "授权 mod 目录",
+                done = hasAccess,
+                action = "授权",
+                onAction = onGrant,
+            )
+            SetupStep(
+                index = 2,
+                title = "导入游戏数据包",
+                done = packInstalled,
+                action = "导入",
+                onAction = onPick,
+            )
+            TextButton(
+                onClick = onCheck,
+                contentPadding = PaddingValues(horizontal = 0.dp),
+            ) {
+                Text("已有数据包？检查一次", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SetupStep(
+    index: Int,
+    title: String,
+    done: Boolean,
+    action: String,
+    onAction: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(24.dp)
+                .clip(RoundedCornerShape(50))
+                .background(
+                    if (done) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surfaceVariant
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (done) {
+                Icon(
+                    Icons.Filled.Check,
+                    null,
+                    Modifier.size(14.dp),
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                )
+            } else {
                 Text(
-                    "还差一步：授权访问 mod 目录",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    "$index",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Spacer(Modifier.height(8.dp))
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(
+            title,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (done) MaterialTheme.colorScheme.onSurfaceVariant
+            else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+        )
+        if (done) {
             Text(
-                "Android 11 以后，mods 目录在 Android/media 下，被系统锁给了游戏本身。" +
-                    "启动器需要「所有文件访问」才能读写它。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onErrorContainer,
+                "已完成",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
             )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "授权后如果仍然读不到，去 系统设置 → 应用 → Darkest → 权限 里再确认一次。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f),
-            )
-            Spacer(Modifier.height(12.dp))
-            Button(onClick = onGrant) { Text("去授权") }
+        } else {
+            TextButton(
+                onClick = onAction,
+                contentPadding = PaddingValues(horizontal = 10.dp),
+            ) {
+                Text(action, style = MaterialTheme.typography.labelLarge)
+            }
         }
     }
 }
@@ -637,13 +874,21 @@ private fun GameCard(
     version: String,
     onLaunch: () -> Unit,
 ) {
+    val dark = isSystemInDarkTheme()
+    val shape = RoundedCornerShape(20.dp)
+    // 磨砂玻璃：一块纯色半透明底，不做渐变
+    val glassColor = glassSurface()
+    val borderColor = glassBorderColor()
+    val titleColor = if (dark) MaterialTheme.colorScheme.onSurface else Color(0xFF0A2E2C)
+    val subColor = if (dark) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF2F6662)
+    val pillBg = if (dark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.62f)
+
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(
-                Brush.linearGradient(listOf(HeroTop, HeroMid, HeroBottom))
-            )
+            .clip(shape)
+            .background(glassColor)
+            .border(1.dp, borderColor, shape)
             .padding(18.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -655,7 +900,7 @@ private fun GameCard(
                     .clip(RoundedCornerShape(14.dp))
                     .border(
                         1.dp,
-                        HeroAccent.copy(alpha = 0.45f),
+                        if (dark) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.8f),
                         RoundedCornerShape(14.dp),
                     ),
                 contentScale = ContentScale.Crop,
@@ -665,53 +910,62 @@ private fun GameCard(
                 Text(
                     "Darkest Dungeon",
                     style = MaterialTheme.typography.titleLarge,
-                    color = HeroText,
+                    color = titleColor,
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
                     when {
-                        !packInstalled -> "数据包未导入，点下面导入一次"
-                        packSize <= 0L -> "数据包已导入 · 正在统计容量"
-                        else -> "数据包 ${DataPack.gb(packSize)} · $version"
+                        !packInstalled -> "数据包未导入"
+                        packSize <= 0L -> "数据包已就绪"
+                        else -> "${DataPack.gb(packSize)} · $version"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = HeroSub,
+                    color = subColor,
                 )
+            }
+            if (packInstalled) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(pillBg)
+                        .border(
+                            1.dp,
+                            if (dark) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.7f),
+                            RoundedCornerShape(50),
+                        )
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier
+                            .size(6.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(if (dark) Miku else Color(0xFF12A79C)),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        "就绪",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = subColor,
+                    )
+                }
             }
         }
 
         Spacer(Modifier.height(16.dp))
 
-        // 启动按钮轻微呼吸，视线引导到主操作；数据包没导入时保持静止
-        val pulse = rememberInfiniteTransition(label = "launchPulse")
-        val breath by pulse.animateFloat(
-            initialValue = 1f,
-            targetValue = 1.012f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(1600, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "launchScale",
-        )
         Button(
             onClick = onLaunch,
             enabled = packInstalled,
             shape = RoundedCornerShape(50),
             colors = ButtonDefaults.buttonColors(
-                containerColor = HeroAccent,
-                contentColor = Color(0xFF04302C),
-                disabledContainerColor = HeroAccent.copy(alpha = 0.28f),
-                disabledContentColor = Color(0xFF04302C).copy(alpha = 0.55f),
+                containerColor = if (dark) Color(0xFF7BEDE3) else Color(0xFF6FE6DA),
+                contentColor = Color(0xFF0A423D),
+                disabledContainerColor = Color(0xFF6FE6DA).copy(alpha = 0.35f),
+                disabledContentColor = Color(0xFF0A423D).copy(alpha = 0.45f),
             ),
             contentPadding = PaddingValues(vertical = 13.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .graphicsLayer {
-                    if (packInstalled) {
-                        scaleX = breath
-                        scaleY = breath
-                    }
-                },
+            modifier = Modifier.fillMaxWidth(),
         ) {
             Icon(Icons.Filled.PlayArrow, null, Modifier.size(20.dp))
             Spacer(Modifier.width(7.dp))
@@ -721,103 +975,177 @@ private fun GameCard(
                 fontWeight = FontWeight.Bold,
             )
         }
-
     }
 }
-
-@Composable
-private fun DataPackMissingCard(onPick: () -> Unit, onCheck: () -> Unit) {
-    val ctx = LocalContext.current
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-        Column(Modifier.padding(16.dp)) {
-            Text(
-                "还差游戏数据包",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "这个启动器只带运行时（约 11 MB），游戏本体数据要单独导入一次：选原版的 APK，" +
-                    "启动器会把里面 assets/nx 的 3.5 GB 数据抽出来放进自己的数据目录。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "导入后启动器就是个完整的游戏，mods 和存档路径跟官方版完全一样。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-            )
-            Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onPick, modifier = Modifier.weight(1f)) {
-                    Text("导入数据包")
-                }
-                OutlinedButton(onClick = onCheck, modifier = Modifier.weight(1f)) {
-                    Text("检查数据包")
-                }
-                OutlinedButton(
-                    onClick = { openDataPackDownload(ctx) },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("下载数据包")
-                }
-            }
-        }
-    }
-}
-
-/** 浏览器打开游戏 APK 下载页 */
-private const val DATA_PACK_DOWNLOAD_URL =
-    "https://dl.apkvision.org/darkest-dungeon/Darkest-Dungeon-v2.2.2-APKVISION.apk?v=0b84730f228f4308"
-
-private fun openDataPackDownload(ctx: android.content.Context) {
-    runCatching {
-        ctx.startActivity(
-            Intent(Intent.ACTION_VIEW, Uri.parse(DATA_PACK_DOWNLOAD_URL))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }
-}
-
 
 /**
  * 存档位选择器。
  *
  * 游戏里每个存档各有一份 mod 启用列表和加载顺序（`profile_N/persist.game.json` 的
- * `applied_ugcs_1_0`），所以这里必须先选「正在给哪个存档排」，下面的列表和拖动排序
- * 只影响这一个位子。
+ * `applied_ugcs_1_0`），所以要先选「正在给哪个存档排」。
+ * 展示成一条等宽分段：三段铺满整行，右侧不留空，也不额外加卡片。
  */
 @Composable
 private fun SlotPickerRow(
     slots: List<SaveSlots.Slot>,
     active: Int,
+    pending: Map<Int, List<String>> = emptyMap(),
     onSelect: (Int) -> Unit,
 ) {
     if (slots.isEmpty()) return
-    Column {
-        Spacer(Modifier.height(6.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            slots.forEach { slot ->
-                val selected = slot.index == active
-                AssistChip(
-                    onClick = { onSelect(slot.index) },
-                    label = {
-                        Text(
-                            buildString {
-                                append("存档 ${slot.index + 1}")
-                                if (!slot.hasSave) append("（空）")
-                                else if (slot.modCount >= 0) append(" · ${slot.modCount} 个")
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                    },
-                    leadingIcon = if (selected) {
-                        { Icon(Icons.Filled.Check, null, Modifier.size(14.dp)) }
-                    } else {
-                        null
-                    },
+    val current = slots.firstOrNull { it.index == active }
+    val queued = pending[active]
+    val primary = MaterialTheme.colorScheme.primary
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val track = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "存档",
+                style = MaterialTheme.typography.labelSmall,
+                letterSpacing = 1.2.sp,
+                color = muted,
+            )
+            Spacer(Modifier.width(10.dp))
+            Row(
+                Modifier
+                    .weight(1f)
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(track)
+                    .padding(3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                slots.forEachIndexed { i, slot ->
+                    val selected = slot.index == active
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .padding(end = if (i != slots.lastIndex) 2.dp else 0.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) primary.copy(alpha = 0.16f) else Color.Transparent)
+                            .clickable { onSelect(slot.index) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "%02d".format(slot.index + 1),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (selected) primary
+                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Box(
+                                Modifier
+                                    .size(4.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (!slot.hasSave) MaterialTheme.colorScheme.outlineVariant
+                                        else primary.copy(alpha = if (selected) 1f else 0.6f)
+                                    ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 选中槽位补一行信息：最后保存时间 + 记下的 mod 数，空槽位单独提示
+        val note = when {
+            current == null -> null
+            !current.hasSave && !queued.isNullOrEmpty() ->
+                "已记下 ${queued.size} 个 · 进入存档后写入"
+            !current.hasSave -> "未创建存档"
+            current.modified > 0 -> buildString {
+                append("上次保存 ")
+                append(SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(current.modified)))
+                if (current.modCount > 0) {
+                    append(" · ")
+                    append(current.modCount)
+                    append(" 个 mod")
+                }
+            }
+            else -> "已有存档"
+        }
+        if (note != null) {
+            Text(
+                note,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (!current!!.hasSave && !queued.isNullOrEmpty())
+                    MaterialTheme.colorScheme.tertiary
+                else muted.copy(alpha = 0.75f),
+                maxLines = 1,
+                modifier = Modifier.padding(top = 6.dp, start = 4.dp),
+            )
+        }
+    }
+}
+
+/** 顶栏搜索条：玻璃胶囊样式，和创意工坊页的搜索条保持一致 */
+@Composable
+private fun ModsSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    focusRequester: FocusRequester,
+    onClear: () -> Unit,
+) {
+    val focus = LocalFocusManager.current
+    Surface(
+        color = glassSurface(),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, glassBorderColor()),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .padding(start = 13.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Filled.Search,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(9.dp))
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (query.isEmpty()) {
+                    Text(
+                        "搜索已安装的 mod",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                    ),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester),
                 )
+            }
+            if (query.isNotEmpty()) {
+                IconButton(onClick = onClear, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        Icons.Filled.Clear,
+                        contentDescription = "清空",
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
@@ -829,9 +1157,9 @@ private fun SummaryRow(
     onToggleAll: (Boolean) -> Unit,
     onForceSync: () -> Unit,
     syncRunning: Boolean,
-    onStartSelecting: () -> Unit,
-    onPreconvertAll: () -> Unit = {},
-    preconvertBusy: Boolean = false,
+    onStartSelecting: () -> Unit = {},
+    canImport: Boolean = false,
+    onImport: () -> Unit = {},
 ) {
     val enabled = mods.count { it.enabled }
     val allOn = mods.isNotEmpty() && enabled == mods.size
@@ -839,100 +1167,119 @@ private fun SummaryRow(
     val pending = mods.any { it.sizeBytes < 0 }
     val toConvert = mods.count { it.enabled && !it.prepared }
     val total = mods.sumOf { if (it.sizeBytes > 0) it.sizeBytes else 0L }
-
-    Column {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            StatPill("已启用", "$enabled / ${mods.size}", Modifier.weight(1f))
-            StatPill("总体积", if (pending) "统计中" else humanSize(total), Modifier.weight(1f))
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(Modifier.fillMaxWidth()) {
+        // 第一行：分组标题 + 导入入口 + 全部开关
+        Row(
+            Modifier.fillMaxWidth().padding(start = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 "MOD 列表",
-                style = MaterialTheme.typography.labelMedium,
-                letterSpacing = 1.2.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelSmall,
+                letterSpacing = 1.4.sp,
+                color = muted,
             )
+            if (canImport && mods.isNotEmpty()) {
+                Spacer(Modifier.width(10.dp))
+                GlassActionChip("＋ 导入", onClick = onImport, small = true)
+            }
             Spacer(Modifier.weight(1f))
-            if (toConvert > 0) {
-                TextButton(
-                    onClick = onPreconvertAll,
-                    enabled = !preconvertBusy,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
+            Text(
+                "全部",
+                style = MaterialTheme.typography.labelSmall,
+                color = muted,
+            )
+            Spacer(Modifier.width(2.dp))
+            Switch(checked = allOn, onCheckedChange = onToggleAll)
+        }
+        Spacer(Modifier.height(4.dp))
+        // 第二行：统计 + 多选 / 强制同步
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.weight(1f).padding(start = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "$enabled",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    " / ${mods.size} 启用",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = muted,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    Modifier
+                        .size(3.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(MaterialTheme.colorScheme.outlineVariant),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (pending) "统计中…" else humanSize(total),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = muted,
+                    maxLines = 1,
+                )
+                if (toConvert > 0) {
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        if (preconvertBusy) "转换中…" else "预转换 $toConvert 个",
-                        style = MaterialTheme.typography.labelMedium,
+                        "$toConvert 待转换",
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.tertiary,
+                        maxLines = 1,
                     )
                 }
             }
             if (mods.isNotEmpty()) {
-                TextButton(
+                GlassActionChip("多选", onClick = onStartSelecting)
+                Spacer(Modifier.width(6.dp))
+                GlassActionChip(
+                    if (syncRunning) "同步中" else "强制同步",
                     onClick = onForceSync,
                     enabled = !syncRunning,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Text(
-                        if (syncRunning) "同步中…" else "强制同步",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                TextButton(
-                    onClick = onStartSelecting,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Text("多选", style = MaterialTheme.typography.labelMedium)
-                }
-                TextButton(
-                    onClick = { onToggleAll(!allOn) },
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Text(
-                        if (allOn) "全部关闭" else "全部开启",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
+                )
             }
         }
     }
 }
 
+/** 首页的小玻璃胶囊按钮：多选 / 强制同步 / 导入共用一套尺寸 */
 @Composable
-private fun StatPill(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier,
-    alert: Boolean = false,
-    onClick: (() -> Unit)? = null,
+private fun GlassActionChip(
+    text: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    small: Boolean = false,
 ) {
-    val container = if (alert) MaterialTheme.colorScheme.errorContainer
-    else MaterialTheme.colorScheme.surfaceVariant
-    val content = if (alert) MaterialTheme.colorScheme.onErrorContainer
-    else MaterialTheme.colorScheme.onSurface
-    val sub = if (alert) content.copy(alpha = 0.75f)
-    else MaterialTheme.colorScheme.onSurfaceVariant
-
-    Column(
-        modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(container)
-            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+    val accent = MaterialTheme.colorScheme.primary
+    val shape = RoundedCornerShape(50)
+    Box(
+        Modifier
+            .clip(shape)
+            .background(accent.copy(alpha = if (enabled) 0.12f else 0.05f))
+            .border(1.dp, accent.copy(alpha = if (enabled) 0.30f else 0.12f), shape)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(
+                horizontal = if (small) 9.dp else 12.dp,
+                vertical = if (small) 3.dp else 7.dp,
+            ),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
-            value,
-            style = MaterialTheme.typography.titleMedium,
-            color = content,
+            text,
+            style = if (small) MaterialTheme.typography.labelSmall
+            else MaterialTheme.typography.labelMedium,
+            color = if (enabled) accent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
         )
-        Text(label, style = MaterialTheme.typography.labelSmall, color = sub)
     }
 }
 
-/** 游戏设置 / 存档备份 / 分组 / 运行日志 四个入口 */
 @Composable
 private fun ToolsRow(
     onGame: () -> Unit,
@@ -940,40 +1287,106 @@ private fun ToolsRow(
     onModsBackup: () -> Unit,
     onGroups: () -> Unit,
 ) {
-    // 运行日志挪到设置页了（那里有启动器/游戏/崩溃诊断三个入口），这里保持一排四个
+    val shape = RoundedCornerShape(20.dp)
+    val entries = listOf(
+        Triple(ToolGlyph.Sliders, "游戏设置", onGame),
+        Triple(ToolGlyph.Calendar, "存档备份", onSaves),
+        Triple(ToolGlyph.Archive, "MOD 备份", onModsBackup),
+        Triple(ToolGlyph.Folder, "分组管理", onGroups),
+    )
     Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Modifier
+            .fillMaxWidth()
+            .height(62.dp)
+            .clip(shape)
+            .background(glassSurface())
+            .border(1.dp, glassBorderColor(), shape),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        ToolButton(Icons.Filled.Build, "游戏设置", onGame, Modifier.weight(1f))
-        ToolButton(Icons.Filled.DateRange, "存档备份", onSaves, Modifier.weight(1f))
-        ToolButton(Icons.Filled.Done, "Mods备份", onModsBackup, Modifier.weight(1f))
-        ToolButton(Icons.Filled.Menu, "分组", onGroups, Modifier.weight(1f))
+        entries.forEachIndexed { i, (glyph, label, action) ->
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clickable { action() },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                ToolGlyphIcon(glyph, MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.height(5.dp))
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (i != entries.lastIndex) {
+                Box(
+                    Modifier
+                        .width(1.dp)
+                        .height(24.dp)
+                        .background(glassBorderColor()),
+                )
+            }
+        }
     }
 }
 
+private enum class ToolGlyph { Sliders, Calendar, Archive, Folder }
+
+/** 手画的一套 24dp 线性图标，避免引入整套 material-icons-extended */
 @Composable
-private fun ToolButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    FilledTonalButton(
-        onClick = onClick,
-        modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        contentPadding = PaddingValues(vertical = 10.dp),
-    ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(icon, null, Modifier.size(18.dp))
-            Spacer(Modifier.height(3.dp))
-            Text(
-                label,
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+private fun ToolGlyphIcon(kind: ToolGlyph, tint: Color, size: Dp = 20.dp) {
+    Canvas(Modifier.size(size)) {
+        val u = this.size.minDimension / 24f
+        val sw = 1.7f * u
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        fun line(x1: Float, y1: Float, x2: Float, y2: Float) =
+            drawLine(tint, Offset(x1 * u, y1 * u), Offset(x2 * u, y2 * u), sw, StrokeCap.Round)
+
+        when (kind) {
+            ToolGlyph.Sliders -> {
+                listOf(7f, 12f, 17f).forEach { y -> line(3f, y, 21f, y) }
+                drawCircle(tint, 2f * u, Offset(8.5f * u, 7f * u))
+                drawCircle(tint, 2f * u, Offset(15.5f * u, 12f * u))
+                drawCircle(tint, 2f * u, Offset(10f * u, 17f * u))
+            }
+            ToolGlyph.Calendar -> {
+                drawRoundRect(
+                    tint,
+                    topLeft = Offset(3.5f * u, 5.5f * u),
+                    size = Size(17f * u, 15f * u),
+                    cornerRadius = CornerRadius(2.5f * u, 2.5f * u),
+                    style = stroke,
+                )
+                line(8f, 2.8f, 8f, 6.8f)
+                line(16f, 2.8f, 16f, 6.8f)
+                line(3.5f, 10.5f, 20.5f, 10.5f)
+            }
+            ToolGlyph.Archive -> {
+                drawRoundRect(
+                    tint,
+                    topLeft = Offset(3.5f * u, 5.5f * u),
+                    size = Size(17f * u, 15f * u),
+                    cornerRadius = CornerRadius(2.5f * u, 2.5f * u),
+                    style = stroke,
+                )
+                line(3.5f, 10.5f, 20.5f, 10.5f)
+                line(9.5f, 14.5f, 14.5f, 14.5f)
+            }
+            ToolGlyph.Folder -> {
+                val path = Path().apply {
+                    moveTo(3.5f * u, 7f * u)
+                    lineTo(9.5f * u, 7f * u)
+                    lineTo(11.5f * u, 9.5f * u)
+                    lineTo(20.5f * u, 9.5f * u)
+                    lineTo(20.5f * u, 19f * u)
+                    lineTo(3.5f * u, 19f * u)
+                    close()
+                }
+                drawPath(path, tint, style = stroke)
+            }
         }
     }
 }
@@ -990,42 +1403,45 @@ private fun ModRow(
     dragging: Boolean = false,
     selectionMode: Boolean = false,
     selected: Boolean = false,
+    first: Boolean = false,
+    last: Boolean = false,
 ) {
-    Card(
-        onClick = onClick,
-        modifier = modifier,
-        elevation = CardDefaults.cardElevation(defaultElevation = if (dragging) 10.dp else 0.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
-            else if (mod.enabled) MaterialTheme.colorScheme.surface
-            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-        ),
-        border = when {
-            dragging -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
-            selected -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
-            mod.enabled -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.16f))
-            else -> null
-        },
+    // 一组 mod 共用一张玻璃卡：行本身没有卡片，只在组的首尾切圆角，
+    // 行与行之间画一条发丝线。这样 40 多个 mod 也只有几张卡，不是 40 多个框。
+    Row(
+        modifier
+            .glassPanelRow(
+                first = first,
+                last = last,
+                enabled = mod.enabled,
+                highlight = dragging || selected,
+                elevation = if (dragging) 10.dp else 0.dp,
+            )
+            .clickable(onClick = onClick)
+            .padding(
+                start = if (selectionMode) 4.dp else 12.dp,
+                end = 6.dp,
+                top = 11.dp,
+                bottom = 11.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (selectionMode) {
+            Checkbox(
+                checked = selected,
+                onCheckedChange = { onClick() },
+                modifier = Modifier.size(40.dp),
+            )
+            Spacer(Modifier.width(2.dp))
+        }
         Row(
-            Modifier.fillMaxWidth().padding(start = if (selectionMode) 2.dp else 10.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
+            modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (selectionMode) {
-                Checkbox(
-                    checked = selected,
-                    onCheckedChange = { onClick() },
-                    modifier = Modifier.size(40.dp),
-                )
-                Spacer(Modifier.width(2.dp))
-            }
-            Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ModIcon(mod.iconFile, mod.displayName)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
+            ModIcon(mod.iconFile, mod.displayName, size = 46)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         mod.displayName,
                         style = MaterialTheme.typography.titleSmall,
@@ -1033,52 +1449,73 @@ private fun ModRow(
                         overflow = TextOverflow.Ellipsis,
                         color = if (mod.enabled) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        buildString {
-                            if (mod.version.isNotBlank()) append("v${mod.version}")
-                            if (mod.workshopId.isNotBlank()) {
-                                if (isNotEmpty()) append(" · ")
-                                append("工坊 ${mod.workshopId}")
+                    // 可更新：点这个徽标就是更新，行尾只留开关
+                    if (hasUpdate && !selectionMode) {
+                        Spacer(Modifier.width(6.dp))
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+                                .clickable(enabled = !busy, onClick = onUpdate)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (busy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(11.dp),
+                                    strokeWidth = 1.5.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Filled.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(12.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
                             }
-                            if (isEmpty()) append(mod.id)
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val state = when {
-                        !mod.enabled -> "已禁用"
-                        mod.prepared -> "已转换"
-                        else -> "进游戏时转换"
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                if (busy) "更新中" else "更新",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     }
-                    Text(
-                        if (mod.fileCount < 0) state
-                        else "$state · ${mod.fileCount} 文件 · ${humanSize(mod.sizeBytes)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (!mod.enabled) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                        else if (mod.prepared) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.tertiary,
-                        maxLines = 1,
-                    )
-                    if (hasUpdate) {
-                        Text(
-                            "工坊有新版本",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
+                }
+                Spacer(Modifier.height(2.dp))
+                val stateText = when {
+                    !mod.enabled -> "已禁用"
+                    mod.prepared -> "已转换"
+                    else -> "待转换"
+                }
+                val stateColor = when {
+                    !mod.enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                    mod.prepared -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.tertiary
+                }
+                Text(
+                    buildAnnotatedString {
+                        if (mod.version.isNotBlank()) append("v${mod.version} · ")
+                        withStyle(SpanStyle(color = stateColor, fontWeight = FontWeight.SemiBold)) {
+                            append(stateText)
+                        }
+                        append(" · ")
+                        append(
+                            if (mod.fileCount < 0) "统计中…"
+                            else humanSize(mod.sizeBytes)
                         )
-                    }
-                }
-                if (hasUpdate && !selectionMode) {
-                    TextButton(onClick = onUpdate, enabled = !busy) {
-                        Text("更新")
-                    }
-                }
-                if (!selectionMode) {
-                    Switch(checked = mod.enabled, onCheckedChange = onToggle)
-                }
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (!selectionMode) {
+                Switch(checked = mod.enabled, onCheckedChange = onToggle)
             }
         }
     }
@@ -1153,8 +1590,6 @@ private fun ModSheet(
     onToggle: (Boolean) -> Unit,
     onRename: (String) -> Boolean,
     onDelete: () -> Unit,
-    onPreconvert: () -> Unit = {},
-    preconverting: Boolean = false,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var confirmDelete by remember { mutableStateOf(false) }
@@ -1245,7 +1680,7 @@ private fun ModSheet(
             InfoLine(
                 "状态",
                 when {
-                    !mod.enabled -> "已禁用（project.xml 已改名，游戏不会加载）"
+                    !mod.enabled -> "已禁用"
                     mod.prepared -> "已转换为手机格式"
                     else -> "等游戏启动时自动转换"
                 }
@@ -1258,26 +1693,9 @@ private fun ModSheet(
                     Text(
                         "· $it",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = dangerColor(),
                     )
                 }
-            }
-
-            // 预转换：在启动器里先转成手机格式，启动游戏时引擎就不用现场转了
-            if (mod.enabled && !mod.prepared) {
-                Spacer(Modifier.height(14.dp))
-                Button(
-                    onClick = onPreconvert,
-                    enabled = !preconverting,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(if (preconverting) "正在转换…" else "现在就转换（不用等进游戏）")
-                }
-                Text(
-                    "也可以不转：点「启动游戏」时启动器会自动转换，游戏本身也会兜底",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
 
             Spacer(Modifier.height(18.dp))
@@ -1290,10 +1708,10 @@ private fun ModSheet(
                         Icons.Filled.Delete,
                         null,
                         Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.error,
+                        tint = dangerColor(),
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("删除", color = MaterialTheme.colorScheme.error)
+                    Text("删除", color = dangerColor())
                 }
                 Button(onClick = { onToggle(!mod.enabled) }, modifier = Modifier.weight(1f)) {
                     Text(if (mod.enabled) "禁用这个 mod" else "启用这个 mod")
@@ -1303,7 +1721,7 @@ private fun ModSheet(
     }
 
     if (confirmDelete) {
-        AlertDialog(
+        GlassDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text("删除 ${mod.displayName}？") },
             text = {
@@ -1313,7 +1731,7 @@ private fun ModSheet(
                 TextButton(onClick = {
                     confirmDelete = false
                     onDelete()
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                }) { Text("删除", color = dangerColor()) }
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = false }) { Text("取消") }
@@ -1347,7 +1765,7 @@ private fun RenameModDialog(
         runCatching { focus.requestFocus() }
     }
 
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
         title = { Text("自定义 mod 名称") },
         text = {
@@ -1383,7 +1801,7 @@ private fun RenameModDialog(
                         Text(
                             "恢复原名",
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.error,
+                            color = dangerColor(),
                         )
                     }
                 }
@@ -1420,8 +1838,9 @@ private fun InfoLine(label: String, value: String) {
 @Composable
 private fun EmptyHint(onImport: () -> Unit) {
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)),
-        shape = RoundedCornerShape(18.dp),
+        colors = glassCardColors(),
+        border = glassCardBorder(),
+        shape = RoundedCornerShape(20.dp),
     ) {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
@@ -1435,13 +1854,6 @@ private fun EmptyHint(onImport: () -> Unit) {
             )
             Spacer(Modifier.height(10.dp))
             Text("还没有 mod", style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "从工坊下载，或把 zip 导进来。解压过的文件夹请先压成 zip。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
             Spacer(Modifier.height(14.dp))
             Button(onClick = onImport, shape = RoundedCornerShape(50)) {
                 Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
@@ -1454,7 +1866,7 @@ private fun EmptyHint(onImport: () -> Unit) {
 
 @Composable
 private fun BusyDialog(text: String) {
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = {},
         confirmButton = {},
         title = { Text("处理中") },
@@ -1471,7 +1883,12 @@ private fun BusyDialog(text: String) {
 
 // ---------------- 分组 ----------------
 
-/** 分组段落标题：点一下折叠，未分组那段还能「全部移入」某个组 */
+/**
+ * 分组卡片的头部。
+ *
+ * 整组做成一张卡：头是卡片的顶（带圆角），下面的 mod 是卡片的行。
+ * 所以这里要画出「上圆角、下直角」的形状，跟组内的行接得上。
+ */
 @Composable
 private fun GroupHeader(
     title: String,
@@ -1481,14 +1898,27 @@ private fun GroupHeader(
     groups: List<ModGroup>,
     onToggle: () -> Unit,
     onMoveAll: (String?) -> Unit,
+    /** 一键全开/全关这一组；null 表示不显示（搜索中） */
+    onToggleMods: (() -> Unit)? = null,
+    /** 这一组里已启用几个，用来决定图标外观 */
+    enabledCount: Int = 0,
+    /** 卡片形状：折叠时上下都圆角，展开时上圆角下直角 */
+    @Suppress("UNUSED_PARAMETER")
+    shape2: RoundedCornerShape = RoundedCornerShape(14.dp),
 ) {
     var menu by remember { mutableStateOf(false) }
+    val allOn = count > 0 && enabledCount == count
+    val arrow by animateFloatAsState(
+        targetValue = if (expanded) 0f else -90f,
+        animationSpec = tween(180),
+        label = "groupArrow",
+    )
     // 吸顶段头需要不透明底挡住滚过来的列表内容；用页面背景色，观感和普通段头一致，不产生色带
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(top = 6.dp),
+                .padding(top = 16.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
@@ -1500,9 +1930,9 @@ private fun GroupHeader(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    if (expanded) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowRight,
+                    Icons.Filled.KeyboardArrowDown,
                     contentDescription = if (expanded) "收起" else "展开",
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(18.dp).rotate(arrow),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.width(4.dp))
@@ -1547,15 +1977,61 @@ private fun GroupHeader(
                     )
                 }
             }
+            // 分组一键开关：自己画的小开关，尺寸跟组名文字一样高，
+            // Material 的 Switch 默认太大了（0.8 缩放还是比文字高一倍）。
+            if (onToggleMods != null && count > 0) {
+                MiniSwitch(
+                    checked = allOn,
+                    onClick = onToggleMods,
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
         }
-        if (ungrouped && groups.isEmpty() && count > 0) {
-            Text(
-                "想分类的话，先点上排「分组」建一个组，再把它们移进去",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 22.dp, bottom = 2.dp),
-            )
-        }
+    }
+}
+
+/**
+ * 小号开关：高度跟 `titleSmall` 的文字（约 14sp）齐平。
+ *
+ * Material3 的 `Switch` 默认 52x32dp，哪怕缩到 0.8 也比旁边的组名高一倍，
+ * 在这种一行标题里很突兀。这个自己画：宽高按文字行高来，滑块是个小圆点。
+ */
+@Composable
+private fun MiniSwitch(
+    checked: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val track = if (checked) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+    val knob = if (checked) {
+        MaterialTheme.colorScheme.onPrimary
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    val height = 18.dp
+    val width = 32.dp
+    val knobSize = 14.dp
+    Row(
+        modifier = modifier
+            .height(height)
+            .width(width)
+            .clip(RoundedCornerShape(50))
+            .background(track)
+            .clickable { onClick() }
+            .padding(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = if (checked) Arrangement.End else Arrangement.Start,
+    ) {
+        Box(
+            Modifier
+                .size(knobSize)
+                .clip(RoundedCornerShape(50))
+                .background(knob),
+        )
     }
 }
 
@@ -1568,7 +2044,7 @@ private fun GroupMenu(
     onPick: (String?) -> Unit,
     showUngrouped: Boolean = true,
 ) {
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+    GlassDropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         if (showUngrouped) {
             DropdownMenuItem(
                 text = { Text(ModGroups.UNGROUPED) },
@@ -1596,63 +2072,71 @@ private fun SelectionBar(
     onCancel: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 3.dp,
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Surface(
+            color = glassSurface(),
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, glassBorderColor()),
+            shadowElevation = 10.dp,
         ) {
-            Text("已选 $count", style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.weight(1f))
-            TextButton(
-                onClick = onSelectAll,
-                contentPadding = PaddingValues(horizontal = 8.dp),
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    if (count == total && total > 0) "取消全选" else "全选",
-                    style = MaterialTheme.typography.labelMedium,
-                )
-            }
-            Box {
-                Button(
-                    onClick = { menu = true },
-                    enabled = count > 0,
-                    shape = RoundedCornerShape(50),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                Text("已选 $count", style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.weight(1f))
+                TextButton(
+                    onClick = onSelectAll,
+                    contentPadding = PaddingValues(horizontal = 8.dp),
                 ) {
-                    Text("移动到", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        if (count == total && total > 0) "取消全选" else "全选",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
                 }
-                GroupMenu(
-                    expanded = menu,
-                    groups = groups,
-                    onDismiss = { menu = false },
-                    onPick = { gid ->
-                        menu = false
-                        onMove(gid)
-                    },
-                )
-            }
-            TextButton(
-                onClick = onDelete,
-                enabled = count > 0,
-                contentPadding = PaddingValues(horizontal = 8.dp),
-            ) {
-                Text(
-                    "删除",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (count > 0) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            TextButton(
-                onClick = onCancel,
-                contentPadding = PaddingValues(horizontal = 8.dp),
-            ) {
-                Text("取消", style = MaterialTheme.typography.labelMedium)
+                Box {
+                    Button(
+                        onClick = { menu = true },
+                        enabled = count > 0,
+                        shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text("移动", style = MaterialTheme.typography.labelMedium)
+                    }
+                    GroupMenu(
+                        expanded = menu,
+                        groups = groups,
+                        onDismiss = { menu = false },
+                        onPick = { gid ->
+                            menu = false
+                            onMove(gid)
+                        },
+                    )
+                }
+                IconButton(onClick = onDelete, enabled = count > 0, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = "删除",
+                        modifier = Modifier.size(19.dp),
+                        tint = if (count > 0) dangerColor()
+                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                    )
+                }
+                IconButton(onClick = onCancel, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        Icons.Filled.Clear,
+                        contentDescription = "取消",
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
@@ -1707,7 +2191,7 @@ private fun GroupManagerDialog(
     var deleteTarget by remember { mutableStateOf<ModGroup?>(null) }
     var moveMenu by remember { mutableStateOf(false) }
 
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
         title = { Text("分组管理") },
         text = {
@@ -1716,13 +2200,6 @@ private fun GroupManagerDialog(
                     .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState())
             ) {
-                Text(
-                    "分组只是启动器里的分类，不会动 mods 里的文件夹，游戏照旧读取。" +
-                        "列表里长按某个 mod 可以拖动排序，点“多选”可批量移动。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(12.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = newName,
@@ -1752,7 +2229,7 @@ private fun GroupManagerDialog(
                     Text(
                         it,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = dangerColor(),
                     )
                 }
                 Spacer(Modifier.height(12.dp))
@@ -1799,7 +2276,7 @@ private fun GroupManagerDialog(
                                 Icons.Filled.Delete,
                                 "删除分组",
                                 Modifier.size(16.dp),
-                                tint = MaterialTheme.colorScheme.error,
+                                tint = dangerColor(),
                             )
                         }
                     }
@@ -1845,7 +2322,7 @@ private fun GroupManagerDialog(
     }
 
     deleteTarget?.let { g ->
-        AlertDialog(
+        GlassDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("删除分组「${g.name}」？") },
             text = { Text("组里的 mod 不会被删除，只会回到未分组。") },
@@ -1853,7 +2330,7 @@ private fun GroupManagerDialog(
                 TextButton(onClick = {
                     onDelete(g.id)
                     deleteTarget = null
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                }) { Text("删除", color = dangerColor()) }
             },
             dismissButton = {
                 TextButton(onClick = { deleteTarget = null }) { Text("取消") }
@@ -1871,7 +2348,7 @@ private fun NameDialog(
 ) {
     var text by remember { mutableStateOf(initial) }
     var error by remember { mutableStateOf<String?>(null) }
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
@@ -1890,7 +2367,7 @@ private fun NameDialog(
                     Text(
                         it,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = dangerColor(),
                     )
                 }
             }

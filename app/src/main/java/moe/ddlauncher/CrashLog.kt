@@ -2,6 +2,8 @@ package moe.ddlauncher
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -29,6 +31,7 @@ object CrashLog {
     private const val SESSION_FILE = "last-session.json"
     private const val REPORT_FILE = "last-report.txt"
     private const val GOOD_FILE = "last-good.json"
+    private const val LIVE_FILE = "live-nx.log"
     private const val GRACE_MS = 15_000L
     private const val MAX_LOG_CHARS = 320_000
     private const val MAX_FILTERED_LINES = 1600
@@ -73,6 +76,7 @@ object CrashLog {
         val reportGenerated: Boolean,
         val mods: List<ModSnapshot>,
         val disabledCount: Int,
+        val nxOffset: Long = 0L,
         val conflicts: List<ConflictSnapshot>,
     )
 
@@ -94,6 +98,8 @@ object CrashLog {
     @Synchronized
     fun begin(ctx: Context, mods: List<ModInfo>, conflicts: List<Conflict>) {
         val now = System.currentTimeMillis()
+        Live.reset(ctx)
+        val nxOffset = runCatching { nxReportFile(ctx).length() }.getOrDefault(0L)
         val enabled = mods.filter { it.enabled }
         val session = Session(
             id = now.toString(),
@@ -115,6 +121,7 @@ object CrashLog {
                 )
             },
             disabledCount = mods.count { !it.enabled },
+            nxOffset = nxOffset,
             conflicts = conflicts.map {
                 ConflictSnapshot(it.path, it.mods, it.isData)
             },
@@ -160,9 +167,11 @@ object CrashLog {
             return Check(retryAfterMs = GRACE_MS - age)
         }
 
-        val logs = collectLogs(session)
-        val crashed = crashLines(logs).isNotEmpty()
-        val report = buildReport(ctx, session, logs, crashed)
+        Live.stop()
+        val logs = collectLogs(ctx, session)
+        val nx = analyzeNx(readNxNew(ctx, session))
+        val crashed = crashLines(logs).isNotEmpty() || nx.crashes.isNotEmpty()
+        val report = buildReport(ctx, session, logs, nx, crashed)
         writeReport(ctx, report)
         writeSession(
             ctx,
@@ -189,9 +198,10 @@ object CrashLog {
     fun reportNow(ctx: Context): String {
         val session = readSession(ctx)
             ?: return "还没有启动过游戏，暂时没有可分析的会话。\n先启动一次游戏，退出后再点“崩溃诊断”。"
-        val logs = collectLogs(session)
-        val crashed = crashLines(logs).isNotEmpty()
-        val report = buildReport(ctx, session, logs, crashed)
+        val logs = collectLogs(ctx, session)
+        val nx = analyzeNx(readNxNew(ctx, session))
+        val crashed = crashLines(logs).isNotEmpty() || nx.crashes.isNotEmpty()
+        val report = buildReport(ctx, session, logs, nx, crashed)
         writeReport(ctx, report)
         writeSession(ctx, session.copy(reportGenerated = true))
         DdLog.i(ctx, TAG, "manual report id=${session.id} crashed=$crashed")
@@ -202,13 +212,53 @@ object CrashLog {
         File(crashDir(ctx), REPORT_FILE).absolutePath
 
     fun clear(ctx: Context) {
+        Live.stop()
         runCatching { crashDir(ctx).deleteRecursively() }
+    }
+
+    data class Suspect(val dirName: String, val title: String, val reason: String)
+
+    /** 对比上次正常退出，找出本次新增或版本变化的 MOD，用作崩溃排查对象。 */
+    fun suspects(ctx: Context): List<Suspect> {
+        val session = readSession(ctx) ?: return emptyList()
+        val baseline = readGood(ctx) ?: return emptyList()
+        val baseByKey = baseline.associateBy(::modKey)
+        return session.mods.mapNotNull { mod ->
+            val old = baseByKey[modKey(mod)]
+            when {
+                old == null -> Suspect(mod.dirName, mod.title, "新增")
+                old.version != mod.version -> Suspect(mod.dirName, mod.title, "版本变化")
+                else -> null
+            }
+        }
+    }
+
+    fun hasGoodBaseline(ctx: Context): Boolean = readGood(ctx) != null
+
+    /** 用系统分享面板导出崩溃报告；返回空串表示已经打开面板。 */
+    fun exportReport(ctx: Context): String {
+        val f = File(crashDir(ctx), REPORT_FILE)
+        if (!f.isFile || f.length() == 0L) return "还没有可导出的崩溃报告"
+        return runCatching {
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Darkest 崩溃诊断")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(send, "导出崩溃诊断")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            ctx.startActivity(chooser)
+            ""
+        }.getOrElse { "导出失败：${it.message ?: it.javaClass.simpleName}" }
     }
 
     private fun buildReport(
         ctx: Context,
         session: Session,
         rawLogs: String,
+        nx: NxAnalysis,
         crashed: Boolean,
     ): String {
         val hits = crashLines(rawLogs)
@@ -235,7 +285,16 @@ object CrashLog {
             appendLine("结束时间: ${if (session.endedAt > 0) dateText(session.endedAt) else "未记录"}")
             appendLine("会话 ID: ${session.id}")
             appendLine("进程状态: ${if (isGameAlive(ctx)) "仍在运行" else "已退出"}")
-            appendLine("崩溃判定: ${if (crashed) "检测到 FATAL / native crash / ANR 迹象" else "暂未检测到崩溃标记"}")
+            appendLine(
+                "崩溃判定: " + if (crashed) {
+                    "检测到崩溃（" + listOfNotNull(
+                        "系统日志".takeIf { hits.isNotEmpty() },
+                        "nx-report CRASH".takeIf { nx.crashes.isNotEmpty() },
+                    ).joinToString(" / ").ifEmpty { "异常退出" } + "）"
+                } else {
+                    "暂未检测到崩溃标记"
+                },
+            )
             if (!crashed && stopLines(rawLogs).isNotEmpty()) {
                 appendLine("退出迹象: 进程被结束（划掉最近任务、系统清理或强停也会这样，不算崩溃）")
             }
@@ -250,6 +309,33 @@ object CrashLog {
                 }
             } else {
                 hits.take(80).forEach { appendLine(it) }
+            }
+            appendLine()
+
+            appendLine("== 引擎日志 nx-report ==")
+            if (nx.bytes <= 0L) {
+                appendLine("（本次启动后 nx-report 没有新增内容）")
+            } else {
+                appendLine("本次新增 ${fmtBytes(nx.bytes)} · FAILURE ${nx.failureTotal} 行（重复项已折叠）")
+                if (nx.crashes.isEmpty()) {
+                    appendLine("（没有 CRASH 记录）")
+                } else {
+                    nx.crashes.forEachIndexed { index, block ->
+                        appendLine(buildString {
+                            append("---- CRASH ${index + 1}")
+                            if (block.count > 1) append(" ×${block.count}")
+                            append(" ----")
+                        })
+                        block.lines.forEach { line ->
+                            appendLine(if (line.contains("CRASH")) ">>> $line" else "    $line")
+                        }
+                    }
+                }
+                if (nx.failureGroups.isNotEmpty()) {
+                    appendLine()
+                    appendLine("FAILURE 分类:")
+                    nx.failureGroups.forEach { (label, count) -> appendLine("  $count × $label") }
+                }
             }
             appendLine()
 
@@ -331,14 +417,120 @@ object CrashLog {
         }
     }
 
+    private data class NxText(val text: String, val bytes: Long)
+
+    private data class CrashBlock(val lines: List<String>, val count: Int)
+
+    private data class NxAnalysis(
+        val crashes: List<CrashBlock>,
+        val failureGroups: List<Pair<String, Int>>,
+        val failureTotal: Int,
+        val bytes: Long,
+    )
+
+    /**
+     * 只读 nx-report 在本次启动之后追加的部分。
+     *
+     * nx-report 是引擎自己追加写的，没有会话分隔和时间戳；靠 begin() 记下的文件长度
+     * 做 offset，才能把「这次」的 CRASH 和历史上那 7 条区分开。
+     */
+    private fun readNxNew(ctx: Context, session: Session): NxText {
+        val f = nxReportFile(ctx)
+        if (!f.isFile) return NxText("", 0L)
+        val len = runCatching { f.length() }.getOrDefault(0L)
+        val offset = if (session.nxOffset in 0L..len) session.nxOffset else 0L
+        val take = (len - offset).coerceIn(0L, 8_000_000L)
+        val text = runCatching {
+            java.io.RandomAccessFile(f, "r").use { raf ->
+                raf.seek(offset)
+                val buf = ByteArray(take.toInt())
+                raf.readFully(buf)
+                String(buf, Charsets.UTF_8)
+            }
+        }.getOrDefault("")
+        return NxText(text, take)
+    }
+
+    private fun analyzeNx(nx: NxText): NxAnalysis {
+        if (nx.text.isBlank()) return NxAnalysis(emptyList(), emptyList(), 0, nx.bytes)
+        val lines = nx.text.lines()
+        val blocks = LinkedHashMap<String, CrashBlock>()
+        val counts = LinkedHashMap<String, Int>()
+        val groups = HashMap<String, Int>()
+        var failureTotal = 0
+        lines.forEachIndexed { index, raw ->
+            val line = raw.trimEnd()
+            if (line.startsWith("FAILURE", ignoreCase = true)) {
+                failureTotal++
+                val key = failureKey(line)
+                groups[key] = (groups[key] ?: 0) + 1
+            }
+            if (!line.contains("CRASH")) return@forEachIndexed
+            val key = crashKey(line)
+            val seen = counts[key] ?: 0
+            counts[key] = seen + 1
+            if (seen == 0) {
+                val start = (index - 20).coerceAtLeast(0)
+                val end = (index + 20).coerceAtMost(lines.size - 1)
+                blocks[key] = CrashBlock(lines.subList(start, end + 1).map { it.trimEnd() }, 1)
+            }
+        }
+        val blockList = blocks.map { (key, block) ->
+            CrashBlock(block.lines, counts[key] ?: 1)
+        }.take(8)
+        val topGroups = groups.entries.sortedByDescending { it.value }.take(24)
+            .map { it.key to it.value }
+        return NxAnalysis(blockList, topGroups, failureTotal, nx.bytes)
+    }
+
+    /** 同一线程 + 同一组堆栈地址视为同一种崩溃，多条只保留一份。 */
+    private fun crashKey(line: String): String {
+        val thread = Regex("""\[([^\]]+?)\s+tid""").find(line)?.groupValues?.get(1) ?: ""
+        val frames = line.substringAfter("frames:", "").trim()
+        return "$thread|$frames"
+    }
+
+    private fun failureKey(line: String): String {
+        val s = line.trim()
+        return when {
+            s.contains("audio stream error", ignoreCase = true) ->
+                "音频设备断开（AAUDIO_ERROR_DISCONNECTED）"
+            s.contains("audio out", ignoreCase = true) && s.contains("made again", ignoreCase = true) ->
+                "音频输出重建"
+            s.contains("strlcpy", ignoreCase = true) ->
+                "strlcpy 字符串截断（疑似资源名/路径过长，单条通常无害）"
+            s.contains("No such file", ignoreCase = true) || s.contains("fs open", ignoreCase = true) -> {
+                val path = Regex("""fs open\s+(\S+)""").find(s)?.groupValues?.get(1)
+                if (path.isNullOrBlank()) "缺文件（路径被截断）"
+                else "缺文件: " + path.substringBeforeLast('/', path)
+            }
+            else -> s.replace(Regex("""\b\d+\b"""), "#").take(160)
+        }
+    }
+
+    private fun fmtBytes(n: Long): String = when {
+        n >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", n / 1048576.0)
+        n >= 1024L -> "${n / 1024} KB"
+        else -> "$n B"
+    }
+
     private fun tailForReport(raw: String): String {
         if (raw.length <= MAX_LOG_CHARS) return raw
         val half = MAX_LOG_CHARS / 2
         return raw.take(half) + "\n\n……日志中间已截断……\n\n" + raw.takeLast(half)
     }
 
-    private fun collectLogs(session: Session): String {
-        val blocks = ArrayList<String>(3)
+    private fun collectLogs(ctx: Context, session: Session): String {
+        val blocks = ArrayList<String>(4)
+        val live = readLive(ctx)
+        if (live.isNotBlank()) {
+            val liveLines = live.lines()
+            blocks += buildString {
+                appendLine("===== live（游戏运行期间按 pid 抓取）=====")
+                appendLine("${liveLines.size} lines")
+                liveLines.takeLast(MAX_FILTERED_LINES).forEach(::appendLine)
+            }
+        }
         listOf("main", "system", "crash").forEach { buffer ->
             val lines = runLogcat(buffer, session.startedAtText)
                 .let { filterSince(it, session.startedAtText) }
@@ -432,6 +624,17 @@ object CrashLog {
     private fun crashDir(ctx: Context): File =
         File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "crash").apply { mkdirs() }
 
+    private fun nxReportFile(ctx: Context): File =
+        File(File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "nx"), "nx-report.txt")
+
+    private fun readLive(ctx: Context): String = runCatching {
+        val f = File(crashDir(ctx), LIVE_FILE)
+        if (!f.isFile) "" else {
+            val text = f.readText(Charsets.UTF_8)
+            if (text.length > 500_000) text.takeLast(500_000) else text
+        }
+    }.getOrDefault("")
+
     private fun sessionFile(ctx: Context): File = File(crashDir(ctx), SESSION_FILE)
 
     private fun writeSession(ctx: Context, session: Session) {
@@ -458,6 +661,7 @@ object CrashLog {
             .put("reportGenerated", session.reportGenerated)
             .put("mods", mods)
             .put("disabled", session.disabledCount)
+            .put("nxOffset", session.nxOffset)
             .put("conflicts", conflicts)
         runCatching { sessionFile(ctx).writeText(obj.toString(2), Charsets.UTF_8) }
     }
@@ -535,6 +739,7 @@ object CrashLog {
             reportGenerated = o.optBoolean("reportGenerated"),
             mods = mods,
             disabledCount = o.optInt("disabled"),
+            nxOffset = o.optLong("nxOffset"),
             conflicts = conflicts,
         )
     }.getOrNull()
@@ -550,4 +755,91 @@ object CrashLog {
 
     private fun dateText(at: Long): String =
         SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date(at))
+
+    /**
+     * 游戏运行期间持续抓 :nx 日志。
+     *
+     * logcat 是环形缓冲区，长会话退出后再用 `logcat -d` 往往只剩最后几条；这里在游戏
+     * 还活着时就按 pid 把输出落到 live-nx.log，文件超过 2.5 MB 后只保留尾部 1.5 MB。
+     */
+    object Live {
+        private const val MAX_BYTES = 2_500_000L
+        private const val KEEP_BYTES = 1_500_000L
+
+        private var process: Process? = null
+        private var worker: Thread? = null
+        private var pid = 0
+
+        @Synchronized
+        fun reset(ctx: Context) {
+            stop()
+            runCatching { File(crashDir(ctx), LIVE_FILE).delete() }
+        }
+
+        @Synchronized
+        fun start(ctx: Context, gamePid: Int) {
+            if (pid == gamePid && process?.isAlive == true) return
+            stop()
+            val file = File(crashDir(ctx), LIVE_FILE)
+            runCatching { file.writeText("", Charsets.UTF_8) }
+            val p = runCatching {
+                ProcessBuilder("logcat", "-v", "time", "--pid=$gamePid")
+                    .redirectErrorStream(true)
+                    .start()
+            }.getOrNull() ?: return
+            pid = gamePid
+            process = p
+            worker = Thread({
+                runCatching {
+                    var out = file.outputStream().buffered()
+                    var written = 0L
+                    var lastFlush = System.currentTimeMillis()
+                    try {
+                        p.inputStream.bufferedReader().use { reader ->
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                val bytes = (line + "\n").toByteArray(Charsets.UTF_8)
+                                out.write(bytes)
+                                written += bytes.size
+                                if (System.currentTimeMillis() - lastFlush > 1200L) {
+                                    out.flush()
+                                    lastFlush = System.currentTimeMillis()
+                                }
+                                if (written > MAX_BYTES) {
+                                    out.flush()
+                                    val all = runCatching { file.readBytes() }.getOrNull() ?: ByteArray(0)
+                                    var from = (all.size - KEEP_BYTES).toInt().coerceAtLeast(0)
+                                    while (from < all.size && all[from] != '\n'.code.toByte()) from++
+                                    val tail = if (from < all.size) all.copyOfRange(from, all.size) else all
+                                    out.close()
+                                    val tmp = File(file.absolutePath + ".tmp")
+                                    tmp.writeBytes(tail)
+                                    tmp.renameTo(file)
+                                    out = file.outputStream().buffered()
+                                    written = tail.size.toLong()
+                                }
+                            }
+                        }
+                    } finally {
+                        runCatching { out.flush() }
+                        runCatching { out.close() }
+                    }
+                }
+            }, "nx-live-log").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        @Synchronized
+        fun stop() {
+            val p = process
+            process = null
+            pid = 0
+            runCatching { p?.destroy() }
+            val w = worker
+            worker = null
+            runCatching { w?.join(800L) }
+        }
+    }
 }

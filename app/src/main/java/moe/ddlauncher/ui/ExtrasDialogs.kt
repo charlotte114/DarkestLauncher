@@ -62,24 +62,17 @@ fun SaveDialog(
     var pendingRestore by remember { mutableStateOf<SaveRepo.Snapshot?>(null) }
     var pendingWipe by remember { mutableStateOf(false) }
 
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
         title = { Text("存档备份", fontWeight = FontWeight.SemiBold) },
         text = {
             Column {
                 Text(
-                    "备份存在 ${SaveRepo.snapDir().absolutePath.replace("/storage/emulated/0", "内部存储")}，" +
-                        "卸载 App 也不会跟着删。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "游戏存档：…/files/nx/save",
+                    "备份目录：${SaveRepo.snapDir().absolutePath.replace("/storage/emulated/0", "内部存储")}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = onBackup,
                     enabled = !busy,
@@ -99,20 +92,13 @@ fun SaveDialog(
                 ) {
                     Text("从 zip 导入存档")
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "选一个存档 zip（别人给的、电脑上拷的、网盘下的都行）。导入前会自动把现在的存档" +
-                        "备份一份，导入的包也会留在下面的列表里。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { snapshots.firstOrNull()?.let { onExportDefault(it.id) } },
                         enabled = !busy && snapshots.isNotEmpty(),
                         modifier = Modifier.weight(1f),
-                    ) { Text("最新备份导出到 Download", style = MaterialTheme.typography.labelMedium) }
+                    ) { Text("导出最新备份", style = MaterialTheme.typography.labelMedium) }
                     OutlinedButton(
                         onClick = { snapshots.firstOrNull()?.let { onExport(it.id) } },
                         enabled = !busy && snapshots.isNotEmpty(),
@@ -127,15 +113,9 @@ fun SaveDialog(
                 ) {
                     Text(
                         "一键清空备份历史",
-                        color = MaterialTheme.colorScheme.error,
+                        color = dangerColor(),
                     )
                 }
-                Text(
-                    "删掉旧的历史快照，只保留最新一份备份。" +
-                        "游戏当前存档（…/files/nx/save）完全不受影响。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 if (!exportNote.isNullOrBlank()) {
                     Spacer(Modifier.height(6.dp))
                     Text(
@@ -147,8 +127,8 @@ fun SaveDialog(
                 Spacer(Modifier.height(12.dp))
                 if (snapshots.isEmpty()) {
                     Text(
-                        if (Game.saveDir().isDirectory) "还没有备份过"
-                        else "还没开始过游戏（找不到存档目录），进一次游戏再来备份",
+                        if (Game.saveDir().isDirectory) "还没有备份"
+                        else "还没有存档",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -181,7 +161,7 @@ fun SaveDialog(
                                         contentPadding = PaddingValues(horizontal = 4.dp),
                                     ) {
                                         Text("删除", style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.error)
+                                            color = dangerColor())
                                     }
                                 }
                                 HorizontalDivider()
@@ -195,13 +175,12 @@ fun SaveDialog(
     )
 
     pendingRestore?.let { snap ->
-        AlertDialog(
+        GlassDialog(
             onDismissRequest = { pendingRestore = null },
             title = { Text("还原存档？") },
             text = {
                 Text(
-                    "会用 ${snap.timeText} 的备份覆盖当前存档。\n" +
-                        "覆盖前会自动把现在的存档另存一份，不怕点错。",
+                    "会用 ${snap.timeText} 的备份覆盖当前存档。",
                 )
             },
             confirmButton = {
@@ -217,20 +196,19 @@ fun SaveDialog(
     }
 
     if (pendingWipe) {
-        AlertDialog(
+        GlassDialog(
             onDismissRequest = { pendingWipe = false },
             title = { Text("清空备份历史？") },
             text = {
                 Text(
-                    "会删掉 ${snapshots.size - 1} 份历史快照，只保留最新一份（${snapshots.first().timeText}）。\n" +
-                        "游戏当前存档不受影响，备份列表里随时可以还原。",
+                    "会删掉 ${snapshots.size - 1} 份历史快照，只保留最新一份（${snapshots.first().timeText}）。",
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
                     pendingWipe = false
                     onWipe()
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                }) { Text("删除", color = dangerColor()) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingWipe = false }) { Text("取消") }
@@ -252,25 +230,17 @@ fun ModsBackupDialog(
     var pendingRestore by remember { mutableStateOf<ModsBackup.Snapshot?>(null) }
     var pendingDelete by remember { mutableStateOf<ModsBackup.Snapshot?>(null) }
 
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
         title = { Text("Mods 备份", fontWeight = FontWeight.SemiBold) },
         text = {
             Column {
                 Text(
-                    "备份存在 ${ModsBackup.snapDir().absolutePath.replace("/storage/emulated/0", "内部存储")}，" +
-                        "卸载 App 不会跟着删，最多留 5 份。",
+                    "备份目录：${ModsBackup.snapDir().absolutePath.replace("/storage/emulated/0", "内部存储")}（最多 5 份）",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "备份包含全部 mod 文件和转换指纹（.port-switch），还原后不用重新转换。" +
-                        "还原前先关掉游戏，否则文件被占用会失败。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
                 Button(onClick = onBackup, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                     if (busy) {
                         CircularProgressIndicator(Modifier.height(16.dp), strokeWidth = 2.dp)
@@ -309,7 +279,7 @@ fun ModsBackupDialog(
                                         contentPadding = PaddingValues(horizontal = 4.dp),
                                     ) {
                                         Text("删除", style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.error)
+                                            color = dangerColor())
                                     }
                                 }
                                 HorizontalDivider()
@@ -323,13 +293,12 @@ fun ModsBackupDialog(
     )
 
     pendingRestore?.let { snap ->
-        AlertDialog(
+        GlassDialog(
             onDismissRequest = { pendingRestore = null },
             title = { Text("还原 mods？") },
             text = {
                 Text(
-                    "会用 ${snap.timeText} 的备份替换当前 mods 目录。\n" +
-                        "还原前请先关掉游戏；还原完启动器会重新扫一遍 mod 列表。",
+                    "会用 ${snap.timeText} 的备份替换当前 mods 目录。请先关掉游戏。",
                 )
             },
             confirmButton = {
@@ -345,17 +314,17 @@ fun ModsBackupDialog(
     }
 
     pendingDelete?.let { snap ->
-        AlertDialog(
+        GlassDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("删除备份？") },
             text = {
-                Text("删掉 ${snap.timeText} 的 mods 备份（${SaveRepo.sizeText(snap.sizeBytes)}）。游戏里的 mods 不受影响。")
+                Text("删掉 ${snap.timeText} 的备份？")
             },
             confirmButton = {
                 TextButton(onClick = {
                     pendingDelete = null
                     onDelete(snap.id)
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                }) { Text("删除", color = dangerColor()) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) { Text("取消") }
@@ -375,11 +344,14 @@ fun LogDialog(
     onDismiss: () -> Unit,
     /** 打开时默认选中哪一份：0 启动器 / 1 游戏 / 2 崩溃诊断 */
     initialTab: Int = 0,
+    onExport: (() -> Unit)? = null,
+    onDisableSuspects: (() -> Unit)? = null,
+    onRestoreSuspects: (() -> Unit)? = null,
 ) {
     // 记录当前在看哪一份，好高亮选中的按钮
     var tab by remember(initialTab) { mutableStateOf(initialTab) }
 
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
         title = { Text("运行日志", fontWeight = FontWeight.SemiBold) },
         text = {
@@ -420,6 +392,38 @@ fun LogDialog(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             else -> LogText(text)
+                        }
+                    }
+                }
+                if (tab == 2 && (onExport != null || onDisableSuspects != null || onRestoreSuspects != null)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (onExport != null) {
+                            TextButton(
+                                onClick = onExport,
+                                enabled = !busy && !text.isNullOrEmpty(),
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                modifier = Modifier.height(32.dp),
+                            ) { Text("导出", style = MaterialTheme.typography.labelSmall) }
+                        }
+                        if (onDisableSuspects != null) {
+                            TextButton(
+                                onClick = onDisableSuspects,
+                                enabled = !busy,
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                modifier = Modifier.height(32.dp),
+                            ) { Text("禁用新增", style = MaterialTheme.typography.labelSmall) }
+                        }
+                        if (onRestoreSuspects != null) {
+                            TextButton(
+                                onClick = onRestoreSuspects,
+                                enabled = !busy,
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                modifier = Modifier.height(32.dp),
+                            ) { Text("恢复", style = MaterialTheme.typography.labelSmall) }
                         }
                     }
                 }

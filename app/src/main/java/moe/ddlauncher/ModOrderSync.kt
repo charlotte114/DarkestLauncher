@@ -39,11 +39,14 @@ object ModOrderSync {
         val saves: Int = 0,
         val changed: Int = 0,
         val mods: Int = 0,
+        /** 这个槽位还没有 persist.game.json（跟「结构不认识」不是一回事） */
+        val noSaveYet: Boolean = false,
         val skipped: List<String> = emptyList(),
         val notes: List<String> = emptyList(),
     ) {
         val summary: String
             get() = when {
+                noSaveYet -> "存档 ${slot + 1} 还没建，顺序先记下了，进游戏建好档后自动补写"
                 saves == 0 -> "存档 ${slot + 1} 还不存在，进游戏建一个档再同步"
                 changed == 0 && skipped.size >= saves -> "存档 ${slot + 1} 结构不认识，跳过了"
                 changed == 0 -> "存档 ${slot + 1} 的启用状态和顺序已经一致（$mods 个 mod）"
@@ -60,7 +63,14 @@ object ModOrderSync {
     fun sync(ordered: List<ModInfo>, slot: Int = 0): Result {
         val enabled = ordered.filter { it.enabled }
         val file = SaveSlots.gameFile(slot)
-        if (!file.isFile) return Result(slot = slot, skipped = listOf(file.absolutePath))
+        if (!file.isFile) {
+            return Result(
+                slot = slot,
+                mods = enabled.size,
+                noSaveYet = true,
+                skipped = listOf(file.absolutePath),
+            )
+        }
 
         val notes = ArrayList<String>()
         val r = syncOne(file, enabled, notes)

@@ -15,6 +15,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import moe.ddlauncher.ui.DDLTheme
@@ -52,14 +58,7 @@ class MainActivity : ComponentActivity() {
                 // 启动时静默查一次启动器更新：有新版本才弹窗，忽略过的版本或没网都不打扰
                 LaunchedEffect(Unit) { vm.checkLauncherUpdate(prompt = true) }
 
-                // 虚拟手柄：开了就常驻一个前台服务，游戏进程出现时自动显示手柄
                 val appCtx = LocalContext.current
-                LaunchedEffect(Unit) {
-                    if (GamePadOverlay.isEnabled(appCtx) && GamePadOverlay.canDraw(appCtx)) {
-                        GamePadOverlay.start(appCtx)
-                    }
-                }
-
                 // 返回键退出确认：常驻，游戏进程起来后自动把返回键接管掉
                 LaunchedEffect(Unit) {
                     ExitOverlay.start(appCtx)
@@ -81,8 +80,24 @@ class MainActivity : ComponentActivity() {
                     if (showSettings) vm.settingsInit()
                 }
 
-                if (showGameSettings) {
-                    BackHandler { showGameSettings = false }
+                val screen = when {
+                    showGameSettings -> Screen.GameSettings
+                    showSettings -> Screen.Settings
+                    showWorkshop -> Screen.Workshop
+                    else -> Screen.Home
+                }
+
+                AnimatedContent(
+                    targetState = screen,
+                    transitionSpec = {
+                        (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.985f)) togetherWith
+                            fadeOut(tween(110))
+                    },
+                    label = "screen",
+                ) { target ->
+                    when (target) {
+                        Screen.GameSettings -> {
+                            BackHandler { showGameSettings = false }
                     GameSettingsScreen(
                         state = opts,
                         onBack = { showGameSettings = false },
@@ -94,15 +109,15 @@ class MainActivity : ComponentActivity() {
                         onSetIntroSkip = { vm.optsSetIntroSkip(it) },
                         onSetFont = { vm.optsSetFont(it) },
                     )
-                } else if (showSettings) {
+                        }
+                        Screen.Settings -> {
+
                     BackHandler { showSettings = false }
                     SettingsScreen(
                         state = state,
                         ws = ws,
                         onBack = { showSettings = false },
-                        onKillGame = { vm.killGame() },
                         onRemovePack = { vm.removeDataPack() },
-                        onOverlayPermission = { askForOverlay() },
                         onLogin = { vm.steamShowLogin(true) },
                         onLogout = { vm.steamLogout() },
                         onOpenWorkshop = {
@@ -116,11 +131,16 @@ class MainActivity : ComponentActivity() {
                         onLoadCrashLog = { vm.loadCrashLog() },
                         onCloseLog = { vm.closeLog() },
                         onClearLogs = { vm.clearLauncherLog() },
+                        onExportCrashLog = { vm.exportCrashLog() },
+                        onDisableSuspectMods = { vm.disableSuspectMods() },
+                        onRestoreSuspectMods = { vm.restoreSuspectMods() },
                         onCheckLauncherUpdate = { vm.checkLauncherUpdate() },
                         onDownloadLauncherUpdate = { vm.downloadLauncherUpdate() },
                         onClearSkippedUpdate = { vm.clearSkippedUpdateVersion() },
                     )
-                } else if (showWorkshop) {
+                        }
+                        Screen.Workshop -> {
+
                     // 系统返回键：详情 -> 列表 -> 主界面，而不是直接退出 App
                     BackHandler {
                         if (ws.item != null) {
@@ -182,8 +202,9 @@ class MainActivity : ComponentActivity() {
                             vm.wsListOffset = offset
                         },
                     )
-                } else {
-                    ModsApp(
+                        }
+                        Screen.Home -> {
+                            ModsApp(
                         state = state,
                         onGrant = { askForAccess() },
                         onRefresh = { vm.refresh() },
@@ -199,8 +220,7 @@ class MainActivity : ComponentActivity() {
                         onOpenSettings = { showSettings = true },
                         onUpdateMod = { vm.updateMod(it) },
                         onToggleAllMods = { vm.setAllMods(it) },
-                        onPreconvertMod = { vm.preconvertMod(it) },
-                        onPreconvertAll = { vm.preconvertAll() },
+                        onToggleGroupMods = { name, ids -> vm.setGroupMods(name, ids) },
                         onLoadSnapshots = { vm.loadSnapshots() },
                         onBackupSaves = { vm.backupSaves() },
                         onImportSave = { vm.importSave(it) },
@@ -224,6 +244,8 @@ class MainActivity : ComponentActivity() {
                         onSelectSlot = { vm.setActiveSlot(it) },
                         onDismissSyncReport = { vm.dismissSyncReport() },
                     )
+                        }
+                    }
                 }
 
                 if (login.open) {
@@ -254,6 +276,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         vm.refresh()
         vm.checkGameCrash()
+        // 有人先在启动器排好顺序再进游戏建存档：回到启动器时存档已存在，把顺序补进去
+        vm.flushPendingSlotOrder()
     }
 
     /** 已经在运行时再 `am start ... -e dl` 也要认，否则只能杀进程重开 */
@@ -375,30 +399,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 「显示在其他应用上层」：游戏内虚拟手柄要用 */
-    private fun askForOverlay() {
-        if (ExitOverlay.canDraw(this)) {
-            android.widget.Toast.makeText(
-                this,
-                "已授权：启动游戏后会出现虚拟手柄",
-                android.widget.Toast.LENGTH_SHORT,
-            ).show()
-            return
-        }
-        val specific = Intent(
-            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:$packageName"),
-        )
-        val ok = runCatching {
-            startActivity(specific)
-            true
-        }.getOrDefault(false)
-        if (!ok) {
-            runCatching { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)) }
-        }
-    }
-
     companion object {
         private const val REQ_STORAGE = 1001
     }
 }
+
+private enum class Screen { Home, Workshop, Settings, GameSettings }

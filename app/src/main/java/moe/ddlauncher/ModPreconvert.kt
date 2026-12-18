@@ -181,6 +181,99 @@ object ModPreconvert {
             .sortedBy { it.name.lowercase(java.util.Locale.ROOT) }
     }
 
+    // ---------- 「这次启动还要不要逐个检查」的便宜快照 ----------
+
+    private const val KEY_SNAPSHOT = "snapshot"
+
+    private fun prefs(ctx: Context) =
+        ctx.getSharedPreferences("mod-preconvert", Context.MODE_PRIVATE)
+
+    /**
+     * 自上次完整检查以来 mod 有没有变过：每个启用 mod 的 project.xml mtime/size、
+     * `.port-switch` 指纹文件的 size/mtime，再加上 APK 的安装时间。只做 stat，不读内容。
+     */
+    private fun snapshot(ctx: Context, dirs: List<File>): String {
+        val marks = Game.switchMarks()
+        // 覆盖安装（换 APK）后移植层期望的指纹可能变了，但 .port-switch 文件本身没动；
+        // 把「这个 APK 的安装时间」混进快照，装完新包第一次启动一定会重新校验一遍。
+        val salt = runCatching {
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime
+        }.getOrDefault(0L)
+        return buildString {
+            append("v2\t").append(salt).append('\n')
+            dirs.sortedBy { it.name.lowercase(java.util.Locale.ROOT) }.forEach { dir ->
+                val mark = File(marks, dir.name)
+                // 比内容而不是 mtime：引擎每次启动都会往 mod 目录里写 filelist.csv /
+                // modfiles.txt，还会重写 project.xml，mtime 一直变，用 mtime 做快照
+                // 会永远「有变化」。这两个文件都很小，读一遍几十毫秒。
+                val project = File(dir, "project.xml").let {
+                    if (it.isFile) it else File(dir, "project.xml.off")
+                }
+                append(dir.name).append('\t')
+                    .append(fingerprintOf(project)).append('\t')
+                    .append(fingerprintOf(mark)).append('\n')
+            }
+        }
+    }
+
+    /** 文件内容的短摘要（小文件，够用来判断「有没有变」） */
+    private fun fingerprintOf(f: File): String = runCatching {
+        val md = java.security.MessageDigest.getInstance("SHA-1")
+        f.inputStream().use { ins ->
+            val buf = ByteArray(8 * 1024)
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }.take(16)
+    }.getOrDefault("-")
+
+    private fun normalized(s: String): String =
+        s.lineSequence().map { it.trimEnd() }.filter { it.isNotBlank() }.sorted().joinToString("\n")
+
+    /** 变了才值得逐个调 prepare 校验指纹；没变说明上次已经全部检查过 */
+    fun needsRefresh(ctx: Context, dirs: List<File>): Boolean {
+        val old = prefs(ctx).getString(KEY_SNAPSHOT, null)
+        val now = snapshot(ctx, dirs)
+        // 按「非空行、行尾空白无关、顺序无关」比较：存进去的字符串偶尔会多出
+        // 尾部空白/换行，逐字节比较会把「其实没变」误判成有变化。
+        if (old != null && normalized(old) == normalized(now)) return false
+        // 只记前几处差异，方便定位到底是目录 mtime 还是指纹文件在变
+        if (old == null) {
+            DdLog.i(ctx, "preconvert", "快照：还没有记录（首次检查 ${dirs.size} 个）")
+        } else {
+            val o = old.lineSequence().filter { it.isNotBlank() }
+                .associateBy { it.substringBefore('\t') }
+            val n = now.lineSequence().filter { it.isNotBlank() }
+                .associateBy { it.substringBefore('\t') }
+            val diff = (o.keys + n.keys).distinct().filter { o[it] != n[it] }.take(3)
+            val at = old.zip(now).indexOfFirst { (a, b) -> a != b }
+            DdLog.i(
+                ctx, "preconvert",
+                "快照长度 ${old.length}/${now.length} 首个差异位置=$at " +
+                    "old尾=[${old.takeLast(60).replace("\n", "\\n")}] " +
+                    "new尾=[${now.takeLast(60).replace("\n", "\\n")}]",
+            )
+            DdLog.i(
+                ctx, "preconvert",
+                "快照变化 ${o.size}->${n.size}：" + diff.joinToString("；") { k ->
+                    val a = o[k]?.split('\t')?.drop(1)?.joinToString(",") ?: "-"
+                    val b = n[k]?.split('\t')?.drop(1)?.joinToString(",") ?: "-"
+                    "${k.take(20)} [$a] -> [$b]"
+                },
+            )
+        }
+        return true
+    }
+
+    /** 全部检查/转换成功后记下快照，下次启动直接跳过这一遍（commit：进程被强杀也不丢） */
+    fun markRefreshed(ctx: Context, dirs: List<File>) {
+        val ok = prefs(ctx).edit().putString(KEY_SNAPSHOT, snapshot(ctx, dirs)).commit()
+        if (!ok) DdLog.i(ctx, "preconvert", "快照写入失败")
+    }
+
     /** 汇总日志（一次 DdLog 调用写全，别一行行刷） */
     fun logSummary(ctx: Context, tag: String, s: Summary) {
         val sb = StringBuilder("preconvert: ${s.line()}")

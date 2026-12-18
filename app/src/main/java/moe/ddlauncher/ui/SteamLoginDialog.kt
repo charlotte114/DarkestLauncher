@@ -42,7 +42,7 @@ fun SteamLoginDialog(
     var pass by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
 
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = { if (!state.busy) onDismiss() },
         title = {
             Text(
@@ -57,12 +57,6 @@ fun SteamLoginDialog(
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 when (state.stage) {
                     AppViewModel.LoginStage.Credentials -> {
-                        Text(
-                            "公开条目不用登录也能搜、能下。登录后能读你的订阅、直接订阅 mod（会同步到 Steam 账号），" +
-                                "也能下载「需拥有游戏」的条目。",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Spacer(Modifier.height(12.dp))
                         OutlinedTextField(
                             value = user,
                             onValueChange = { user = it },
@@ -87,12 +81,6 @@ fun SteamLoginDialog(
                             ),
                         )
                         Spacer(Modifier.height(12.dp))
-                        Text(
-                            "密码用 Steam 的公钥加密后直传，不保存在本机；登录成功后只保存一个 refresh token，" +
-                                "可以随时在 Steam「设置 → 安全 → 已授权设备」里撤销。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
 
                     AppViewModel.LoginStage.Guard -> {

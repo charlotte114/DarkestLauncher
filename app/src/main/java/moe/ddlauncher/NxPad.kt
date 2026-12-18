@@ -7,6 +7,10 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.ViewGroup
+import java.lang.reflect.Method
 
 /**
  * 在游戏进程（`:nx`）里给引擎喂手柄按键。
@@ -15,8 +19,7 @@ import android.os.Bundle
  * 是 `private static native`，`[NxPadProvider]` 声明在 `android:process=":nx"`，
  * 代码跑在游戏进程内，反射调用即可。主进程通过 [NxPad] 走 `ContentResolver.call` 触发。
  *
- * 按钮位掩码来自 `NxActivity.button()`：A=1、B=2、X=4(键盘Y语义见映射)、Y=4…
- * 实际用到的：Tab 悬浮键注入 4（keyCode 100，手柄 Y）。
+ * 按钮位掩码来自 `NxActivity.button()`：A=1、B=2、X=4、Y=8、L=64、R=128、ZL=256、ZR=512。
  */
 object NxPad {
 
@@ -48,7 +51,7 @@ object NxPad {
 
     /**
      * 设置左右摇杆轴值（lx, ly, rx, ry ∈ [-1,1]）。
-     * 摇杆是虚拟手柄左半边的主控件：输出轴值比转成方向键细腻（能走斜方向）。
+     * 虚拟方向键也会输出左摇杆轴值，兼容只读摇杆、不读 D-pad 位的情形。
      */
     fun setAxes(ctx: Context, lx: Float, ly: Float, rx: Float, ry: Float): Boolean {
         if (gamePids(ctx).isEmpty()) return false
@@ -64,18 +67,53 @@ object NxPad {
     }
 
     /**
-     * 游戏画面在屏幕上的真实矩形（左、上、宽、高）。
+     * 让游戏进程把手柄直接画进自己的窗口。
      *
-     * 这是布局虚拟手柄的唯一可靠依据：logcat 说 view 是 1920x1080 at 240,0，
-     * 但那是**游戏内部的图层坐标**；Activity 窗口在屏幕上的实际位置要问窗口系统。
-     * 用 ActivityManager 里的 app bounds / 或直接问当前前台 Activity 的窗口。
+     * 手柄不再是一个全屏悬浮窗：`NxPadProvider` 跑在 :nx 进程里，
+     * 可以直接把 GamePadView 加进 NxActivity 的视图树。这样：
+     *  - 非按键区域不消费触摸，自然落到下面的游戏画面；
+     *  - 方向键和 ABXY 在同一个窗口里，多指同时按不会跨窗口丢事件；
+     *  - 触摸在同进程直接调 nxPad，不用每条事件走一次 ContentResolver。
+     */
+    fun showPad(ctx: Context, cfg: PadConfig): Boolean {
+        if (gamePids(ctx).isEmpty()) return false
+        return runCatching {
+            ctx.contentResolver.call(
+                URI, "padShow", null,
+                Bundle().apply {
+                    putBoolean("stick", cfg.stick)
+                    putBoolean("face", cfg.face)
+                    putBoolean("shoulder", cfg.shoulder)
+                    putBoolean("haptics", cfg.haptics)
+                    putFloat("sx", cfg.stickX)
+                    putFloat("sy", cfg.stickY)
+                    putFloat("fx", cfg.faceX)
+                    putFloat("fy", cfg.faceY)
+                    putFloat("shy", cfg.shoulderY)
+                    putFloat("scale", cfg.scale)
+                    putFloat("alpha", cfg.alpha)
+                },
+            ) != null
+        }.onFailure { DdLog.e(ctx, "nxpad", it) }.getOrDefault(false)
+    }
+
+    /** 从游戏窗口里摘掉手柄。游戏进程已经没了就不用调，避免空起 :nx。 */
+    fun hidePad(ctx: Context): Boolean {
+        if (gamePids(ctx).isEmpty()) return false
+        return runCatching {
+            ctx.contentResolver.call(URI, "padHide", null, null) != null
+        }.onFailure { DdLog.e(ctx, "nxpad", it) }.getOrDefault(false)
+    }
+
+    /**
+     * 游戏画面在屏幕上的真实矩形（左、上、宽、高）。
+     * 拿不到（游戏还没初始化完）时返回 null，主进程下一轮再试。
      */
     fun gameRect(ctx: Context): IntArray? {
         val r = runCatching {
             ctx.contentResolver.call(URI, "rect", null, null)
         }.onFailure { DdLog.e(ctx, "nxpad", it) }.getOrNull() ?: return null
         val v = r.getIntArray("r") ?: return null
-        // 拿不到（游戏还没初始化完）时返回空，主进程下一轮再试
         return if (v.size >= 4 && v[2] > 0 && v[3] > 0) v else null
     }
 
@@ -107,7 +145,19 @@ object NxPad {
 /** 跑在 `:nx` 进程的注入入口（见 [NxPad]）。 */
 class NxPadProvider : ContentProvider() {
 
-    override fun onCreate(): Boolean = true
+    /**
+     * 这个 provider 声明在 `:nx` 进程里，系统启动游戏进程时会自动创建它。
+     * 因此手柄不需要主进程的前台服务盯着：进程一起来就按偏好把手柄挂进游戏窗口，
+     * 游戏退出进程消失，手柄和通知都不会残留。
+     */
+    override fun onCreate(): Boolean {
+        val ctx = context ?: return true
+        lastCfg = GamePadOverlay.config(ctx)
+        attachRequested = GamePadOverlay.isEnabled(ctx)
+        if (attachRequested) startWatch()
+        DdLog.i(ctx, "nxpad", "provider created enabled=$attachRequested")
+        return true
+    }
 
     override fun query(
         uri: Uri,
@@ -130,7 +180,7 @@ class NxPadProvider : ContentProvider() {
             val buttons = extras?.getLong("b") ?: 0L
             when (method) {
                 "down" -> nxPad(buttons)
-                "up" -> nxPad(0L)
+                "up" -> nxPad(0L, lastLx, lastLy, lastRx, lastRy)
                 "set" -> nxPad(buttons, lastLx, lastLy, lastRx, lastRy)
                 "axes" -> {
                     val lx = extras?.getFloat("lx") ?: 0f
@@ -138,6 +188,30 @@ class NxPadProvider : ContentProvider() {
                     val rx = extras?.getFloat("rx") ?: 0f
                     val ry = extras?.getFloat("ry") ?: 0f
                     nxPad(lastButtons, lx, ly, rx, ry)
+                }
+                "padShow" -> {
+                    attachRequested = true
+                    startWatch()
+                    val cfg = PadConfig(
+                        stick = extras?.getBoolean("stick") ?: true,
+                        face = extras?.getBoolean("face") ?: true,
+                        shoulder = extras?.getBoolean("shoulder") ?: true,
+                        haptics = extras?.getBoolean("haptics") ?: true,
+                        stickX = extras?.getFloat("sx") ?: 0.06f,
+                        stickY = extras?.getFloat("sy") ?: 0.68f,
+                        faceX = extras?.getFloat("fx") ?: 0.97f,
+                        faceY = extras?.getFloat("fy") ?: 0.57f,
+                        shoulderY = extras?.getFloat("shy") ?: 0.06f,
+                        scale = extras?.getFloat("scale") ?: 1f,
+                        alpha = extras?.getFloat("alpha") ?: 1f,
+                    )
+                    lastCfg = cfg
+                    postMain { attachPad(cfg) }
+                }
+                "padHide" -> {
+                    attachRequested = false
+                    mainHandler.removeCallbacks(attachWatch)
+                    postMain { detachPad() }
                 }
                 "rect" -> return Bundle().apply { putIntArray("r", gameRect()) }
                 "backDialog" -> installBackDialog()
@@ -152,7 +226,104 @@ class NxPadProvider : ContentProvider() {
     /** 上次设置的按钮集合（摇杆更新时要一起带上）。 */
     private var lastButtons = 0L
 
-    /** 上次的摇杆轴值。 */
+    /** 游戏窗口里正在显示的手柄。 */
+    private var padView: GamePadView? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** 手柄总开关。进程启动时从偏好读一次；主进程调用 padShow / padHide 时同步改。 */
+    @Volatile
+    private var attachRequested = false
+
+    /** 最近一次收到的完整配置。Activity 重建后直接用它，避免跨进程 SharedPreferences 读到旧值。 */
+    @Volatile
+    private var lastCfg: PadConfig? = null
+
+    /** 等 Activity 建好、以及 Activity 重建后把手柄重新挂上。 */
+    private val attachWatch = object : Runnable {
+        override fun run() {
+            val ctx = context ?: return
+            if (!attachRequested) return
+            if (padView?.isAttachedToWindow != true) {
+                attachPad(lastCfg ?: GamePadOverlay.config(ctx))
+            }
+            mainHandler.postDelayed(this, 1500L)
+        }
+    }
+
+    private fun startWatch() {
+        mainHandler.removeCallbacks(attachWatch)
+        mainHandler.postDelayed(attachWatch, 600L)
+    }
+
+    private fun postMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
+    }
+
+    /**
+     * 把手柄挂到游戏自己的视图树里。
+     *
+     * 关键是宿主：NxActivity 把 LayerView 放在一个 FrameLayout 里，手柄要加到这个
+     * FrameLayout（LayerView 的父容器），才能和游戏画面同尺寸、盖在最上层。
+     * 直接挂 DecorView 会绕过游戏的布局逻辑，容易测量错位。
+     *
+     * 游戏进程里的 Activity 可能还没建好，这里直接返回，服务会隔一会儿再请求。
+     */
+    private fun attachPad(cfg: PadConfig) {
+        if (!cfg.any) {
+            detachPad()
+            return
+        }
+        lastCfg = cfg
+        val act = currentNxActivity() ?: currentActivity()
+        if (act == null) {
+            return
+        }
+        val decor = act.window?.decorView as? ViewGroup ?: return
+        val layer = findLayerView(decor)
+        val host = (layer?.parent as? ViewGroup)
+            ?: act.findViewById<ViewGroup>(android.R.id.content)
+            ?: decor
+        val old = padView
+        if (old != null && old.parent === host && old.isAttachedToWindow) {
+            old.applyConfig(cfg)
+            return
+        }
+        if (old != null) (old.parent as? ViewGroup)?.removeView(old)
+        val view = GamePadView(act, layer) { mask, x, y ->
+            runCatching { nxPad(mask, x, y, 0f, 0f) }
+                .onFailure { DdLog.e(act, "nxpad", it) }
+        }
+        view.applyConfig(cfg)
+        runCatching {
+            host.isMotionEventSplittingEnabled = true
+            host.addView(
+                view,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            view.bringToFront()
+            padView = view
+            DdLog.i(act, "nxpad", "pad attached ${host.width}x${host.height} host=${host.javaClass.simpleName}")
+        }.onFailure { DdLog.e(act, "nxpad", it) }
+    }
+
+    private fun detachPad() {
+        val view = padView ?: return
+        padView = null
+        runCatching { view.releaseAll() }
+        runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+        context?.let { DdLog.i(it, "nxpad", "pad detached") }
+    }
+
+    /** 退出确认框是否已经在显示，防止连按返回键弹出多个。 */
+    private var exitDialogShowing = false
+
+    /** 我们注册的返回键回调（退出时要撤掉）。 */
+    private var backCallback: android.window.OnBackInvokedCallback? = null
+
+    /** 上次的摇杆轴值（虚拟方向键也会用）。 */
     private var lastLx = 0f
     private var lastLy = 0f
     private var lastRx = 0f
@@ -215,17 +386,18 @@ class NxPadProvider : ContentProvider() {
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= 33) {
-                val dispatcher = act.getOnBackInvokedDispatcher()
-                // 先把游戏自己注册的那个撤掉（优先级 0），再注册我们的（优先级更高）
-                runCatching { dispatcher.registerOnBackInvokedCallback(0) { } }
+                // 已经装过就不用重复注册（会叠出好几个弹窗）
+                if (backCallback != null) return@runCatching
+                val dispatcher = act.onBackInvokedDispatcher
+                val cb = android.window.OnBackInvokedCallback { showExitDialog(act) }
+                backCallback = cb
                 dispatcher.registerOnBackInvokedCallback(
-                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT
-                ) {
-                    showExitDialog(act)
-                }
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    cb,
+                )
                 DdLog.i(ctx, "nxpad", "back dialog installed")
             } else {
-                // Android 13 以下：走 onBackPressed 覆盖（子类不行，但可以调 super 之外的路）
+                // Android 13 以下的返回键在 Activity.onBackPressed 里，改不了，只能靠设置页的「结束游戏」
                 DdLog.i(ctx, "nxpad", "back dialog needs API 33+")
             }
         }.onFailure { DdLog.e(ctx, "nxpad", it) }
@@ -235,43 +407,125 @@ class NxPadProvider : ContentProvider() {
     private fun showExitDialog(act: android.app.Activity) {
         runCatching {
             act.runOnUiThread {
+                if (exitDialogShowing) return@runOnUiThread
+                exitDialogShowing = true
                 val dlg = android.app.AlertDialog.Builder(act)
                     .setTitle("退出游戏？")
                     .setMessage("退出后回到启动器，存档已自动备份。")
-                    .setPositiveButton("退出") { _, _ -> doExit(act) }
-                    .setNegativeButton("取消", null)
-                    .setCancelable(false)
+                    .setPositiveButton("退出") { _, _ ->
+                        exitDialogShowing = false
+                        doExit(act)
+                    }
+                    .setNegativeButton("取消") { _, _ -> exitDialogShowing = false }
+                    // 点外面 / 按返回键算取消，不能把标志位卡住
+                    .setOnCancelListener { exitDialogShowing = false }
+                    .setCancelable(true)
                     .create()
                 dlg.show()
             }
+        }.onFailure {
+            exitDialogShowing = false
+            DdLog.e(context ?: act, "nxpad", it)
         }
     }
 
-    /** 确认退出：调游戏自己的 nxBack()，再 finish 掉 Activity。 */
+    /**
+     * 确认退出：**真的结束游戏进程**，不是只把界面退到后台。
+     *
+     * 之前只调 `nxBack()` + `act.finish()`，那只是把 Activity 关掉，`:nx` 进程还活着。
+     * 后果就是用户看到的：下次点「启动」重新拉起同一个 Activity 时，引擎内存里
+     * 还是上一把的状态（读档、mod 列表、battle 全部沿用），看起来像「没真的退出」。
+     *
+     * 正确顺序：
+     *  1. 先让引擎自己收尾（`nxBack()` = 游戏内的退出流程）；
+     *  2. unpatch 返回键回调，避免 `finish()` 走 onBackPressed 又弹一次；
+     *  3. 存档目录、日志收尾（标记正常退出，别把这次当成崩溃）；
+     *  4. `killProcess` 干掉 `:nx`，进程没了下次启动就是全新的引擎。
+     */
     private fun doExit(act: android.app.Activity) {
+        val ctx = act.applicationContext
+        // 1) 引擎收尾
         runCatching {
             val cls = Class.forName("ru.darkest.port.NxActivity")
             val m = cls.getDeclaredMethod("nxBack")
             m.isAccessible = true
             m.invoke(null)
-        }.onFailure { DdLog.e(context ?: act, "nxpad", it) }
-        runCatching { act.finish() }
+        }.onFailure { DdLog.e(ctx, "nxpad", it) }
+
+        // 2) 把返回键回调撤掉，避免 finish 时再弹一次
+        runCatching {
+            val cb = backCallback
+            if (Build.VERSION.SDK_INT >= 33 && cb != null) {
+                act.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+                backCallback = null
+            }
+        }
+
+        // 3) 标记正常退出，避免下次启动被当成「上次崩溃」
+        runCatching { moe.ddlauncher.CrashLog.markCleanExit(ctx) }
+            .onFailure { DdLog.e(ctx, "nxpad", it) }
+
+        // 4) 真的把 :nx 结束掉
+        val pid = android.os.Process.myPid()
+        DdLog.i(ctx, "nxpad", "exit: kill :nx pid=$pid")
+        runCatching { act.finishAndRemoveTask() }
+        // 先让 finish 的事务提交出去，再杀进程，避免闪一下黑屏
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            runCatching { android.os.Process.killProcess(pid) }
+        }, 150L)
+    }
+
+    private val nxClass: Class<*>? by lazy {
+        runCatching { Class.forName("ru.darkest.port.NxActivity") }.getOrNull()
+    }
+
+    private val selfField by lazy {
+        runCatching {
+            nxClass?.getDeclaredField("self")?.apply { isAccessible = true }
+        }.getOrNull()
+    }
+
+    private val layerWField by lazy {
+        runCatching {
+            nxClass?.getDeclaredField("LAYER_W")?.apply { isAccessible = true }
+        }.getOrNull()
+    }
+
+    private val layerHField by lazy {
+        runCatching {
+            nxClass?.getDeclaredField("LAYER_H")?.apply { isAccessible = true }
+        }.getOrNull()
+    }
+
+    private val nxPadMethod: Method? by lazy {
+        runCatching {
+            nxClass?.getDeclaredMethod(
+                "nxPad",
+                Boolean::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            )?.apply { isAccessible = true }
+        }.getOrNull()
     }
 
     /** 反射读 NxActivity 的 private static self 字段（当前 Activity）。 */
     private fun currentNxActivity(): android.app.Activity? = try {
-        val f = Class.forName("ru.darkest.port.NxActivity").getDeclaredField("self")
-        f.isAccessible = true
-        f.get(null) as? android.app.Activity
+        selfField?.get(null) as? android.app.Activity
     } catch (t: Throwable) {
         null
     }
 
     /** 反射读 NxActivity 的 private static int 字段（LAYER_W / LAYER_H）。 */
     private fun staticInt(name: String): Int = try {
-        val f = Class.forName("ru.darkest.port.NxActivity").getDeclaredField(name)
-        f.isAccessible = true
-        f.getInt(null)
+        when (name) {
+            "LAYER_W" -> layerWField?.getInt(null) ?: 0
+            "LAYER_H" -> layerHField?.getInt(null) ?: 0
+            else -> 0
+        }
     } catch (t: Throwable) {
         0
     }
@@ -289,7 +543,7 @@ class NxPadProvider : ContentProvider() {
     /** 在 view 树里找 NxActivity$LayerView（游戏画面）。 */
     private fun findLayerView(root: android.view.View): android.view.View? {
         if (root.javaClass.name.contains("LayerView")) return root
-        if (root is android.view.ViewGroup) {
+        if (root is ViewGroup) {
             for (i in 0 until root.childCount) {
                 findLayerView(root.getChildAt(i))?.let { return it }
             }
@@ -300,37 +554,39 @@ class NxPadProvider : ContentProvider() {
     /** 反射调 `NxActivity.nxPad(boolean on, long buttons, int,int,int,int,int)`。 */
     private fun nxPad(buttons: Long) = nxPad(buttons, 0f, 0f, 0f, 0f)
 
+    /** 和 NxActivity.dirs(FFI) 一致：摇杆推过一半时补上对应的方向位。 */
+    private fun dirs(x: Float, y: Float, base: Int): Long {
+        var bits = 0L
+        if (x < -0.5f) bits = bits or (1L shl base)
+        if (y < -0.5f) bits = bits or (1L shl (base + 1))
+        if (x > 0.5f) bits = bits or (1L shl (base + 2))
+        if (y > 0.5f) bits = bits or (1L shl (base + 3))
+        return bits
+    }
+
     /**
      * 带摇杆轴的 nxPad。
      *
-     * 移植层 padSend() 里是 `(int)(lx * 1191181824)`，1191181824 = 0x47000000，
-     * 正好是 float 1.0f 的位模式——也就是把 -1..1 的 float 直接按 IEEE754 位模式截断成 int。
-     * 所以这里照抄：`(lx * 1191181824).toInt()`，ly 取负（移植层是 -ly）。
+     * 移植层 padSend() 的真实做法：
+     *  - 按钮位 = keys | hat | triggers | dirs(lx,ly,16) | dirs(rx,ry,20)；
+     *  - 轴值 = (int)(lx * 32767)，ly / ry 取负。
      */
     private fun nxPad(buttons: Long, lx: Float, ly: Float, rx: Float, ry: Float) {
         lastButtons = buttons
         lastLx = lx; lastLy = ly; lastRx = rx; lastRy = ry
-        val cls = Class.forName("ru.darkest.port.NxActivity")
-        val m = cls.getDeclaredMethod(
-            "nxPad",
-            Boolean::class.javaPrimitiveType,
-            Long::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-        )
-        m.isAccessible = true
-        m.invoke(
-            null,
-            true,
-            buttons,
-            (lx * 1191181824f).toInt(),
-            (-ly * 1191181824f).toInt(),
-            (rx * 1191181824f).toInt(),
-            (-ry * 1191181824f).toInt(),
-            0,
-        )
+        val m = nxPadMethod ?: return
+        val mask = buttons or dirs(lx, ly, 16) or dirs(rx, ry, 20)
+        runCatching {
+            m.invoke(
+                null,
+                true,
+                mask,
+                (lx * 32767f).toInt(),
+                (-ly * 32767f).toInt(),
+                (rx * 32767f).toInt(),
+                (-ry * 32767f).toInt(),
+                0,
+            )
+        }.onFailure { context?.let { ctx -> DdLog.e(ctx, "nxpad", it) } }
     }
 }

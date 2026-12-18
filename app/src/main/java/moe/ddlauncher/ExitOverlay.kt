@@ -51,15 +51,26 @@ class ExitOverlayService : Service() {
     /** 返回键弹窗是否已装过（游戏重启后要重装）。 */
     private var backInstalled = false
     private var lastGamePid = 0
+    private var missingSince = 0L
 
     private val watch = object : Runnable {
         override fun run() {
             val pids = gamePids()
             if (pids.isEmpty()) {
-                stopSelf()
+                // 留一点时间让 logcat 把崩溃前的最后几行吐完，再停掉持续抓日志
+                if (missingSince == 0L) missingSince = System.currentTimeMillis()
+                if (System.currentTimeMillis() - missingSince > 2500L) {
+                    CrashLog.Live.stop()
+                    stopSelf()
+                    return
+                }
+                handler.postDelayed(this, 300L)
                 return
             }
+            missingSince = 0L
             val pid = pids.first()
+            // 游戏还活着时按 pid 持续抓日志，避免长会话退出后 logcat 缓冲区已经滚掉
+            runCatching { CrashLog.Live.start(this@ExitOverlayService, pid) }
             // 手机返回键 → 弹窗问要不要退出游戏（装在游戏进程里，游戏重启要重装）
             if (isForeground(pid) && (!backInstalled || pid != lastGamePid)) {
                 lastGamePid = pid

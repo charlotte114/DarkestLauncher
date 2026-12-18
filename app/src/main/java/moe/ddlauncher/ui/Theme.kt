@@ -1,15 +1,32 @@
 package moe.ddlauncher.ui
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -17,8 +34,8 @@ import androidx.compose.ui.unit.sp
 // 整体是蓝绿系：主色初音绿 #39C5BB 压深一档保证白字可读，强调色是同族的青蓝，
 // 连「错误 / 警告」也走蓝绿，全界面不出现红色。
 // 不用系统动态取色：动态色会让每台机器长得都不一样，也会把这个主题的味道冲淡。
-private val Miku = Color(0xFF39C5BB)
-private val MikuBlue = Color(0xFF00A0B8)
+val Miku = Color(0xFF39C5BB)
+val MikuBlue = Color(0xFF00A0B8)
 
 private val FallbackLight = lightColorScheme(
     primary = Color(0xFF0E8C82),
@@ -90,14 +107,6 @@ private val FallbackDark = darkColorScheme(
     onErrorContainer = Color(0xFFD3EEF9),
 )
 
-/** 首页「本体卡」：固定的初音绿渐变，两个主题下都一样，当作视觉锚点 */
-val HeroTop = Color(0xFF0B3B3A)
-val HeroMid = Color(0xFF12726B)
-val HeroBottom = Color(0xFF0A2C36)
-val HeroText = Color(0xFFEAFDFB)
-val HeroSub = Color(0xFFA9D8D3)
-val HeroAccent = Color(0xFF54E0D3)
-
 // ---------------- 字体 ----------------
 // 标题加粗、字距略收，正文照旧；不额外塞字体文件，装到哪台机器都不缺字。
 private val Base = Typography()
@@ -129,4 +138,126 @@ fun DDLTheme(content: @Composable () -> Unit) {
     )
 }
 
+// ---------------- 玻璃材质 ----------------
+// 全 App 的卡片统一用一块纯色底 + 细白边，浅色偏薄荷、深色偏墨绿，不叠渐变。
+val GlassLight = Color(0xFFE2F7F3)
+val GlassDark = Color(0xFF10302E)
+
+@Composable
+fun glassSurface(): Color = if (isSystemInDarkTheme()) GlassDark else GlassLight
+
+@Composable
+fun glassBorderColor(): Color =
+    if (isSystemInDarkTheme()) Color.White.copy(alpha = 0.16f)
+    else Color.White.copy(alpha = 0.9f)
+
+@Composable
+fun glassCardColors() = CardDefaults.cardColors(containerColor = glassSurface())
+
+@Composable
+fun glassCardBorder() = BorderStroke(1.dp, glassBorderColor())
+
+/** 玻璃下拉菜单：分组、排序这类小菜单统一用它，别再出现默认直角弹窗 */
+@Composable
+fun GlassDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        containerColor = glassSurface(),
+        tonalElevation = 0.dp,
+        shadowElevation = 10.dp,
+        border = BorderStroke(1.dp, glassBorderColor()),
+        content = content,
+    )
+}
+
 val TagColors = listOf(Miku, MikuBlue)
+
+/**
+ * 危险操作（删除 / 退出登录 / 清空）专用强调色。
+ * 低饱和品红，跟初音绿拉开距离，但仍留在冷色体系里；
+ * 浅色背景上用深一档，保证文字可读。
+ */
+@Composable
+fun dangerColor(): Color =
+    if (isSystemInDarkTheme()) Color(0xFFFF8FA8) else Color(0xFFD9456B)
+
+
+/**
+ * 一组列表行拼成一张玻璃卡：首行圆上角、末行圆下角，
+ * 每行画自己的轮廓，拼起来就是连续的外框 + 行间 1dp 发丝线。
+ * 首页 mod 列表和工坊列表共用，保证两页观感一致。
+ */
+@Composable
+fun Modifier.glassPanelRow(
+    first: Boolean,
+    last: Boolean,
+    enabled: Boolean = true,
+    highlight: Boolean = false,
+    elevation: Dp = 0.dp,
+    radius: Dp = 14.dp,
+): Modifier {
+    val shape = RoundedCornerShape(
+        topStart = if (first) radius else 0.dp,
+        topEnd = if (first) radius else 0.dp,
+        bottomStart = if (last) radius else 0.dp,
+        bottomEnd = if (last) radius else 0.dp,
+    )
+    val hairline = glassBorderColor()
+    val accent = MaterialTheme.colorScheme.primary
+    return this
+        .shadow(elevation, shape)
+        .clip(shape)
+        .background(if (enabled) glassSurface() else glassSurface().copy(alpha = 0.5f))
+        .drawBehind {
+            val stroke = 1.dp.toPx()
+            val inset = stroke / 2f
+            val r = radius.toPx()
+            val path = Path().apply {
+                addRoundRect(
+                    RoundRect(
+                        rect = Rect(inset, inset, size.width - inset, size.height - inset),
+                        topLeft = CornerRadius(if (first) r else 0f),
+                        topRight = CornerRadius(if (first) r else 0f),
+                        bottomRight = CornerRadius(if (last) r else 0f),
+                        bottomLeft = CornerRadius(if (last) r else 0f),
+                    )
+                )
+            }
+            drawPath(path, hairline, style = Stroke(stroke))
+            if (highlight) drawPath(path, accent, style = Stroke(2.dp.toPx()))
+        }
+}
+
+/** 统一弹窗外壳：和卡片同一块玻璃、同一个圆角，不跟随 Material 默认灰底 */
+@Composable
+fun GlassDialog(
+    onDismissRequest: () -> Unit,
+    confirmButton: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    dismissButton: (@Composable () -> Unit)? = null,
+    icon: (@Composable () -> Unit)? = null,
+    title: (@Composable () -> Unit)? = null,
+    text: (@Composable () -> Unit)? = null,
+) {
+    val shape = RoundedCornerShape(22.dp)
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        confirmButton = confirmButton,
+        modifier = modifier.border(1.dp, glassBorderColor(), shape),
+        dismissButton = dismissButton,
+        icon = icon,
+        title = title,
+        text = text,
+        shape = shape,
+        containerColor = glassSurface(),
+        tonalElevation = 0.dp,
+    )
+}

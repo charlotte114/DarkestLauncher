@@ -53,6 +53,14 @@
             </intent-filter>
         </activity>
 
+        <!-- 虚拟手柄布局编辑器：横屏预览，拖动调整位置 -->
+        <activity
+            android:name=".PadLayoutActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.DDLauncher" />
+
         <!-- 游戏本体：类在 classes2.dex（原版游戏的 dex），这里只做声明 -->
         <activity
             android:name="ru.darkest.port.MainActivity"
@@ -92,16 +100,6 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="in-game exit button" />
-        </service>
-
-        <!-- 游戏运行时叠在画面上的虚拟手柄（两侧黑边里） -->
-        <service
-            android:name=".GamePadOverlayService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="in-game virtual gamepad" />
         </service>
 
         <!-- 手柄按键注入入口：声明在 :nx 进程，代码跑在游戏进程内 -->

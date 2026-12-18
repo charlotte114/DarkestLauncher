@@ -1,5 +1,6 @@
 package moe.ddlauncher.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -33,6 +34,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -118,7 +120,23 @@ fun GameSettingsScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("游戏内设置", fontWeight = FontWeight.SemiBold) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                ),
+                title = {
+                    Column {
+                        Text(
+                            "游戏内设置",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "画面 · 字体 · 操作",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
@@ -175,7 +193,7 @@ fun GameSettingsScreen(
 
             state.error?.let { err ->
                 item {
-                    Card {
+                    Card(colors = glassCardColors(), border = glassCardBorder()) {
                         Text(
                             err,
                             Modifier.fillMaxWidth().padding(14.dp),
@@ -188,7 +206,7 @@ fun GameSettingsScreen(
 
             state.message?.let { msg ->
                 item {
-                    Card {
+                    Card(colors = glassCardColors(), border = glassCardBorder()) {
                         Text(
                             msg,
                             Modifier.fillMaxWidth().padding(14.dp),
@@ -203,7 +221,7 @@ fun GameSettingsScreen(
                 state.options.groupBy { it.group }.forEach { (group, list) ->
                     item { SectionLabel(group) }
                     item {
-                        Card {
+                        Card(colors = glassCardColors(), border = glassCardBorder()) {
                             Column(Modifier.fillMaxWidth()) {
                                 list.forEachIndexed { index, opt ->
                                     OptionRow(
@@ -224,7 +242,7 @@ fun GameSettingsScreen(
             } else if (!state.loading) {
                 item {
                     Text(
-                        "文件里没读到设置项。先进游戏把设置面板打开一次，让引擎把默认值写出来。",
+                        "没有读到设置项",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(4.dp),
@@ -257,16 +275,18 @@ private fun FontCard(
     var draft by remember(state.font.percent) {
         mutableFloatStateOf(state.font.percent.toFloat())
     }
-    Card {
+    Card(colors = glassCardColors(), border = glassCardBorder()) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("游戏字体大小", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        if (state.font.available) "只改游戏内文本，下次启动生效" else "先导入数据包",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (!state.font.available) {
+                        Text(
+                            "先导入数据包",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 Text(
                     "${draft.roundToInt()}%",
@@ -293,17 +313,11 @@ private fun FontCard(
                 Spacer(Modifier.weight(1f))
                 Text("大", style = MaterialTheme.typography.labelSmall)
             }
-            Text(
-                "生成一套独立字体，不改原版文件；调大后个别长文本可能换行更多。",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 8.dp),
-            )
 
             if (state.fontBusy) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 10.dp))
                 Text(
-                    "正在生成字形图集，字体越多需要的时间越长…",
+                    "正在生成字形…",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 6.dp),
@@ -336,26 +350,21 @@ private fun IntroSkipCard(
     state: AppViewModel.Opts,
     onToggle: (Boolean) -> Unit,
 ) {
-    Card {
+    Card(colors = glassCardColors(), border = glassCardBorder()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
                 Text("跳过开屏动画", style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    when {
-                        !state.introSkipAvailable ->
-                            "没找到数据包里的开屏时长表，先导入数据包"
-                        state.introSkipEnabled ->
-                            "开屏的 logo、动画和开场描述都压到 1 秒内，保留原画面，不换黑屏。关闭后恢复原时长。"
-                        else ->
-                            "把开屏的 logo、动画和开场描述的等待时间压到 1 秒内，保留原画面，不换黑屏。"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                if (!state.introSkipAvailable) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        "需要先导入数据包",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             Spacer(Modifier.width(12.dp))
             Switch(
@@ -375,15 +384,9 @@ private fun InfoCard(
     onRestoreLatest: () -> Unit,
     onShowRaw: () -> Unit,
 ) {
-    Card {
+    Card(colors = glassCardColors(), border = glassCardBorder()) {
         Column(Modifier.fillMaxWidth().padding(14.dp)) {
-            Text("改的是游戏自己的设置文件，下次启动游戏生效。", style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "游戏还在后台就先划掉再改，否则它退出时会用内存里的值把文件覆盖回来。",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Text("设置文件", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(8.dp))
             Text(
                 when {
@@ -399,15 +402,11 @@ private fun InfoCard(
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onReload) { Text("重新读取") }
-                OutlinedButton(onClick = onRestoreLatest) { Text("还原备份") }
+                OutlinedButton(onClick = onRestoreLatest) {
+                    Text(if (state.backups.isEmpty()) "还原备份" else "还原备份 ${state.backups.size}")
+                }
                 OutlinedButton(onClick = onDump) { Text("导出") }
             }
-            Text(
-                "备份在 Documents/DarkestSaves/options（${state.backups.size} 份）",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 6.dp),
-            )
             TextButton(
                 onClick = onShowRaw,
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
@@ -556,7 +555,7 @@ private fun ChoiceDialog(
     onPick: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
@@ -586,17 +585,11 @@ private fun ChoiceDialog(
 @Composable
 private fun RawDialog(text: String, onDismiss: () -> Unit, onApply: (String) -> Unit) {
     var draft by remember { mutableStateOf(text) }
-    AlertDialog(
+    GlassDialog(
         onDismissRequest = onDismiss,
         title = { Text("原始 JSON") },
         text = {
             Column {
-                Text(
-                    "整段替换，写坏了设置会读不出来。保存前会自动备份，出问题点「还原备份」。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it },
