@@ -13,6 +13,8 @@ import android.view.WindowManager
 object WideScreen {
     private const val WANTED = "wide_wanted"
     private const val PENDING = "wide_pending"
+    private const val PROFILE = "wide_profile"
+    private const val HASHES = "wide_hashes"
     // DEX 里已有字符串 "resolution"。文件名和键名共用它，避免改动字符串表。
     // ACTIVE 是可空字符串，关闭时必须移除该键。写入字符串 "false" 也会被视作开启。
     private const val ACTIVE = "resolution"
@@ -29,7 +31,7 @@ object WideScreen {
     fun packReplaced(ctx: Context) {
         // 换包已经替换了 exefs 和布局。保留用户选择，下次重新校验新包，不能拿旧包的
         // ACTIVE 去还原从未修改过的新包，否则换版本后连关闭宽屏也会触发校验失败。
-        prefs(ctx).edit().remove(ACTIVE).remove(PENDING).commit()
+        prefs(ctx).edit().remove(ACTIVE).remove(PENDING).remove(PROFILE).remove(HASHES).commit()
     }
 
     @Suppress("DEPRECATION")
@@ -47,12 +49,11 @@ object WideScreen {
 
     fun unavailableReason(ctx: Context, size: Pair<Int, Int>? = landscapeSize(ctx)): String? {
         val (w, h) = size ?: return "无法读取屏幕尺寸"
-        // 这组 HUD 坐标按 2403 × 1080 标定，不能直接给所有宽于 16:9 的设备套用。
-        if (w != 2670 || h != 1200) {
-            return "当前屏幕为 ${w} × ${h}，目前仅支持 2670 × 1200。"
+        if (!WideGeometry.supports(w, h)) {
+            return "当前屏幕为 ${w} × ${h}。此模式适用于宽于 16:9、比例不超过 2.4:1 的横屏。"
         }
         val supported = runCatching {
-            ctx.assets.open("wide-runtime").bufferedReader().use { it.readText() } == "2670x1200-v1"
+            ctx.assets.open("wide-runtime").bufferedReader().use { it.readText() } == "aspect-v2"
         }.getOrDefault(false)
         return if (supported) null else "当前启动器没有配套的 2.2.1 宽屏运行时。"
     }
@@ -61,19 +62,33 @@ object WideScreen {
     @Synchronized
     fun prepare(ctx: Context, gameStopped: () -> Boolean) {
         val p = prefs(ctx)
-        val enable = enabled(ctx) && unavailableReason(ctx) == null
-        if (!enable && !p.contains(ACTIVE) && !p.contains(PENDING)) return
+        if (!enabled(ctx) && !p.contains(ACTIVE) && !p.contains(PENDING)) return
+        // 重新读取本次启动的屏幕尺寸。用户可能在设置页关闭后切换了分辨率或展开折叠屏。
+        val size = landscapeSize(ctx)
+        val desired = if (enabled(ctx) && size != null && unavailableReason(ctx, size) == null) {
+            WideGeometry(size.first, size.second)
+        } else null
+        if (desired == null && !p.contains(ACTIVE) && !p.contains(PENDING)) return
         check(gameStopped()) { "游戏进程还未退出，请稍后重试" }
-        // 单个 rename 是原子的，21 个 rename 合起来不是。必须在首个替换之前落盘
-        // PENDING。若中途退出后用户又关闭了开关，仍要检查并还原已经替换的那部分。
-        WidePatch.apply(DataPack.dir(ctx), ctx.assets.open("wide-2670.patch"), enable) {
-            check(p.edit().putBoolean(PENDING, true).commit()) { "无法记录宽屏切换状态" }
+        // 不同物理比例可能取整到同一个绘制层。画布宽度也要加入比较，否则点击可能错位。
+        // 修改布局算法时应升级版本前缀，让旧数据先还原再计算。#4 没有 PROFILE，也走重算。
+        val layer = desired?.let { "${it.layerW}x${it.layerH}" }
+        val profile = desired?.let { "v2:${it.canvas}:$layer" }
+        val same = !p.contains(PENDING) && profile == p.getString(PROFILE, null) &&
+            layer == p.getString(ACTIVE, null)
+        val known = p.getStringSet(HASHES, null).orEmpty()
+        val next = WidePatch.apply(DataPack.dir(ctx), ctx.assets.open("widescreen.patch"), desired, known, same) {
+            // 必须在首个 rename 之前同步保存过渡期指纹。中断后不使用快速路径。
+            check(p.edit().putBoolean(PENDING, true).putStringSet(HASHES, it).commit()) {
+                "无法记录宽屏切换状态"
+            }
         }
-        if (p.contains(PENDING) || p.contains(ACTIVE) != enable) {
+        if (!same || p.contains(PENDING) || next != known) {
             // 新启动的 :nx 第一次读偏好时就会决定绘制层。apply() 异步写盘有机会让
             // 它读到旧值。所有目标文件就绪后，用同一次 commit 发布结果并清除中断标志。
             val edit = p.edit().remove(PENDING)
-            if (enable) edit.putString(ACTIVE, "1780x800") else edit.remove(ACTIVE)
+            if (desired == null) edit.remove(ACTIVE).remove(PROFILE).remove(HASHES)
+            else edit.putString(ACTIVE, layer).putString(PROFILE, profile).putStringSet(HASHES, next)
             check(edit.commit()) { "无法保存画面设置，请重试" }
         }
     }

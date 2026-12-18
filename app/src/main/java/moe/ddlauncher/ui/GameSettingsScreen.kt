@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import moe.ddlauncher.AppViewModel
@@ -82,7 +83,7 @@ fun GameSettingsScreen(
     val edits = remember { mutableStateMapOf<String, String>() }
 
     // 普通档位仍写入游戏配置。宽屏只在启动时接管绘制层，关闭后沿用用户之前的档位。
-    val size = remember(ctx) { WideScreen.landscapeSize(ctx) }
+    val size = remember(ctx, LocalConfiguration.current) { WideScreen.landscapeSize(ctx) }
     val unavailable = remember(ctx, size) { WideScreen.unavailableReason(ctx, size) }
     var wide by remember(ctx) { mutableStateOf(WideScreen.enabled(ctx)) }
     val useWide = wide && unavailable == null
@@ -350,7 +351,7 @@ private fun WideScreenCard(enabled: Boolean, unavailable: String?, onToggle: (Bo
                 Text("全屏适配（实验）", fontWeight = FontWeight.SemiBold)
                 Text(
                     unavailable ?: if (enabled) {
-                        "下次启动时按 2670 × 1200 铺满屏幕。关闭后再启动可恢复原画面。"
+                        "下次启动时按屏幕比例扩展视野，按钮和触控一起调整。关闭后再启动可恢复原画面。"
                     } else {
                         "适用于 2.2.1 原版数据包。扩展游戏视野并调整触控位置，下次启动生效。"
                     },
