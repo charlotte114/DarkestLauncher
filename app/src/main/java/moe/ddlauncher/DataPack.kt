@@ -293,6 +293,7 @@ object DataPack {
             }
         }
         deleteTree(staging)
+        WideScreen.packReplaced(context)
         val sourceName = displayName(context, uri)
         val ver = PackVersion.fromManifest(manifest) ?: PackVersion.fromFileName(sourceName)
         // 清单存一份：以后解析器有改进，不用重新导入几 GB 也能把版本纠正过来

@@ -52,20 +52,14 @@ import androidx.compose.ui.unit.dp
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.GameFont
 import moe.ddlauncher.GameOptions
-import android.content.Context
-import android.os.Build
-import android.util.DisplayMetrics
-import android.view.WindowManager
+import moe.ddlauncher.WideScreen
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 游戏内设置：直接编辑游戏的 `persist.options.json`。
- *
- * 为什么不 hook 游戏：这个文件就是引擎自己的设置存储（启动读、退出写），
- * 启动器改它等于改了游戏里的设置，下次启动生效，不用碰游戏代码。
+ * 常规游戏设置写入 persist.options.json。宽屏和跳过片头由启动器单独处理。
  *
  * 控件原则：能用选择就不用打字 —— 语言/字幕/分辨率都是弹窗选，音量是滑块，
  * 开关是 Switch，只有档位型（gamma/帧率）用 −/+ 步进。
@@ -87,25 +81,17 @@ fun GameSettingsScreen(
     var showRaw by remember { mutableStateOf(false) }
     val edits = remember { mutableStateMapOf<String, String>() }
 
-    // 分辨率预设：16:9 几档 + 设备真实屏幕分辨率（引擎 view 尺寸跟它走，
-    // 长屏机器想要铺满全屏就去掉黑边，选原生那一档）
-    val presets = remember {
+    // 普通档位仍写入游戏配置。宽屏只在启动时接管绘制层，关闭后沿用用户之前的档位。
+    val size = remember(ctx) { WideScreen.landscapeSize(ctx) }
+    val unavailable = remember(ctx, size) { WideScreen.unavailableReason(ctx, size) }
+    var wide by remember(ctx) { mutableStateOf(WideScreen.enabled(ctx)) }
+    val useWide = wide && unavailable == null
+    val presets = remember(size) {
         val base = listOf("1920x1080", "2560x1440", "1600x900", "1280x720", "1024x576")
-        val native = runCatching {
-            val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val b = if (Build.VERSION.SDK_INT >= 30) {
-                wm.maximumWindowMetrics.bounds
-            } else {
-                @Suppress("DEPRECATION")
-                val dm = DisplayMetrics()
-                @Suppress("DEPRECATION")
-                wm.defaultDisplay.getRealMetrics(dm)
-                android.graphics.Rect(0, 0, dm.widthPixels, dm.heightPixels)
-            }
-            val w = maxOf(b.width(), b.height())
-            val h = minOf(b.width(), b.height())
-            if (w > 0 && h > 0) "${w}x${h}" else null
-        }.getOrNull()
+        val native = size?.let { (w, h) ->
+            // 2.2.1 会忽略非 16:9 的配置值，不能用这里的原生档位代替宽屏开关。
+            if (w > 0 && h > 0 && w * 9 == h * 16) "${w}x${h}" else null
+        }
         (listOfNotNull(native) + base).distinct()
     }
     val presetLabels = remember { emptyMap<String, String>() }
@@ -179,6 +165,12 @@ fun GameSettingsScreen(
         ) {
             item { InfoCard(state, onReload, onDump, onRestoreLatest, onShowRaw = { showRaw = true }) }
             item {
+                WideScreenCard(useWide, unavailable) {
+                    WideScreen.select(ctx, it)
+                    wide = it
+                }
+            }
+            item {
                 IntroSkipCard(
                     state = state,
                     onToggle = onSetIntroSkip,
@@ -218,7 +210,8 @@ fun GameSettingsScreen(
             }
 
             if (state.options.isNotEmpty()) {
-                state.options.groupBy { it.group }.forEach { (group, list) ->
+                val visible = state.options.filterNot { useWide && it.kind == GameOptions.Kind.RESOLUTION }
+                visible.groupBy { it.group }.forEach { (group, list) ->
                     item { SectionLabel(group) }
                     item {
                         Card(colors = glassCardColors(), border = glassCardBorder()) {
@@ -341,6 +334,35 @@ private fun FontCard(
                     Text("恢复原版字体")
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WideScreenCard(enabled: Boolean, unavailable: String?, onToggle: (Boolean) -> Unit) {
+    Card(colors = glassCardColors(), border = glassCardBorder()) {
+        Row(
+            Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("全屏适配（实验）", fontWeight = FontWeight.SemiBold)
+                Text(
+                    unavailable ?: if (enabled) {
+                        "下次启动时按 2670 × 1200 铺满屏幕。关闭后再启动可恢复原画面。"
+                    } else {
+                        "适用于 2.2.1 原版数据包。扩展游戏视野并调整触控位置，下次启动生效。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = enabled,
+                enabled = unavailable == null,
+                onCheckedChange = onToggle,
+            )
         }
     }
 }

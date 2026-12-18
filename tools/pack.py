@@ -24,13 +24,16 @@
 需要 .gitignore 里那几项：keystore.properties、keystore/ 都不能进仓库。
 """
 import argparse
+import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import zipfile
+import zlib
 from pathlib import Path
 
 # 这些条目来自游戏安装包，launcher 源码里没有
@@ -192,8 +195,51 @@ def gradle_build(root: Path, offline: bool):
     run(cmd, cwd=root)
 
 
+def wide_runtime(dex: bytes) -> bytes | None:
+    """只处理核对过的 2.2.1。未知版本保留原样，设置页不会开放宽屏开关。"""
+    # 版本号不够：即使 Java 代码没变，重新编译也可能让下面的字符串/方法索引失效。
+    # 先认整份 DEX，再按偏移改。二次合包时来源也可能是已经处理过的启动器。
+    patched_hash = "cd9a692119e9087974c83dfce0888c1d7c6331c0bc8366d89ce95a956ebc0ef1"
+    digest = hashlib.sha256(dex).hexdigest()
+    if digest == patched_hash:
+        return dex
+    if digest != "8115a9884efc548e5941e7f49ae52ade0a9e3eb6cc81b29441a0f74e616f5a8f":
+        return None
+
+    # NxActivity.resolution() 会拒绝非 16:9 的 persist.options.json，失败时仍返回
+    # [1920,1080]。因此只改下拉框无效，而 layerSize() 用来计算备用尺寸的
+    # [110,152) 恰好可以复用。关闭时回到 +152 调原方法，保留用户的画质档位。
+    # 开启时跳到 +176，沿用原来的偶数对齐和 LAYER_W/H 赋值。1780×800 以 1.5 倍
+    # 等比铺满 2670×1200，对应 1080 高的逻辑画布宽 2403，须与数据补丁同时切换。
+    #
+    # 上述位置相对 insns 起点，以字节计。DEX 的分支位移以 16 位指令单元计，
+    # 所以 +132 到 +152 编码为 10，+144 到 +176 编码为 16。保留 21 个单元的长度。
+    code_item = 242176
+    words = (
+        0x031a, 2394,              # const-string v3, "resolution"
+        0x0412,                    # const/4 v4, 0
+        0x306e, 1415, 0x0439,      # v9.getSharedPreferences(v3, v4)
+        0x050c,                    # move-result-object v5
+        0x3072, 107, 0x0435,       # v5.getString(v3, null)
+        0x050c,                    # move-result-object v5
+        0x0538, 10,                # if-eqz v5, +152
+        0x0213, 1780, 0x0013, 800, # v2 = 1780, v0 = 800
+        0x1028, 0, 0, 0,           # goto +176, nop × 3
+    )
+    result = bytearray(dex)
+    # 新增的两个 invoke 都有 3 个参数（含接收者），原方法只预留了 2 个寄存器。
+    struct.pack_into("<H", result, code_item + 4, 3)  # code_item.outs_size
+    struct.pack_into("<21H", result, code_item + 16 + 110, *words)
+    # Adler-32 的范围包含 SHA-1 字段，颠倒顺序会让 Android 拒绝加载 DEX。
+    result[12:32] = hashlib.sha1(result[32:]).digest()
+    struct.pack_into("<I", result, 8, zlib.adler32(result[12:]))
+    if hashlib.sha256(result).hexdigest() != patched_hash:
+        die("宽屏运行时与实测版本不一致，请检查 layerSize 指令及校验范围")
+    return bytes(result)
+
+
 def merge(start: Path, src: Path, stage: Path):
-    """把运行时按原样塞进 launcher 产物，顺手去掉旧签名文件"""
+    """合入运行时，并只在配套运行时存在时标记宽屏可用。"""
     stage.parent.mkdir(parents=True, exist_ok=True)
     if stage.exists():
         stage.unlink()
@@ -236,7 +282,17 @@ def merge(start: Path, src: Path, stage: Path):
             written.add(name)
         for info_, data in runtime:
             if info_.filename in written:
+                if info_.filename == "classes4.dex":
+                    die("启动器已占用 classes4.dex，不能安全合入游戏运行时")
                 continue  # 产物里已有同名条目就保留产物自己的
+            if info_.filename == "classes4.dex" and "assets/wide-2670.patch" in written:
+                wide = wide_runtime(data)
+                if wide is not None:
+                    data = wide
+                    dst.writestr("assets/wide-runtime", b"2670x1200-v1")
+                    info("已接入 2.2.1 可选宽屏模式")
+                else:
+                    info("未识别的运行时，保留原版显示方式")
             dst.writestr(info_, data)
             written.add(info_.filename)
     return len(runtime)
