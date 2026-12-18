@@ -73,7 +73,9 @@ object WideScreen {
         // 不同物理比例可能取整到同一个绘制层。画布宽度也要加入比较，否则点击可能错位。
         // 修改布局算法时应升级版本前缀，让旧数据先还原再计算。#4 没有 PROFILE，也走重算。
         val layer = desired?.let { "${it.layerW}x${it.layerH}" }
-        val profile = desired?.let { "v2:${it.canvas}:$layer" }
+        // v3 修正地牢相机和小镇命中区域。即便分辨率没变，v2 的 main 也必须重建。
+        // Android 绘制层协议未变，仍使用 aspect-v2 运行时。
+        val profile = desired?.let { "v3:${it.canvas}:$layer" }
         val same = !p.contains(PENDING) && profile == p.getString(PROFILE, null) &&
             layer == p.getString(ACTIVE, null)
         val known = p.getStringSet(HASHES, null).orEmpty()

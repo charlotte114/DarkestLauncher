@@ -145,8 +145,8 @@ final class WidePatch {
                 }
             }
         }
-        // 1 个引擎和 20 个布局是一套。遗漏 overlay 会让部分界面仍然读取旧坐标。
-        if (files.size() != 21) throw new IOException("宽屏补丁不完整");
+        // 1 个引擎和 21 个布局是一套。术语表有独立坐标，不能只移动建筑窗口。
+        if (files.size() != 22) throw new IOException("宽屏补丁不完整");
         List<Path> staged = new ArrayList<>();
         List<Path> destinations = new ArrayList<>();
         Set<String> current = new HashSet<>();
