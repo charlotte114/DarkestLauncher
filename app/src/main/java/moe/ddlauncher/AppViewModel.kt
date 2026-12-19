@@ -41,8 +41,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     data class Ui(
         val loading: Boolean = true,
         val mods: List<ModInfo> = emptyList(),
-        val conflicts: List<Conflict> = emptyList(),
-        /** 不是冲突、但按加载顺序发生了覆盖的资源 / 汉化 / 合并文件数（只做提示）。 */
+        val dataOverrides: List<DataOverride> = emptyList(),
+        /** 资源覆盖和布局、汉化合并数量，仅供查看。 */
         val overlaps: ModRepo.OverlapCounts = ModRepo.OverlapCounts(),
         /** 启用了多个 <Title> 相同的目录：游戏按 Title 登记 mod，存档里只会启用其中一个。 */
         val duplicateTitles: List<String> = emptyList(),
@@ -138,7 +138,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refresh() {
         if (launchJob?.isActive == true) return
-        // 开关连点、切回前台时旧扫描可能更晚完成，取消旧协程，禁止它回填过期冲突。
+        // 开关连点、切回前台时旧扫描可能更晚完成，取消旧协程，禁止它回填过期覆盖记录。
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             val ctx = getApplication<Application>()
@@ -147,7 +147,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (!access) {
                 _state.update {
                     it.copy(
-                        loading = false, mods = emptyList(), conflicts = emptyList(),
+                        loading = false, mods = emptyList(), dataOverrides = emptyList(),
                         overlaps = ModRepo.OverlapCounts(), duplicateTitles = emptyList(),
                         sections = emptyList(),
                     )
@@ -162,7 +162,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val installed = DataPack.isInstalled(ctx)
                 ScanResult(
                     mods = mods,
-                    conflicts = emptyList(), // 后台 analyze 补
                     installed = installed,
                     // 导入时记下的数；没有就先用 0，界面显示「容量统计中」，后台补
                     size = if (installed) DataPack.cachedSize(ctx) else 0L,
@@ -175,7 +174,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(
                     loading = false,
                     mods = fast.mods,
-                    conflicts = fast.conflicts,
+                    // 后台分析完成前先清掉上一批 MOD 的统计，避免刚禁用或移除的项继续提示。
+                    dataOverrides = emptyList(),
+                    overlaps = ModRepo.OverlapCounts(),
+                    duplicateTitles = emptyList(),
                     packInstalled = fast.installed,
                     packSize = fast.size,
                     gameVersion = fast.version,
@@ -191,11 +193,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 "首屏 ${android.os.SystemClock.elapsedRealtime() - t0}ms mods=${fast.mods.size} " +
                     "pack=${fast.installed}"
             )
-            // 文件数、体积、跨 mod 冲突：要挨个 stat 几千个文件，放到界面出来之后再算。
+            // 文件数、体积、跨 MOD 文件覆盖：要挨个 stat 几千个文件，放到界面出来之后再算。
             // 算完按 id 贴回当前列表，中途用户切了开关也不会错位。
             if (fast.mods.isNotEmpty()) {
                 val analysis = withContext(Dispatchers.IO) {
-                    runCatching { repo.analyze(fast.mods) }.onFailure { DdLog.e(ctx, "conflict", it) }.getOrNull()
+                    runCatching { repo.analyze(fast.mods) }.onFailure { DdLog.e(ctx, "modfiles", it) }.getOrNull()
                 }
                 if (analysis != null) {
                     _state.update { ui ->
@@ -205,7 +207,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         ui.copy(
                             mods = patched,
-                            conflicts = repo.orderedConflicts(analysis.conflicts, ui.groups.loadOrderOf(patched, ui.activeSlot)),
+                            dataOverrides = repo.orderedOverrides(analysis.dataOverrides, ui.groups.loadOrderOf(patched, ui.activeSlot)),
                             overlaps = analysis.overlaps,
                             duplicateTitles = analysis.duplicateTitles,
                             sections = ui.groups.arrangeForSlot(patched, ui.activeSlot),
@@ -214,7 +216,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     DdLog.i(
                         ctx, "perf",
                         "mod 统计 +${android.os.SystemClock.elapsedRealtime() - t0}ms " +
-                            "conflicts=${analysis.conflicts.size} overlaps=${analysis.overlaps.assets}/" +
+                            "dataOverrides=${analysis.dataOverrides.size} overlaps=${analysis.overlaps.assets}/" +
                             "${analysis.overlaps.merged} dupTitles=${analysis.duplicateTitles.size}"
                     )
                 }
@@ -257,7 +259,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private data class ScanResult(
         val mods: List<ModInfo>,
-        val conflicts: List<Conflict>,
         val installed: Boolean,
         val size: Long,
         val version: String?,
@@ -683,7 +684,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             ui.copy(
                 mods = mods, sections = ui.groups.arrangeForSlot(mods, ui.activeSlot),
-                conflicts = repo.orderedConflicts(ui.conflicts, ui.groups.loadOrderOf(mods, ui.activeSlot)),
+                dataOverrides = repo.orderedOverrides(ui.dataOverrides, ui.groups.loadOrderOf(mods, ui.activeSlot)),
             )
         }
         note("自定义名称 ${mod.originalName} -> ${alias.ifBlank { mod.originalName }}", "mods")
@@ -701,7 +702,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 groups = snap,
                 activeSlot = snap.activeSlot,
                 sections = sections,
-                conflicts = repo.orderedConflicts(it.conflicts, sections.flatMap { section -> section.mods }),
+                dataOverrides = repo.orderedOverrides(it.dataOverrides, sections.flatMap { section -> section.mods }),
             )
         }
         queueIfNoSave(snap.activeSlot, sections.flatMap { it.mods })
@@ -826,7 +827,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val analysis = repo.analyze(ordered)
                     _state.update {
                         it.copy(
-                            mods = mods, groups = snap, activeSlot = slot, conflicts = analysis.conflicts,
+                            mods = mods, groups = snap, activeSlot = slot, dataOverrides = analysis.dataOverrides,
                             overlaps = analysis.overlaps, duplicateTitles = analysis.duplicateTitles,
                             saveSlots = SaveSlots.list(),
                             sections = snap.arrangeForSlot(mods, slot),
@@ -2816,7 +2817,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             stages.append(" $label=${now - last}ms")
             last = now
         }
-        // 让待写的开关和顺序先落盘，取消首屏统计以免它回填过期冲突。
+        // 让待写的开关和顺序先落盘，取消首屏统计以免它回填过期覆盖记录。
         toggleJob?.join()
         flushJob?.join()
         refreshJob?.cancel()
@@ -2832,7 +2833,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val ordered = snap.loadOrderOf(mods)
                 val enabled = ordered.filter { it.enabled }
                 val analysis = repo.analyze(enabled, forLaunch = true)
-                val conflicts = analysis.conflicts
+                val dataOverrides = analysis.dataOverrides
                 val current = _state.value.mods.associateBy { it.id }
                 val patched = mods.map { mod ->
                     val stats = analysis.stats[mod.id]
@@ -2845,24 +2846,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { ui ->
                     ui.copy(
                         mods = patched, groups = snap, activeSlot = slot, loading = false,
-                        sections = snap.arrangeForSlot(patched), conflicts = conflicts,
+                        sections = snap.arrangeForSlot(patched), dataOverrides = dataOverrides,
                         overlaps = analysis.overlaps, duplicateTitles = analysis.duplicateTitles,
                     )
                 }
                 // 盘点写进日志和崩溃诊断，不挡启动：引擎按加载顺序确定生效方，
                 // 同名文件的覆盖结果在游戏里是稳定的。
-                if (conflicts.isNotEmpty() || analysis.duplicateTitles.isNotEmpty()) {
-                    val names = conflicts.flatMap { it.mods }.distinct().joinToString(" / ")
+                if (dataOverrides.isNotEmpty() || analysis.duplicateTitles.isNotEmpty()) {
+                    val names = dataOverrides.flatMap { it.mods }.distinct().joinToString(" / ")
                     DdLog.i(
-                        ctx, "conflict",
-                        "存档 ${slot + 1}，${conflicts.size} 个文件被多个 MOD 以不同内容提供（按顺序取前者）" +
+                        ctx, "modfiles",
+                        "存档 ${slot + 1}，${dataOverrides.size} 个文件被多个 MOD 以不同内容提供（按顺序取前者）" +
                             "，重复 Title ${analysis.duplicateTitles.size} 个，$names",
                     )
                 }
                 return LaunchMods(ordered, enabled, analysis)
             }
 
-            // 首次检查只读 MOD。之前「有冲突就先停下来等确认」的拦截已经去掉。
+            // 扫描只提供加载顺序信息，不凭文件覆盖推断兼容性或拦截启动。
             var current = readMods() ?: return@withContext null
             crashCheckJob?.cancel()
             stage("目录及文件")
@@ -2912,7 +2913,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             stage("转换")
             val ordered = current.ordered
-            val conflicts = current.analysis.conflicts
+            val dataOverrides = current.analysis.dataOverrides
             val sync = if (ordered.isEmpty()) null else ModOrderSync.sync(ordered, slot)
             if (sync != null) {
                 DdLog.i(ctx, "modorder", sync.summary)
@@ -2920,7 +2921,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             stage("顺序")
             crashCheckJob?.join()
-            CrashLog.begin(ctx, ordered, conflicts)
+            CrashLog.begin(ctx, ordered, dataOverrides)
             stage("会话")
             LaunchPrep(ordered, slot, sync)
         } ?: return

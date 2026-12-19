@@ -17,14 +17,14 @@ import java.util.concurrent.TimeUnit
 /**
  * 游戏崩溃诊断。
  *
- * 每次启动游戏前记录当时的 MOD 顺序和冲突，游戏退出后只抓这次启动之后的
+ * 每次启动游戏前记录当时的 MOD 顺序和文件覆盖，游戏退出后只抓这次启动之后的
  * logcat（main / system / crash 三个缓冲区），生成一份比原始 logcat 更容易看的报告。
  *
  * 原生引擎崩溃不一定会把 MOD 名字打进日志，所以报告同时保留：
  *  - FATAL EXCEPTION / Fatal signal / tombstone 等崩溃行；
  *  - 启动时启用的 MOD（按实际加载顺序）；
  *  - 日志里直接出现过的 MOD 名称、目录名、工坊 ID；
- *  - 最近冲突列表和崩溃前后的原始日志。
+ *  - 最近覆盖列表和崩溃前后的原始日志。
  */
 object CrashLog {
 
@@ -94,7 +94,7 @@ object CrashLog {
     }
 
     @Synchronized
-    fun begin(ctx: Context, mods: List<ModInfo>, conflicts: List<Conflict>) {
+    fun begin(ctx: Context, mods: List<ModInfo>, dataOverrides: List<DataOverride>) {
         val now = System.currentTimeMillis()
         Live.reset(ctx)
         val nxOffset = runCatching { nxReportFile(ctx).length() }.getOrDefault(0L)
@@ -120,17 +120,19 @@ object CrashLog {
             },
             disabledCount = mods.count { !it.enabled },
             nxOffset = nxOffset,
-            conflicts = conflicts.map {
-                ConflictSnapshot(it.path, it.mods, it.isData)
+            // 沿用旧会话的 JSON 字段，升级后仍能读取上次退出前的快照。
+            // 现在传入的只有数据覆盖记录，崩溃原因要另查这次运行的日志。
+            conflicts = dataOverrides.map {
+                ConflictSnapshot(it.path, it.mods, isData = true)
             },
         )
         writeSession(ctx, session)
         // 完整快照在会话文件。按一次启动合并写入摘要，避免数百个 MOD 分别打开日志。
         DdLog.i(ctx, TAG, buildString {
             append("begin id=${session.id} mods=${enabled.size}/${mods.size} ")
-            append("conflicts=${conflicts.size} game=${session.gameVersion ?: "?"}")
+            append("dataOverrides=${dataOverrides.size} game=${session.gameVersion ?: "?"}")
             session.mods.forEach { append("\n  ${it.order}. ${it.title.ifBlank { it.dirName }} [${it.dirName}]") }
-            conflicts.take(30).forEach { append("\n  conflict ${it.path}: ${it.mods.joinToString(" / ")}") }
+            dataOverrides.take(30).forEach { append("\n  dataOverride ${it.path}: ${it.mods.joinToString(" / ")}") }
         })
     }
 
@@ -366,7 +368,7 @@ object CrashLog {
             appendLine("== 日志中直接出现的 MOD ==")
             if (modHits.isEmpty()) {
                 appendLine("日志里没有直接出现 MOD 名称。原生崩溃可能只给地址和 so 堆栈，")
-                appendLine("这时请优先检查最近安装/更新的 MOD，或从冲突列表里的 MOD 开始逐个禁用。")
+                appendLine("请优先检查最近安装或更新的 MOD。仅凭文件覆盖记录无法判断崩溃原因。")
             } else {
                 modHits.forEach { (mod, lines) ->
                     appendLine("---- ${mod.title.ifBlank { mod.dirName }} [${mod.dirName}] ----")
@@ -375,7 +377,7 @@ object CrashLog {
             }
             appendLine()
 
-            appendLine("== 启动时检测到的同名数据文件（按加载顺序取前者） ==")
+            appendLine("== 启动时的文件覆盖记录（按加载顺序排列） ==")
             if (session.conflicts.isEmpty()) {
                 appendLine("（没有记录到）")
             } else {
