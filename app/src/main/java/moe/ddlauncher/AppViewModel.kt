@@ -42,8 +42,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val loading: Boolean = true,
         val mods: List<ModInfo> = emptyList(),
         val conflicts: List<Conflict> = emptyList(),
+        /** 不是冲突、但按加载顺序发生了覆盖的资源 / 汉化 / 合并文件数（只做提示）。 */
+        val overlaps: ModRepo.OverlapCounts = ModRepo.OverlapCounts(),
+        /** 启用了多个 <Title> 相同的目录：游戏按 Title 登记 mod，存档里只会启用其中一个。 */
+        val duplicateTitles: List<String> = emptyList(),
         val launchError: String? = null,
-        val launchWarning: LaunchWarning? = null,
         val busy: String? = null,
         val hasAccess: Boolean = false,
         val packInstalled: Boolean = false,
@@ -142,7 +145,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val access = hasStorageAccess()
             _state.update { it.copy(hasAccess = access, loading = true, versionName = versionName()) }
             if (!access) {
-                _state.update { it.copy(loading = false, mods = emptyList(), conflicts = emptyList(), sections = emptyList()) }
+                _state.update {
+                    it.copy(
+                        loading = false, mods = emptyList(), conflicts = emptyList(),
+                        overlaps = ModRepo.OverlapCounts(), duplicateTitles = emptyList(),
+                        sections = emptyList(),
+                    )
+                }
                 return@launch
             }
 
@@ -197,13 +206,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         ui.copy(
                             mods = patched,
                             conflicts = repo.orderedConflicts(analysis.conflicts, ui.groups.loadOrderOf(patched, ui.activeSlot)),
+                            overlaps = analysis.overlaps,
+                            duplicateTitles = analysis.duplicateTitles,
                             sections = ui.groups.arrangeForSlot(patched, ui.activeSlot),
                         )
                     }
                     DdLog.i(
                         ctx, "perf",
                         "mod 统计 +${android.os.SystemClock.elapsedRealtime() - t0}ms " +
-                            "conflicts=${analysis.conflicts.size}"
+                            "conflicts=${analysis.conflicts.size} overlaps=${analysis.overlaps.assets}/" +
+                            "${analysis.overlaps.merged} dupTitles=${analysis.duplicateTitles.size}"
                     )
                 }
             }
@@ -583,6 +595,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toggleJob = viewModelScope.launch {
             previous?.join()
             val ok = withContext(Dispatchers.IO) { repo.setEnabled(info, enabled) }
+            if (ok && !enabled) {
+                // 禁用后从当前槽位的顺序表里摘掉，别让它把后面的 mod 一起顶下去
+                dropDisabledFromSlotOrder(groupStore.snapshot().activeSlot, setOf(info.id))
+            }
             val name = info.displayName
             note(
                 if (ok) {
@@ -688,7 +704,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 conflicts = repo.orderedConflicts(it.conflicts, sections.flatMap { section -> section.mods }),
             )
         }
-        queueOrderIfNoSave(snap.activeSlot, sections.flatMap { s -> s.mods.map { it.dir.name } })
+        queueIfNoSave(snap.activeSlot, sections.flatMap { it.mods })
+    }
+
+    /**
+     * 禁用 mod 后，它原来在 [loadOrder] 里的位置会把它后面的 mod 一起往后顶。
+     * 把禁用项从当前槽位的顺序表里摘掉，否则「先禁用第 1 个、再启动」时，
+     * 剩下的 mod 会整体顺延一位，覆盖优先级跟玩家看到的列表对不上。
+     */
+    private fun dropDisabledFromSlotOrder(slot: Int, disabledIds: Set<String>) {
+        if (disabledIds.isEmpty()) return
+        val snap = groupStore.snapshot()
+        val ids = snap.slotOrderOf(slot)
+        if (ids.isEmpty() || ids.none { it in disabledIds }) return
+        groupStore.setSlotOrder(slot, ids.filter { it !in disabledIds })
     }
 
     /**
@@ -697,13 +726,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 所有改变顺序的入口（拖动、移动分组、开关 mod、切槽位）最后都会走 [syncGroups]，
      * 所以在这一处记录就够，不用每个调用点都写一遍。
      *
+     * [loadOrder] 是整个显示顺序（含已禁用的 mod）：只把启用中的 mod 记进待补写，
+     * 已禁用的不该出现在游戏存档的启用列表里。
+     *
      * 存档已经存在时**不清**记录：清不清由真正写盘成功的那些地方决定
      * （[launchGame] / [flushPendingSlotOrder]），否则「建完档又拖了一下」会把顺序丢掉。
      */
-    private fun queueOrderIfNoSave(slot: Int, dirNames: List<String>) {
-        if (dirNames.isEmpty()) return
+    private fun queueIfNoSave(slot: Int, loadOrder: List<ModInfo>) {
+        val enabled = loadOrder.filter { it.enabled }.map { it.dir.name }
+        if (enabled.isEmpty()) return
         if (SaveSlots.gameFile(slot).isFile) return
-        setPendingOrder(slot, dirNames)
+        setPendingOrder(slot, enabled)
     }
 
     /** 切存档位：列表顺序、拖动排序、同步目标全跟着换 */
@@ -794,6 +827,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     _state.update {
                         it.copy(
                             mods = mods, groups = snap, activeSlot = slot, conflicts = analysis.conflicts,
+                            overlaps = analysis.overlaps, duplicateTitles = analysis.duplicateTitles,
                             saveSlots = SaveSlots.list(),
                             sections = snap.arrangeForSlot(mods, slot),
                         )
@@ -802,8 +836,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val r = ModOrderSync.sync(ordered, slot)
                     DdLog.i(ctx, "modorder", "manual slot=$slot: ${r.summary}")
                     r.notes.forEach { DdLog.i(ctx, "modorder", it) }
-                    // 没建档：记下顺序，等玩家进游戏建完档回来自动补写
-                    if (r.noSaveYet) setPendingOrder(slot, ordered.map { it.dir.name })
+                    // 没建档：记下顺序，等玩家进游戏建完档回来自动补写（只记启用中的）
+                    if (r.noSaveYet) setPendingOrder(slot, ordered.filter { it.enabled }.map { it.dir.name })
                     // 真写进存档了才清暂存；结构不认识时保留，别静默丢掉排好的顺序
                     else if (r.saves > 0 && r.skipped.isEmpty()) clearPendingOrder(slot)
                     val names = ordered.filter { it.enabled }
@@ -2702,33 +2736,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    data class LaunchWarning(val slot: Int, val conflicts: List<Conflict>)
     private var launchJob: kotlinx.coroutines.Job? = null
 
     fun dismissLaunchError() = _state.update { it.copy(launchError = null) }
 
-    fun answerLaunchWarning(proceed: Boolean) {
-        val warning = _state.value.launchWarning ?: return
-        _state.update { it.copy(launchWarning = null) }
-        DdLog.i(getApplication(), "conflict", "存档 ${warning.slot + 1} 共 ${warning.conflicts.size} 处，" +
-            if (proceed) "继续启动" else "取消启动")
-        // 对话框停留期间玩家可能从文件管理器改了 MOD。只授权刚确认的那组冲突，
-        // 重新读取时若出现新冲突或顺序、存档已变，必须重新提示。
-        if (proceed) startLaunch(warning)
-    }
-
+    /** 启动入口：文件覆盖只在首页提示，不再先弹确认框。 */
     fun launch() {
-        if (_state.value.launchWarning == null) startLaunch(null)
+        startLaunch()
     }
 
-    private fun startLaunch(confirmed: LaunchWarning?) {
+    private fun startLaunch() {
         val ui = _state.value
         if (launchJob?.isActive == true || ui.busy != null || ui.packProgress != null || ui.syncRunning) return
         val ctx = getApplication<Application>()
         launchJob = viewModelScope.launch {
             _state.update { it.copy(busy = "正在启动游戏…", launchError = null) }
             try {
-                launchGame(confirmed)
+                launchGame()
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
@@ -2782,7 +2806,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val analysis: ModRepo.Analysis,
     )
 
-    private suspend fun launchGame(confirmed: LaunchWarning?) {
+    private suspend fun launchGame() {
         val ctx = getApplication<Application>()
         val started = SystemClock.elapsedRealtime()
         var last = started
@@ -2803,7 +2827,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val snap = groupStore.also { it.invalidate() }.snapshot()
             val slot = snap.activeSlot
 
-            fun readMods(): LaunchMods? {
+            fun readMods(): LaunchMods {
                 val mods = scanMods(strict = true)
                 val ordered = snap.loadOrderOf(mods)
                 val enabled = ordered.filter { it.enabled }
@@ -2822,19 +2846,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     ui.copy(
                         mods = patched, groups = snap, activeSlot = slot, loading = false,
                         sections = snap.arrangeForSlot(patched), conflicts = conflicts,
+                        overlaps = analysis.overlaps, duplicateTitles = analysis.duplicateTitles,
                     )
                 }
-                val warning = LaunchWarning(slot, conflicts)
-                if (conflicts.isNotEmpty() && warning != confirmed) {
+                // 盘点写进日志和崩溃诊断，不挡启动：引擎按加载顺序确定生效方，
+                // 同名文件的覆盖结果在游戏里是稳定的。
+                if (conflicts.isNotEmpty() || analysis.duplicateTitles.isNotEmpty()) {
                     val names = conflicts.flatMap { it.mods }.distinct().joinToString(" / ")
-                    DdLog.i(ctx, "conflict", "存档 ${slot + 1}，等待确认 ${conflicts.size} 处冲突，$names")
-                    _state.update { it.copy(launchWarning = warning) }
-                    return null
+                    DdLog.i(
+                        ctx, "conflict",
+                        "存档 ${slot + 1}，${conflicts.size} 个文件被多个 MOD 以不同内容提供（按顺序取前者）" +
+                            "，重复 Title ${analysis.duplicateTitles.size} 个，$names",
+                    )
                 }
                 return LaunchMods(ordered, enabled, analysis)
             }
 
-            // 首次检查只读 MOD。点「返回处理」不会结束正在运行的游戏或改写存档。
+            // 首次检查只读 MOD。之前「有冲突就先停下来等确认」的拦截已经去掉。
             var current = readMods() ?: return@withContext null
             crashCheckJob?.cancel()
             stage("目录及文件")
@@ -2850,7 +2878,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 check(gamePids().isEmpty()) { "上一局游戏仍在退出，请稍后重试。" }
                 // 旧进程可能在退出时刚写完清单。只在确实等过上一局时重新核对。
-                current = readMods() ?: return@withContext null
+                current = readMods()
             }
             stage("旧进程")
             // :nx 会缓存绘制层尺寸，也会持续读取布局。等它退出后再切换，避免一帧里
@@ -2871,7 +2899,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val result = preconvertBeforeLaunch(ctx, dirs)
                     // 移植层可能重写清单、布局，甚至隔离损坏的 project.xml。
                     // 后续存档顺序和会话记录必须使用转换完成后的实际目录。
-                    current = readMods() ?: return@withContext null
+                    current = readMods()
                     DdLog.i(ctx, "preconvert", "转换后启用 ${current.enabled.size} 个 MOD")
 
                     // 未参与本次转换的目录也可能被外部改动。只有前后快照一致的旧结果
@@ -2899,8 +2927,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (prep.sync != null) {
             // 没建档就记下这份顺序，等这次进游戏建完档、回到启动器时自动补写
             if (prep.sync.noSaveYet) {
-                setPendingOrder(prep.slot, prep.ordered.map { it.dir.name })
-                DdLog.i(ctx, "modorder", "存档 ${prep.slot + 1} 还没建，顺序已暂存（${prep.ordered.size} 个）")
+                setPendingOrder(prep.slot, prep.ordered.filter { it.enabled }.map { it.dir.name })
+                DdLog.i(ctx, "modorder", "存档 ${prep.slot + 1} 还没建，顺序已暂存（${prep.ordered.count { it.enabled }} 个）")
             } else if (prep.sync.saves > 0 && prep.sync.skipped.isEmpty() &&
                 pendingSlotOrder.containsKey(prep.slot)
             ) {

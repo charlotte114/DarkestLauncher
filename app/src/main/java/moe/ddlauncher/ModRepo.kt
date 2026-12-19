@@ -24,6 +24,14 @@ class ModRepo {
         "modfiles.txt", "modfiles.txt.pc", "filelist.csv",
         "preview_icon.png", "preview_icon.dds", "preview_icon.jpg",
         "modinfo.json", "readme", "introduce.txt",
+        "layout_keys.txt", "base_png.txt",
+    )
+
+    /** 资源类的确定性覆盖：引擎按存档加载顺序取优先级最高的那份，
+     *  属于正常用法（汉化、UI 皮肤、贴图包），不算会出问题的「冲突」。 */
+    private val assetExts = setOf(
+        "dds", "png", "jpg", "jpeg", "tga", "pvr", "astc", "webp", "bmp",
+        "atlas", "skel", "mp3", "ogg", "wav", "fmod", "fsb", "bank",
     )
 
     fun ensureDir() {
@@ -148,6 +156,16 @@ class ModRepo {
         val conflicts: List<Conflict>,
         // 只有启动检查才计算。无可靠时间戳、无移植层标记时不返回该 MOD 的快照。
         val stamps: Map<String, String>,
+        /** 不是「冲突」但界面可以顺手提示的覆盖数：资源 / 汉化按加载顺序被覆盖、移植层合并文件。 */
+        val overlaps: OverlapCounts = OverlapCounts(),
+        /** 启用了多个相同 <Title> 的目录：游戏按 Title 登记 mod，存档里只会启用其中一个。 */
+        val duplicateTitles: List<String> = emptyList(),
+    )
+
+    /** 非冲突覆盖里内容不同的那部分：贴图 / 音频等资源按加载顺序生效的个数。 */
+    data class OverlapCounts(
+        val assets: Int = 0,
+        val merged: Int = 0,
     )
 
     /** 目录 ID 决定是否冲突，显示名和先后顺序跟随当前存档，不必为改名、拖动再扫磁盘。 */
@@ -206,9 +224,7 @@ class ModRepo {
                 }
                 if (!checkConflicts) return@walk
                 val lower = rel.lowercase(Locale.ROOT)
-                val leaf = lower.substringAfterLast('/')
-                if (leaf in metadataNames || leaf.startsWith("._") || leaf == ".ds_store" ||
-                    leaf == "thumbs.db" || lower.endsWith(".md") || leaf == "readme.txt") return@walk
+                if (ignoredPath(lower)) return@walk
                 owners.getOrPut(lower) { ArrayList() }.add(m.id to f)
             }
             stats[m.id] = Stats(files, bytes)
@@ -217,8 +233,39 @@ class ModRepo {
                 stamps[m.id] = android.util.Base64.encodeToString(digest.digest(), android.util.Base64.NO_WRAP)
             }
         }
-        val conflicts = findConflicts(owners, mods)
-        return Analysis(stats, conflicts, stamps)
+        val titles = duplicateTitles(mods)
+        val bufferB = ByteArray(bufferA.size)
+        var assets = 0
+        var merged = 0
+        val conflicts = ArrayList<Conflict>()
+        for ((path, list) in owners) {
+            if (list.size < 2) continue
+            val ids = list.map { it.first }.distinct()
+            if (ids.size < 2) continue
+            // 同一 <Title> 的两个目录在存档里只能启用一个，引擎看到的是同一个 mod。
+            if (ids.all { id ->
+                    mods.firstOrNull { it.id == id }?.let { it.enabled && it.titleKey in titles } == true
+                }) continue
+            val same = list.drop(1).all { sameContentOrKeep(list[0].second, it.second, bufferA, bufferB) }
+            if (isAssetPath(path)) {
+                if (!same) assets++
+                continue
+            }
+            if (isLocalizationPath(path)) {
+                if (!same) merged++
+                continue
+            }
+            if (isIgnoredLayoutPath(path)) continue
+            if (!same) conflicts.add(Conflict(path, emptyList(), true, ids))
+        }
+        conflicts.sortWith(compareByDescending<Conflict> { it.ids.size }.thenBy { it.path })
+        return Analysis(
+            stats = stats,
+            conflicts = orderedConflicts(conflicts, mods),
+            stamps = stamps,
+            overlaps = OverlapCounts(assets, merged),
+            duplicateTitles = titles.toList(),
+        )
     }
 
     private fun java.security.MessageDigest.updateFile(file: File, buffer: ByteArray) {
@@ -231,27 +278,56 @@ class ModRepo {
         }
     }
 
-    private fun findConflicts(
-        owners: Map<String, List<Pair<String, File>>>,
-        mods: List<ModInfo>,
-    ): List<Conflict> {
-        // 只读不同 MOD 提供的同路径候选。大贴图的头尾可能相同，中间像素仍不同。
-        // 缓冲区按扫描复用，内存开销不随贴图大小增加。
-        val bufferA = ByteArray(64 * 1024)
-        val bufferB = ByteArray(bufferA.size)
-        val conflicts = owners.mapNotNull { (path, list) ->
-            if (list.size < 2) return@mapNotNull null
-            val ids = list.map { it.first }.distinct()
-            if (ids.size < 2) return@mapNotNull null
-            val first = list.first().second
-            if (list.drop(1).all { sameFileContent(first, it.second, bufferA, bufferB) }) return@mapNotNull null
-            Conflict(path, emptyList(), path.endsWith(".darkest") || path.endsWith(".json"), ids)
-        }.sortedWith(compareByDescending<Conflict> { it.ids.size }.thenBy { it.path })
-        return orderedConflicts(conflicts, mods)
+    /**
+     * 内容比较是对同一个路径反复读两个文件，外部存储上偶尔会读失败（文件刚被换掉、权限变了）。
+     * 这类比较失败只跳过这一个路径，不能让它把整份统计和冲突列表一起弄丢。
+     */
+    private fun sameContentOrKeep(a: File, b: File, left: ByteArray, right: ByteArray): Boolean =
+        runCatching { sameFileContent(a, b, left, right) }.getOrNull() ?: true
+
+    /** 启用了多个目录、且 project.xml 的 <Title> 相同的那些 Title。 */
+    fun duplicateTitles(mods: List<ModInfo>): Set<String> =
+        mods.filter { it.enabled }
+            .groupingBy { it.titleKey }
+            .eachCount()
+            .filter { it.value > 1 }
+            .keys
+
+    private fun extensionOf(path: String): String = path.substringAfterLast('.', "").lowercase(Locale.ROOT)
+
+    /** 布局文件：移植层用 LayoutMerge 按 mod 合并，不是「谁覆盖谁」。 */
+    private fun isIgnoredLayoutPath(path: String): Boolean = path.lowercase(Locale.ROOT).endsWith(".layout.darkest")
+
+    /** 移植层自己生成 / 合并的目录和清单，比较它们的原始文件内容没有意义。 */
+    private fun ignoredPath(path: String): Boolean {
+        val lower = path.lowercase(Locale.ROOT)
+        val leaf = lower.substringAfterLast('/')
+        if (leaf in metadataNames || leaf.startsWith("._") || leaf == ".ds_store" || leaf == "thumbs.db" ||
+            lower.endsWith(".md") || leaf == "readme.txt" || leaf.contains("preview_icon")
+        ) return true
+        if (isIgnoredLayoutPath(lower)) return true
+        val dirs = lower.split('/').dropLast(1)
+        for (i in dirs.indices) {
+            val d = dirs[i]
+            // fonts/<lang>/... 由 NxFonts 抽取合并；localization 由移植层逐 mod 合并；
+            // iphone / ipad 是手机平台目录，里面的布局参与 LayoutMerge。
+            if (d == "fonts" || d == "localization" || d == "iphone" || d == "ipad") return true
+            if (d == "scripts" && dirs.getOrNull(i + 1) == "layout") return true
+        }
+        return false
     }
 
-    private fun sameFileContent(a: File, b: File, left: ByteArray, right: ByteArray): Boolean {
-        if (a.length() != b.length()) return false
+    /** 资源类文件（贴图 / 图集 / 音频）的覆盖是按加载顺序确定的，不算冲突。 */
+    private fun isAssetPath(path: String): Boolean = extensionOf(path) in assetExts
+
+    /** 汉化 / 文本表：移植层按 mod 合并，不会互相覆盖，但可能出现同 key 不同译文。 */
+    private fun isLocalizationPath(path: String): Boolean {
+        val lower = path.lowercase(Locale.ROOT)
+        val leaf = lower.substringAfterLast('/')
+        return leaf.endsWith(".string_table.xml") || extensionOf(path) == "loc2" || extensionOf(path) == "loc"
+    }
+
+    private fun sameFileContent(a: File, b: File, left: ByteArray, right: ByteArray): Boolean {        if (a.length() != b.length()) return false
         a.inputStream().use { x ->
             java.io.DataInputStream(b.inputStream()).use { y ->
                 while (true) {

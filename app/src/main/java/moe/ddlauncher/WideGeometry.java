@@ -62,12 +62,18 @@ final class WideGeometry {
             case "center": out = x + extra / 2.0; break;
             case "right": out = x + extra; break;
             case "townWindow": out = x + townShift(840); break;
+            // 副本角色面板在宽屏上仍停在左侧，可见中点约在 962（16:9 时接近画布正中）。
+            // 按画布中点补位移；刚超过 16:9 时中点略偏右，不回退到左侧。
+            case "raidCharacter": out = x + Math.max(0, width / 2f - 962); break;
             case "safeLeft": out = margin; break;
             case "safeRight": out = x + extra + 240 - margin; break;
             // 任务名的坐标是宽 220 的标签左侧。缩放标签中心后再减半宽。
             case "labelX": out = Math.rint((x + 110) * scale - 110); break;
             case "mapX": out = Math.rint(x * scale); break;
             case "mapY": out = Math.rint(Math.max(x - 52, x * scale + loadY)); break;
+            // 出发确认框的光圈偏移在引擎里的方向与字段名相反，原版 -23 会把光圈画到
+            // 两行选项之间，横线穿过文字。归零后光圈中心与按钮、文字和触摸区域一致。
+            case "overlayCenter": out = 0; break;
             default: throw new IllegalArgumentException("未知布局规则 " + rule);
         }
         return BigDecimal.valueOf(out).stripTrailingZeros().toPlainString().getBytes(StandardCharsets.US_ASCII);
@@ -94,7 +100,7 @@ final class WideGeometry {
     }
 
     // 小镇窗口原本为右侧名单留了位置，可见内容的中点不在画布中央。
-    // 建筑窗口约为 x=144..1536，角色详情约为 x=84..1556。按各自的可见中点
+    // 建筑和补给窗口约为 x=144..1536，角色详情约为 x=84..1556。按各自的可见中点
     // 计算位移，不能都加 extra / 2。屏幕刚超过 16:9 时，右侧没有足够的空位，
     // 窗口最多跟名单一起平移 extra，避免盖住头像或使关闭按钮无法点击。
     private float townShift(int originalCenter) {
@@ -117,6 +123,7 @@ final class WideGeometry {
             case "rosterShift": word = Float.floatToIntBits(extra); break;
             case "centerShift": word = Float.floatToIntBits(extra / 2f); break;
             case "characterShift": word = Float.floatToIntBits(townShift(820)); break;
+            // 城镇建筑和补给窗口的可见中心都在 840，共用同一套根窗口位移。
             case "buildingHi": word = high(8, townShift(840)); break;
             case "buildingLo": word = low(8, townShift(840)); break;
             // 标题图要保留城堡，沿用实测构图。在 16:9 一端，裁切量应收敛到零。

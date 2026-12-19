@@ -375,15 +375,15 @@ object CrashLog {
             }
             appendLine()
 
-            appendLine("== 启动时检测到的冲突 ==")
+            appendLine("== 启动时检测到的同名数据文件（按加载顺序取前者） ==")
             if (session.conflicts.isEmpty()) {
-                appendLine("（没有记录到冲突）")
+                appendLine("（没有记录到）")
             } else {
                 session.conflicts.take(100).forEach {
                     appendLine("${it.path}: ${it.mods.joinToString(" / ")}")
                 }
                 if (session.conflicts.size > 100) {
-                    appendLine("……另有 ${session.conflicts.size - 100} 条冲突")
+                    appendLine("……另有 ${session.conflicts.size - 100} 条")
                 }
             }
             appendLine()

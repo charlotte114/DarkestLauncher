@@ -171,7 +171,6 @@ fun ModsApp(
     onGrant: () -> Unit,
     onRefresh: () -> Unit,
     onLaunch: () -> Unit,
-    onLaunchDecision: (Boolean) -> Unit,
     onDismissLaunchError: () -> Unit,
     onToggle: (ModInfo, Boolean) -> Unit,
     onRenameMod: (String, String) -> Boolean,
@@ -435,8 +434,38 @@ fun ModsApp(
                         TextButton(onClick = { showConflicts = true }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("${state.conflicts.size} 处 MOD 文件冲突", modifier = Modifier.weight(1f))
+                            Text(
+                                "${state.conflicts.size} 个文件被多个 MOD 以不同内容提供（按顺序覆盖）",
+                                modifier = Modifier.weight(1f),
+                            )
                             Text("查看详情")
+                        }
+                    }
+                }
+                if (state.overlaps.assets > 0 || state.overlaps.merged > 0 || state.duplicateTitles.isNotEmpty()) {
+                    item("overlap-summary") {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+                            if (state.overlaps.assets > 0) {
+                                Text(
+                                    "${state.overlaps.assets} 个贴图 / 资源按顺序覆盖（正常，排在前面的生效）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (state.overlaps.merged > 0) {
+                                Text(
+                                    "${state.overlaps.merged} 个汉化 / 布局文件由移植层合并",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (state.duplicateTitles.isNotEmpty()) {
+                                Text(
+                                    "有 ${state.duplicateTitles.size} 组 MOD 的 Title 相同：游戏只会启用其中一个，建议改名或禁用多余的那个",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                )
+                            }
                         }
                     }
                 }
@@ -722,30 +751,28 @@ fun ModsApp(
         )
     }
 
-    // 首页查看和启动确认共用一份详情。只渲染可见行，以免大型整合包产生数千个控件。
-    val warning = state.launchWarning
-    if (warning != null || showConflicts) {
-        val conflicts = warning?.conflicts ?: state.conflicts
-        val slot = warning?.slot ?: state.activeSlot
-        val dismiss = {
-            showConflicts = false
-            if (warning != null) onLaunchDecision(false)
-        }
+    // 只从首页的文件覆盖条目打开；启动不再弹确认框。只渲染可见行，以免大型整合包产生数千个控件。
+    if (showConflicts) {
+        val conflicts = state.conflicts
+        val slot = state.activeSlot
+        val dismiss = { showConflicts = false }
         GlassDialog(
             onDismissRequest = dismiss,
-            title = { Text("存档 ${slot + 1} · ${conflicts.size} 处文件冲突") },
+            title = { Text("存档 ${slot + 1} · ${conflicts.size} 个文件被多个 MOD 以不同内容提供") },
             text = {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 410.dp)) {
                     item {
                         Text(
-                            "多个已启用的 MOD 提供了同名文件，内容不同，可能导致覆盖或加载异常。下方按当前存档的优先级从高到低排列。",
+                            "这些是数据文件（.json / .darkest）。游戏按下方顺序取第一个 MOD 的版本，后面的被覆盖——" +
+                                "顺序稳定，通常可以正常启动，只在两个 MOD 都要依赖该文件时才可能行为异常。" +
+                                "贴图和汉化按顺序覆盖属于正常用法，没有列在这里。",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
                     items(conflicts, key = { it.path }) { conflict ->
                         HorizontalDivider(Modifier.padding(vertical = 10.dp))
                         Text(
-                            if (conflict.isData) "数据冲突" else "资源冲突",
+                            if (conflict.isData) "数据文件被覆盖" else "资源文件被覆盖",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -759,11 +786,7 @@ fun ModsApp(
                 }
             },
             confirmButton = {
-                if (warning != null) TextButton(onClick = { onLaunchDecision(true) }) { Text("继续启动") }
-                else TextButton(onClick = dismiss) { Text("关闭") }
-            },
-            dismissButton = {
-                if (warning != null) TextButton(onClick = dismiss) { Text("返回处理") }
+                TextButton(onClick = dismiss) { Text("关闭") }
             },
         )
     }

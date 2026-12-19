@@ -73,9 +73,13 @@ object WideScreen {
         // 不同物理比例可能取整到同一个绘制层。画布宽度也要加入比较，否则点击可能错位。
         // 修改布局算法时应升级版本前缀，让旧数据先还原再计算。#4 没有 PROFILE，也走重算。
         val layer = desired?.let { "${it.layerW}x${it.layerH}" }
-        // v4 及更早的布局可能长于 filelist.csv 中的记录，导致末尾字段被截断。
-        // 即便屏幕尺寸没变也需重算一次，否则快速路径会继续沿用旧布局。
-        val profile = desired?.let { "v5:${it.canvas}:$layer" }
+        // v8 把加宽后的布局配平回 filelist.csv 记录的字节数，避免末尾字段（如确认框的
+        // selected_overlay_offset）被截断；v7 及更早的布局可能超长，必须重算一次。
+        // v7 让副本内角色详情按可见中点居中，与城镇角色详情对齐；
+        // v6 把出发确认框的 selected_overlay_offset 从 -23 归零，让光圈中心与选项文字、
+        // 按钮触摸区重合。v5 让补给窗口复用建筑窗口的 townShift(840)，和城镇一样居中。
+        // 即使分辨率不变也要重建布局和 main；Android 绘制层协议未变，仍使用 aspect-v2。
+        val profile = desired?.let { "v8:${it.canvas}:$layer" }
         val same = !p.contains(PENDING) && profile == p.getString(PROFILE, null) &&
             layer == p.getString(ACTIVE, null)
         val known = p.getStringSet(HASHES, null).orEmpty()

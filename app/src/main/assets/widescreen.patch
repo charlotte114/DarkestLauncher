@@ -142,7 +142,7 @@
 0xBF1D3C 088d42f9 $buildingLo
 # town.layout 可能被平台或模组布局覆盖。在取坐标时只补偿原值，避免对已更新的布局
 # 二次平移。C044F0/F4 是原函数入口前的常量，分别为 754 和半个宽差。保留布局给出的 y。
-# 补给根窗口也读取 C044F4，与队伍栏共用浮点值，奇数宽差时保留 0.5。
+# 出征队伍栏读取 C044F4，奇数宽差时保留 0.5。
 # 队伍栏通过 B 跳到 0xC64274 比较 x，不能用 BL，否则会破坏原调用者的返回地址。
 0xC044F0 00000000 00803c44
 0xC044F4 00000000 $centerShift
@@ -155,12 +155,13 @@
 0xC09118 00cd201e 0001221e
 # 底栏装饰转到 0x8D9E9C。
 0xC095C8 1c96ec97 3542f397
-# 补给窗口有自己的原点，不能套用为右侧名单留空的建筑窗口位移。这里将原点从 (0,0)
-# 改成 (半个宽差,0)，LDR W8 会把 X8 上半部的 y 清零，原 STR X8 仍一次写回两个坐标。
-# 0xC30020 调用的 0xBD7D78 同时绘制货架和商人，其他建筑也调用它。改补给根窗口后，
-# 标题、货架、商人、货物和点击区域一起平移，无需改共享 town_background_layout。
-0xC2F058 c86c5890 a8feffd0
-0xC2F05C 08c543f9 08ed43b9
+# 补给窗口的可见范围中心同样约为 840（x≈144..1536），复用建筑窗口的根原点位移
+# min(extra, width/2-840)，和城镇建筑窗口完全一致。用 W8 载入新原点时高 32 位清零，
+# 原 STR X8 仍一次写回两个坐标，标题、货架、商人、货物和点击区域会整体居中。
+# 0xC30020 调用的 0xBD7D78 同时绘制货架和商人，其他建筑也调用它，因此不要改共享
+# town_background_layout。
+0xC2F058 c86c5890 $buildingHi
+0xC2F05C 08c543f9 $buildingLo
 # provision.background 是独立的全屏钱袋底图，仍与任务地图共用 0x8F1644 等比铺满。
 # 只在这条入队成功的命令里清零矩阵的 x 平移。不能在局部坐标减半个宽差，
 # 因为它还会被背景缩放放大，在 2670×1200 上会露出约 67 像素的接缝。
@@ -300,7 +301,7 @@
 32 144 townWindow
 
 # 旧版只移动了返售提示、任务信息、侦查、商店和背包。保留五条记录用于还原已安装的旧版。
-# 现在由 0xC2F058 统一居中，子项保留原局部坐标，再写 center 会让货物重复右移。
+# 现在由 0xC2F058 按建筑窗口规则整体居中，子项保留原局部坐标，再写 center 会让货物重复右移。
 @romfs/campaign/town/provision/provision.layout.darkest 7de54646fcda82fddf7e2d37901c2bb8e379a5f30cf94aab22d9604ecc22e444 342dc8f8f60bf0921a2c69509ab30606606713fda264750d2ec55ef64712821c
 70 1164 local
 100 1300 local
@@ -400,6 +401,7 @@
 3868 1348 center
 4616 1342 center
 6628 920 center
+7230 82 raidCharacter
 
 @romfs/shared/app.darkest 8a96857385164ff93ebd01479b9fff3aeb2e059f7dc1003aa3557b7d37b60911 3c300619af6297d2109b89c6ea54d58d34a755dc0bda917ab2483fbc79d636fa
 176 960 center
@@ -411,6 +413,7 @@
 
 @romfs/shared/confirm_dialog/confirm_dialog.layout.darkest fe6823202fea258a8910e43866e0003904dca87edf5f9777d873178c424a9f59 393f0fcc79e52a0f5b91194c0c73613f49bf1bc63f651469ee246252fdf05909
 35 960 center
+446 -23 overlayCenter
 
 @romfs/shared/menu/menu.layout.darkest f36bd2313e374aafeeead9ab483514f6ccb9097d96a3278f370b6590e92d782f f63f8d150718540913e18ddb6c8b5c31bdad5e2f2fc6b4973c919899a13a07ca
 25 450 center
