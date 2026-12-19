@@ -80,7 +80,48 @@ final class WidePatch {
             return data;
         }
 
+        // 2.2.1 按 filelist.csv 记录的字节数读取布局。比如确认框的 X 从 960 变成
+        // 1201.5 后，文件由 449 变为 452 字节，末尾 selected_overlay_offset 的 -23
+        // 就读不到了。文字和热区仍对齐，只有高亮下移。不能靠挪文字或改触控来补偿。
+        //
+        // 只使用已校验的 21 份原版布局中可逆的空白。20 份统一用 CRLF，改一处为 LF
+        // 可省一字节。唯一的 LF 文件有 19 行以四个空格加点开头，没有三空格加点的行，
+        // 因此可以把部分四空格缩成三个。用单字节映射，其他字节（包括非 ASCII）原样保留。
+        private boolean usesLfOnly() {
+            return name.equals("overlay/fe_flow/fe_flow.layout.darkest");
+        }
+
+        private byte[] fitLayout(byte[] edited, int size) throws IOException {
+            if (edited.length == size) return edited;
+            StringBuilder text = new StringBuilder(new String(edited, StandardCharsets.ISO_8859_1));
+            String gap = usesLfOnly() ? "\n    ." : "\r\n";
+            int from = 0;
+            while (text.length() > size) {
+                int at = text.indexOf(gap, from);
+                if (at < 0) throw new IOException("布局没有足够的可用空白：" + name);
+                text.deleteCharAt(usesLfOnly() ? at + 1 : at);
+                from = at + 1;
+            }
+            // 小幅加宽时，954.0 等数字取整后反而更短。原版文件均不以空格结尾。
+            while (text.length() < size) text.append(' ');
+            return text.toString().getBytes(StandardCharsets.ISO_8859_1);
+        }
+
+        private byte[] restoreSpacing(byte[] input) {
+            String text = new String(input, StandardCharsets.ISO_8859_1);
+            int end = text.length();
+            while (end > 0 && text.charAt(end - 1) == ' ') end--;
+            text = text.substring(0, end);
+            // 先统一换行再补回 CR，防止重复添加。旧版只改过坐标，规范化后原文不变。
+            text = usesLfOnly() ? text.replace("\n   .", "\n    .")
+                    : text.replace("\r\n", "\n").replace("\n", "\r\n");
+            return text.getBytes(StandardCharsets.ISO_8859_1);
+        }
+
         private byte[] layout(byte[] input, WideGeometry geometry) throws IOException {
+            // 压缩空白会改变后面所有字节偏移。还原时必须先恢复空白再定位数字，
+            // 写入时则在所有坐标替换结束后才配平长度。原版 SHA-256 仍由 apply 校验。
+            if (geometry == null) input = restoreSpacing(input);
             // 表中偏移始终相对原版。反向时输出才是原版，要用它的长度定位下一个数字。
             // 数字可能从 960 变成 1201.5，也可能变短。只读到数字结束，保留空白和换行。
             ByteArrayOutputStream out = new ByteArrayOutputStream(input.length);
@@ -104,7 +145,8 @@ final class WidePatch {
                 }
             }
             out.write(input, src, input.length - src);
-            return out.toByteArray();
+            byte[] result = out.toByteArray();
+            return geometry == null ? result : fitLayout(result, input.length);
         }
 
         byte[] convert(byte[] input, WideGeometry geometry) throws IOException {

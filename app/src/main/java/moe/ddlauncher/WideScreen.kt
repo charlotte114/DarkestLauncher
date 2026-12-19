@@ -73,9 +73,9 @@ object WideScreen {
         // 不同物理比例可能取整到同一个绘制层。画布宽度也要加入比较，否则点击可能错位。
         // 修改布局算法时应升级版本前缀，让旧数据先还原再计算。#4 没有 PROFILE，也走重算。
         val layer = desired?.let { "${it.layerW}x${it.layerH}" }
-        // v4 将补给商店改为根窗口居中。即使分辨率不变，也必须同时重建 main 和撤销
-        // v3 在货物局部坐标上写的位移。Android 绘制层协议未变，仍使用 aspect-v2。
-        val profile = desired?.let { "v4:${it.canvas}:$layer" }
+        // v4 及更早的布局可能长于 filelist.csv 中的记录，导致末尾字段被截断。
+        // 即便屏幕尺寸没变也需重算一次，否则快速路径会继续沿用旧布局。
+        val profile = desired?.let { "v5:${it.canvas}:$layer" }
         val same = !p.contains(PENDING) && profile == p.getString(PROFILE, null) &&
             layer == p.getString(ACTIVE, null)
         val known = p.getStringSet(HASHES, null).orEmpty()
