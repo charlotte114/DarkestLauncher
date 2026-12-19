@@ -2,16 +2,16 @@ package moe.ddlauncher
 
 import android.app.ActivityManager
 import android.content.Context
-import android.content.Intent
-import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
-import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import java.util.TimeZone
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
 /**
@@ -35,7 +35,6 @@ object CrashLog {
     private const val GRACE_MS = 15_000L
     private const val MAX_LOG_CHARS = 320_000
     private const val MAX_FILTERED_LINES = 1600
-    private const val LOGCAT_CAP = 24_000
 
     private const val TAG = "crash"
 
@@ -48,7 +47,6 @@ object CrashLog {
     private val stopRegex = Regex(
         """(?i)(Force finishing activity|Process .* has died|has died: |Killing \d+:)"""
     )
-    private val logTimeRegex = Regex("""^(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+""")
 
     data class ModSnapshot(
         val order: Int,
@@ -127,18 +125,13 @@ object CrashLog {
             },
         )
         writeSession(ctx, session)
-        DdLog.i(
-            ctx,
-            TAG,
-            "begin id=${session.id} mods=${enabled.size}/${mods.size} " +
-                "conflicts=${conflicts.size} game=${session.gameVersion ?: "?"}",
-        )
-        session.mods.forEach {
-            DdLog.i(ctx, TAG, "  ${it.order}. ${it.title.ifBlank { it.dirName }} [${it.dirName}]")
-        }
-        conflicts.take(30).forEach {
-            DdLog.i(ctx, TAG, "  conflict ${it.path}: ${it.mods.joinToString(" / ")}")
-        }
+        // 完整快照在会话文件。按一次启动合并写入摘要，避免数百个 MOD 分别打开日志。
+        DdLog.i(ctx, TAG, buildString {
+            append("begin id=${session.id} mods=${enabled.size}/${mods.size} ")
+            append("conflicts=${conflicts.size} game=${session.gameVersion ?: "?"}")
+            session.mods.forEach { append("\n  ${it.order}. ${it.title.ifBlank { it.dirName }} [${it.dirName}]") }
+            conflicts.take(30).forEach { append("\n  conflict ${it.path}: ${it.mods.joinToString(" / ")}") }
+        })
     }
 
     @Synchronized
@@ -171,16 +164,10 @@ object CrashLog {
         val logs = collectLogs(ctx, session)
         val nx = analyzeNx(readNxNew(ctx, session))
         val crashed = crashLines(logs).isNotEmpty() || nx.crashes.isNotEmpty()
-        val report = buildReport(ctx, session, logs, nx, crashed)
-        writeReport(ctx, report)
-        writeSession(
-            ctx,
-            session.copy(
-                endedAt = System.currentTimeMillis(),
-                checked = true,
-                reportGenerated = true,
-            ),
-        )
+        val ended = session.copy(endedAt = System.currentTimeMillis(), checked = true)
+        val report = buildReport(ctx, ended, logs, nx, crashed)
+        val saved = runCatching { writeReport(ctx, report) }.onFailure { DdLog.e(ctx, TAG, it) }
+        writeSession(ctx, ended.copy(reportGenerated = saved.isSuccess))
         DdLog.i(
             ctx,
             TAG,
@@ -196,8 +183,14 @@ object CrashLog {
     /** 手动点“崩溃诊断”时用：即使游戏还开着，也只抓当前日志并生成报告。 */
     @Synchronized
     fun reportNow(ctx: Context): String {
-        val session = readSession(ctx)
-            ?: return "还没有启动过游戏，暂时没有可分析的会话。\n先启动一次游戏，退出后再点“崩溃诊断”。"
+        val session = readSession(ctx, strict = true) ?: return ""
+        // 系统缓冲区随时可能覆盖崩溃堆栈。已完成的会话优先展示当时抓到的报告；
+        // 若上次写入中断，校对 ID 后重建，绝不把上一场的文件当成本次报告。
+        val saved = File(crashDir(ctx), REPORT_FILE)
+        if (session.checked && session.reportGenerated && saved.isFile) {
+            val text = saved.readText()
+            if (text.lineSequence().take(10).any { it == "会话 ID: ${session.id}" }) return DdLog.sanitize(text)
+        }
         val logs = collectLogs(ctx, session)
         val nx = analyzeNx(readNxNew(ctx, session))
         val crashed = crashLines(logs).isNotEmpty() || nx.crashes.isNotEmpty()
@@ -211,9 +204,14 @@ object CrashLog {
     fun reportPath(ctx: Context): String =
         File(crashDir(ctx), REPORT_FILE).absolutePath
 
+    @Synchronized
     fun clear(ctx: Context) {
+        check(!isGameAlive(ctx)) { "请先退出游戏再清理崩溃诊断" }
         Live.stop()
-        runCatching { crashDir(ctx).deleteRecursively() }
+        val dir = crashDir(ctx)
+        listOf(SESSION_FILE, REPORT_FILE, GOOD_FILE, LIVE_FILE, "$LIVE_FILE.tmp").forEach {
+            Files.deleteIfExists(File(dir, it).toPath())
+        }
     }
 
     data class Suspect(val dirName: String, val title: String, val reason: String)
@@ -234,25 +232,6 @@ object CrashLog {
     }
 
     fun hasGoodBaseline(ctx: Context): Boolean = readGood(ctx) != null
-
-    /** 用系统分享面板导出崩溃报告；返回空串表示已经打开面板。 */
-    fun exportReport(ctx: Context): String {
-        val f = File(crashDir(ctx), REPORT_FILE)
-        if (!f.isFile || f.length() == 0L) return "还没有可导出的崩溃报告"
-        return runCatching {
-            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
-            val send = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "Darkest 崩溃诊断")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(send, "导出崩溃诊断")
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            ctx.startActivity(chooser)
-            ""
-        }.getOrElse { "导出失败：${it.message ?: it.javaClass.simpleName}" }
-    }
 
     private fun buildReport(
         ctx: Context,
@@ -414,7 +393,7 @@ object CrashLog {
             appendLine()
             appendLine("提示：MOD 不兼容、贴图/数据缺文件、或者两个 MOD 改同一份文件时，")
             appendLine("游戏可能在 native 层直接 SIGSEGV；报告会保留当时的加载顺序和原始堆栈。")
-        }
+        }.let(DdLog::sanitize)
     }
 
     private data class NxText(val text: String, val bytes: Long)
@@ -532,11 +511,14 @@ object CrashLog {
             }
         }
         listOf("main", "system", "crash").forEach { buffer ->
-            val lines = runLogcat(buffer, session.startedAtText)
-                .let { filterSince(it, session.startedAtText) }
-                .let { lines ->
-                    if (buffer == "crash") lines else lines.filter(::isRelevantLine)
-                }
+            val lines = try {
+                systemLines(buffer, 24_000, session.startedAt - 1500)
+                    .filter { buffer == "crash" || isRelevantLine(it) }
+            } catch (e: Exception) {
+                // 某些系统不允许读取单个缓冲区。保留其余来源的证据，在报告里标明缺口。
+                blocks += "===== $buffer 读取失败：${e.message ?: e.javaClass.simpleName} ====="
+                return@forEach
+            }
             if (lines.isEmpty()) return@forEach
             blocks += buildString {
                 appendLine("===== $buffer =====")
@@ -547,54 +529,37 @@ object CrashLog {
         return blocks.joinToString("\n")
     }
 
-    private fun runLogcat(buffer: String, since: String): List<String> {
-        val attempts = listOf(
-            listOf("logcat", "-d", "-v", "time", "-b", buffer, "-T", since, "-t", "$LOGCAT_CAP"),
-            listOf("logcat", "-d", "-v", "time", "-b", buffer, "-t", "$LOGCAT_CAP"),
-        )
-        for (args in attempts) {
-            val text = runCatching {
-                val proc = ProcessBuilder(args)
-                    .redirectErrorStream(true)
-                    .start()
-                val output = proc.inputStream.bufferedReader().use { it.readText() }
-                if (!proc.waitFor(2, TimeUnit.SECONDS)) proc.destroy()
-                output
-            }.getOrDefault("")
-            if (text.isNotBlank() && !text.contains("Invalid argument", ignoreCase = true)) {
-                return text.lines()
-            }
-        }
-        return emptyList()
+    fun gameOutput(ctx: Context, since: Long): String {
+        val lines = systemLines("main,system,crash", 4_000, since)
+            .filter { isRelevantLine(it) || it.contains(" dd ") || it.contains(ctx.packageName) }
+        return DdLog.sanitize(lines.takeLast(1500).joinToString("\n"))
     }
 
-    private fun filterSince(lines: List<String>, since: String): List<String> {
-        val cutoff = parseLogTime(since) ?: return lines
-        return lines.filter { line ->
-            val at = parseLogTime(logTimeRegex.find(line)?.groupValues?.get(1) ?: "")
-            at == null || at >= cutoff - 1500L
+    private fun systemLines(buffer: String, limit: Int, since: Long): List<String> {
+        val proc = ProcessBuilder("logcat", "-d", "-v", "time", "-v", "year", "-b", buffer, "-t", "$limit")
+            .redirectErrorStream(true).start()
+        // 先 readText 再 waitFor 无法限制卡在 read 的时间。并行排空管道，避免写满后双方互等。
+        val output = FutureTask { proc.inputStream.bufferedReader().use { it.readLines() } }
+        Thread(output, "dd-logcat").apply { isDaemon = true; start() }
+        try {
+            check(proc.waitFor(4, TimeUnit.SECONDS)) { "读取系统日志超时" }
+            val lines = output.get(1, TimeUnit.SECONDS)
+            check(proc.exitValue() == 0) { "系统日志不可用（退出码 ${proc.exitValue()}）" }
+            // -v year 给出定长年份，跨年会话也能区分。避免每行构造日期解析器。
+            val cutoff = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(since))
+            return lines.filter { it.length > cutoff.length && it[4] == '-' && it >= cutoff }
+        } finally {
+            if (proc.isAlive) proc.destroyForcibly()
+            output.cancel(true)
         }
-    }
-
-    private fun parseLogTime(text: String): Long? {
-        if (text.isBlank()) return null
-        return runCatching {
-            val parsed = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).apply {
-                timeZone = TimeZone.getDefault()
-                isLenient = true
-            }.parse(text) ?: return null
-            val now = Calendar.getInstance()
-            val out = Calendar.getInstance().apply {
-                time = parsed
-                set(Calendar.YEAR, now.get(Calendar.YEAR))
-            }
-            out.timeInMillis
-        }.getOrNull()
     }
 
     private fun isRelevantLine(line: String): Boolean {
         val lower = line.lowercase(Locale.US)
         return lower.contains("nx:") ||
+            // logcat -v time 输出 I/dd (pid): ...，部分帧耗时行正文没有 nx: 前缀。
+            lower.contains("/dd ") || lower.contains("/dd(") ||
+            lower.contains("/nx ") || lower.contains("/nx(") ||
             lower.contains("com.darkestdungeon.launcher") ||
             lower.contains("ru.darkest.port") ||
             lower.contains("nxactivity") ||
@@ -663,7 +628,8 @@ object CrashLog {
             .put("disabled", session.disabledCount)
             .put("nxOffset", session.nxOffset)
             .put("conflicts", conflicts)
-        runCatching { sessionFile(ctx).writeText(obj.toString(2), Charsets.UTF_8) }
+        runCatching { sessionFile(ctx).writeText(obj.toString(), Charsets.UTF_8) }
+            .onFailure { DdLog.e(ctx, TAG, it) }
     }
 
     private fun modJson(mod: ModSnapshot): JSONObject = JSONObject()
@@ -700,9 +666,9 @@ object CrashLog {
         out
     }.getOrNull()
 
-    private fun readSession(ctx: Context): Session? = runCatching {
+    private fun readSession(ctx: Context, strict: Boolean = false): Session? = runCatching {
         val f = sessionFile(ctx)
-        if (!f.isFile) return null
+        if (!f.exists()) return null
         val o = JSONObject(f.readText(Charsets.UTF_8))
         val modsJson = o.optJSONArray("mods") ?: JSONArray()
         val mods = ArrayList<ModSnapshot>()
@@ -742,12 +708,14 @@ object CrashLog {
             nxOffset = o.optLong("nxOffset"),
             conflicts = conflicts,
         )
-    }.getOrNull()
+    }.getOrElse {
+        if (strict) throw it
+        DdLog.e(ctx, TAG, it)
+        null
+    }
 
     private fun writeReport(ctx: Context, text: String) {
-        runCatching {
-            File(crashDir(ctx), REPORT_FILE).writeText(text, Charsets.UTF_8)
-        }
+        File(crashDir(ctx), REPORT_FILE).writeText(text, Charsets.UTF_8)
     }
 
     private fun logTime(at: Long): String =
@@ -798,7 +766,7 @@ object CrashLog {
                         p.inputStream.bufferedReader().use { reader ->
                             while (true) {
                                 val line = reader.readLine() ?: break
-                                val bytes = (line + "\n").toByteArray(Charsets.UTF_8)
+                                val bytes = (DdLog.sanitize(line) + "\n").toByteArray(Charsets.UTF_8)
                                 out.write(bytes)
                                 written += bytes.size
                                 if (System.currentTimeMillis() - lastFlush > 1200L) {
@@ -814,8 +782,9 @@ object CrashLog {
                                     out.close()
                                     val tmp = File(file.absolutePath + ".tmp")
                                     tmp.writeBytes(tail)
-                                    tmp.renameTo(file)
-                                    out = file.outputStream().buffered()
+                                    // outputStream() 重新打开会把才保留的 1.5 MB 截断为 0。
+                                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                                    out = FileOutputStream(file, true).buffered()
                                     written = tail.size.toLong()
                                 }
                             }
@@ -824,7 +793,7 @@ object CrashLog {
                         runCatching { out.flush() }
                         runCatching { out.close() }
                     }
-                }
+                }.onFailure { if (p.isAlive) DdLog.e(ctx, "live", it) }
             }, "nx-live-log").apply {
                 isDaemon = true
                 start()
