@@ -73,11 +73,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         /** 清理下载缓存的结果，显示在设置页那张卡里 */
         val cacheNote: String? = null,
         val cacheBusy: Boolean = false,
-        /** 看日志用的文本，非空就弹日志框 */
-        val logText: String? = null,
-        val logBusy: Boolean = false,
-        /** logText 是哪一份日志：launcher / game / crash（决定日志面板默认选中哪栏） */
-        val logSource: String = "launcher",
+        val showCrash: Boolean = false,
         /** 自定义分组：组列表 + 归属 + 组内顺序 + 下载目标组 */
         val groups: ModGroups.Snapshot = ModGroups.Snapshot(),
         /** mod 详情里改分组后，重新按组排好的段落（给 UI 直接用）；按当前存档位排 */
@@ -1103,59 +1099,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------- 日志 ----------------
 
-    /** 读启动器自己的落盘日志（工坊/下载/存档都记在这里） */
-    fun loadLauncherLog() {
-        viewModelScope.launch {
-            _state.update { it.copy(logBusy = true, logText = "") }
-            val text = withContext(Dispatchers.IO) {
-                runCatching {
-                    val f = java.io.File(DdLog.path(getApplication()))
-                    if (!f.isFile) "（还没有日志，跑一次下载或启动游戏再来看）"
-                    else f.readLines().takeLast(2000).joinToString("\n")
-                }.getOrElse { "读日志失败：${it.message}" }
-            }
-            _state.update { it.copy(logBusy = false, logText = text, logSource = "launcher") }
-        }
-    }
-
-    /**
-     * 读系统日志里本进程的输出（`nx: ...` 那批就是游戏启动的判定依据）。
-     * Android 只允许读自己 uid 的日志，所以这里只能看到本 App + 游戏进程的输出，正好够用。
-     */
-    fun loadGameLog() {
-        viewModelScope.launch {
-            _state.update { it.copy(logBusy = true, logText = "") }
-            val text = withContext(Dispatchers.IO) {
-                runCatching {
-                    val proc = ProcessBuilder("logcat", "-d", "-v", "time", "-t", "4000")
-                        .redirectErrorStream(true)
-                        .start()
-                    val raw = proc.inputStream.bufferedReader().readText()
-                    proc.waitFor()
-                    val lines = raw.lines().filter {
-                        it.contains(" dd ") || it.contains("nx:") || it.contains("darkest") ||
-                            it.contains("AndroidRuntime")
-                    }
-                    if (lines.isEmpty()) "（没抓到本 App 的日志）"
-                    else lines.takeLast(1500).joinToString("\n")
-                }.getOrElse { "读系统日志失败：${it.message}" }
-            }
-            _state.update { it.copy(logBusy = false, logText = text, logSource = "game") }
-        }
-    }
-
-    /** 抓本次游戏会话的崩溃诊断；即使游戏已经退出，也会从 crash buffer 找回堆栈。 */
-    fun loadCrashLog() {
-        viewModelScope.launch {
-            _state.update { it.copy(logBusy = true, logText = "") }
-            val text = withContext(Dispatchers.IO) {
-                runCatching { CrashLog.reportNow(getApplication()) }
-                    .getOrElse { "生成崩溃诊断失败：${it.message ?: it.javaClass.simpleName}" }
-            }
-            _state.update { it.copy(logBusy = false, logText = text, logSource = "crash") }
-        }
-    }
-
     /**
      * 游戏退出、启动器回到前台时调用。若上次启动没有正常结束且系统日志里有崩溃标记，
      * 自动生成报告并放进日志面板；普通返回桌面/划掉进程不会误报。
@@ -1172,7 +1115,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 result = withContext(Dispatchers.IO) { CrashLog.checkPending(ctx) }
             }
             if (result.hasCrash && result.report != null) {
-                _state.update { it.copy(logText = result.report, logBusy = false, logSource = "crash") }
+                _state.update { it.copy(showCrash = true) }
                 note(
                     "检测到游戏异常退出，已生成崩溃诊断；" +
                         "设置 → 运行日志 → 崩溃诊断可查看",
@@ -1182,20 +1125,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun closeLog() = _state.update { it.copy(logText = null) }
-
-    /** 清空落盘日志（连 .old 备份一起删），顺便把界面上的日志正文收掉 */
-    fun clearLauncherLog() {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                val ctx = getApplication<Application>()
-                DdLog.clear(ctx)
-                CrashLog.clear(ctx)
-                runCatching { java.io.File(DdLog.path(ctx) + ".old").delete() }
-            }
-            _state.update { it.copy(logText = null) }
-        }
-    }
+    fun dismissCrash() = _state.update { it.copy(showCrash = false) }
 
     /**
      * 崩溃排查模式：把「本次新增 / 版本变化」的 MOD 一次性关掉，并记下名单，
@@ -1255,15 +1185,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         setModsEnabled(targets, true, "排查时禁用的 MOD")
-    }
-
-    /** 把上次生成的崩溃报告通过系统分享面板导出。 */
-    fun exportCrashLog() {
-        viewModelScope.launch {
-            val ctx = getApplication<Application>()
-            val err = withContext(Dispatchers.IO) { CrashLog.exportReport(ctx) }
-            if (err.isNotEmpty()) note(err)
-        }
     }
 
     private fun wsNote(message: String) = note(message, "ws")

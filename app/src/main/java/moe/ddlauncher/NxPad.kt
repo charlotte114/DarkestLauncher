@@ -469,9 +469,13 @@ class NxPadProvider : ContentProvider() {
         val pid = android.os.Process.myPid()
         DdLog.i(ctx, "nxpad", "exit: kill :nx pid=$pid")
         runCatching { act.finishAndRemoveTask() }
-        // 先让 finish 的事务提交出去，再杀进程，避免闪一下黑屏
+        // 先让 finish 的事务提交出去，再给 :nx 中已排队的日志一次限时落盘机会。
+        // 不能在主线程等 IO，也不能把退出交给随 Activity 关闭而取消的协程。
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            runCatching { android.os.Process.killProcess(pid) }
+            Thread({
+                DdLog.flush()
+                runCatching { android.os.Process.killProcess(pid) }
+            }, "nx-exit").start()
         }, 150L)
     }
 

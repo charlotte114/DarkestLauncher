@@ -3,7 +3,7 @@
     <cache-path
         name="launcher_updates"
         path="updates/" />
-    <external-files-path
-        name="crash"
-        path="crash/" />
+    <cache-path
+        name="log_exports"
+        path="log-exports/" />
 </paths>

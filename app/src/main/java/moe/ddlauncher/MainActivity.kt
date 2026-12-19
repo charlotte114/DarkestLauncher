@@ -37,6 +37,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DdLog.i(applicationContext, "app", "启动器 ${AppViewModel.LAUNCHER_VERSION} 创建")
         enableEdgeToEdge()
         configureImageLoader()
         handleDebugIntent(intent)
@@ -80,6 +81,14 @@ class MainActivity : ComponentActivity() {
                     if (showSettings) vm.settingsInit()
                 }
 
+                if (state.showCrash) {
+                    moe.ddlauncher.ui.LogDialog(
+                        state = state, initialTab = LogSource.Crash,
+                        onDisableSuspects = vm::disableSuspectMods,
+                        onRestoreSuspects = vm::restoreSuspectMods,
+                        onDismiss = vm::dismissCrash,
+                    )
+                }
                 val screen = when {
                     showGameSettings -> Screen.GameSettings
                     showSettings -> Screen.Settings
@@ -126,12 +135,6 @@ class MainActivity : ComponentActivity() {
                         },
                         onSetChunks = { vm.wsSetChunkConcurrency(it) },
                         onClearCache = { vm.clearWorkshopCache() },
-                        onLoadLauncherLog = { vm.loadLauncherLog() },
-                        onLoadGameLog = { vm.loadGameLog() },
-                        onLoadCrashLog = { vm.loadCrashLog() },
-                        onCloseLog = { vm.closeLog() },
-                        onClearLogs = { vm.clearLauncherLog() },
-                        onExportCrashLog = { vm.exportCrashLog() },
                         onDisableSuspectMods = { vm.disableSuspectMods() },
                         onRestoreSuspectMods = { vm.restoreSuspectMods() },
                         onCheckLauncherUpdate = { vm.checkLauncherUpdate() },
@@ -274,6 +277,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        DdLog.i(applicationContext, "app", "回到前台")
         vm.refresh()
         vm.checkGameCrash()
         // 有人先在启动器排好顺序再进游戏建存档：回到启动器时存档已存在，把顺序补进去

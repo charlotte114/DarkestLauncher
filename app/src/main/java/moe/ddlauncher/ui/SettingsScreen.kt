@@ -67,6 +67,7 @@ import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.DdLog
 import moe.ddlauncher.ExitOverlay
 import moe.ddlauncher.GamePadOverlay
+import moe.ddlauncher.LogSource
 import moe.ddlauncher.PadLayoutActivity
 import moe.ddlauncher.R
 import moe.ddlauncher.WattAccelerator
@@ -87,12 +88,6 @@ fun SettingsScreen(
     onOpenWorkshop: () -> Unit,
     onSetChunks: (Int) -> Unit,
     onClearCache: () -> Unit,
-    onLoadLauncherLog: () -> Unit,
-    onLoadGameLog: () -> Unit,
-    onLoadCrashLog: () -> Unit,
-    onCloseLog: () -> Unit,
-    onClearLogs: () -> Unit,
-    onExportCrashLog: () -> Unit,
     onDisableSuspectMods: () -> Unit,
     onRestoreSuspectMods: () -> Unit,
     onCheckLauncherUpdate: () -> Unit,
@@ -100,15 +95,14 @@ fun SettingsScreen(
     onClearSkippedUpdate: () -> Unit,
 ) {
     val ctx = LocalContext.current
-    var showLog by remember { mutableStateOf(false) }
+    var logTab by remember { mutableStateOf<LogSource?>(null) }
     var logBytes by remember { mutableStateOf(-1L) }
-    // 从哪个按钮打开的日志面板，默认就选中那个标签
-    var logTab by remember { mutableStateOf(0) }
     var confirmRemovePack by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(logTab) {
+        if (logTab != null) return@LaunchedEffect
         logBytes = withContext(Dispatchers.IO) {
-            runCatching { java.io.File(DdLog.path(ctx)).length() }.getOrDefault(-1L)
+            runCatching { DdLog.bytes(ctx) }.getOrDefault(-1L)
         }
     }
 
@@ -388,49 +382,21 @@ fun SettingsScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                "日志文件",
+                                "启动器日志及历史",
                                 style = MaterialTheme.typography.titleSmall,
                                 modifier = Modifier.weight(1f),
                             )
                             Text(
-                                if (logBytes < 0) "尚未生成" else fmtBytes(logBytes),
+                                if (logBytes < 0) "容量未知" else fmtBytes(logBytes),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Spacer(Modifier.width(6.dp))
-                            // 清空收进标题行，不再单独占一行
-                            TextButton(
-                                onClick = {
-                                    onClearLogs()
-                                    logBytes = 0
-                                },
-                                modifier = Modifier.height(30.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp),
-                            ) {
-                                Text(
-                                    "清空",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
                         }
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            LogButton("启动器", Modifier.weight(1f)) {
-                                logTab = 0
-                                showLog = true
-                                onLoadLauncherLog()
-                            }
-                            LogButton("游戏", Modifier.weight(1f)) {
-                                logTab = 1
-                                showLog = true
-                                onLoadGameLog()
-                            }
-                            LogButton("崩溃", Modifier.weight(1f)) {
-                                logTab = 2
-                                showLog = true
-                                onLoadCrashLog()
-                            }
+                            LogButton("启动器", Modifier.weight(1f)) { logTab = LogSource.Launcher }
+                            LogButton("游戏", Modifier.weight(1f)) { logTab = LogSource.Game }
+                            LogButton("崩溃", Modifier.weight(1f)) { logTab = LogSource.Crash }
                         }
                     }
                 }
@@ -620,21 +586,13 @@ fun SettingsScreen(
         }
     }
 
-    if (showLog) {
+    logTab?.let { source ->
         LogDialog(
-            text = state.logText,
-            busy = state.logBusy,
-            onLoadLauncher = onLoadLauncherLog,
-            onLoadGame = onLoadGameLog,
-            onLoadCrash = onLoadCrashLog,
-            initialTab = logTab,
-            onExport = onExportCrashLog,
+            state = state,
+            initialTab = source,
             onDisableSuspects = onDisableSuspectMods,
             onRestoreSuspects = onRestoreSuspectMods,
-            onDismiss = {
-                showLog = false
-                onCloseLog()
-            },
+            onDismiss = { logTab = null },
         )
     }
 

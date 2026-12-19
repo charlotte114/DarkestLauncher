@@ -1,5 +1,7 @@
 package moe.ddlauncher.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -16,7 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -27,17 +29,28 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import moe.ddlauncher.AppViewModel
+import moe.ddlauncher.DdLog
 import moe.ddlauncher.Game
+import moe.ddlauncher.LogSource
 import moe.ddlauncher.ModsBackup
 import moe.ddlauncher.SaveRepo
 
@@ -333,107 +346,170 @@ fun ModsBackupDialog(
     }
 }
 
-/** 日志面板：启动器自己的落盘日志 / 本进程的 logcat（`nx:` 那批就在里面） */
+/** 单页低于剪贴板 Binder 事务上限，复制当前页，分享始终使用完整的同一份快照。 */
+private class LogPreview(val text: String) {
+    val pages = buildList {
+        var start = 0
+        while (start < text.length) {
+            var end = minOf(text.length, start + 90_000)
+            if (end < text.length) {
+                val newline = text.lastIndexOf('\n', end - 1)
+                if (newline > start) end = newline + 1
+                if (text[end].isLowSurrogate()) end--
+            }
+            add(text.substring(start, end))
+            start = end
+        }
+    }
+}
+
 @Composable
 fun LogDialog(
-    text: String?,
-    busy: Boolean,
-    onLoadLauncher: () -> Unit,
-    onLoadGame: () -> Unit,
-    onLoadCrash: () -> Unit,
+    state: AppViewModel.Ui,
+    initialTab: LogSource,
+    onDisableSuspects: () -> Unit,
+    onRestoreSuspects: () -> Unit,
     onDismiss: () -> Unit,
-    /** 打开时默认选中哪一份：0 启动器 / 1 游戏 / 2 崩溃诊断 */
-    initialTab: Int = 0,
-    onExport: (() -> Unit)? = null,
-    onDisableSuspects: (() -> Unit)? = null,
-    onRestoreSuspects: (() -> Unit)? = null,
 ) {
-    // 记录当前在看哪一份，好高亮选中的按钮
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var tab by remember(initialTab) { mutableStateOf(initialTab) }
+    var revision by remember { mutableStateOf(0) }
+    var preview by remember(tab, revision) { mutableStateOf<LogPreview?>(null) }
+    var error by remember(tab, revision) { mutableStateOf<String?>(null) }
+    var page by remember(tab, revision) { mutableStateOf(0) }
+    var feedback by remember(tab) { mutableStateOf("") }
+    var working by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
 
+    fun failure(e: Throwable): String {
+        if (e is CancellationException) throw e
+        return DdLog.sanitize(e.cause?.message ?: e.message ?: e.javaClass.simpleName)
+    }
+
+    // 切换或关闭就取消上次读取，避免迟到的 logcat 结果被当作另一个标签的内容分享。
+    LaunchedEffect(tab, revision) {
+        val source = tab
+        try {
+            val loaded = withContext(Dispatchers.IO) { LogPreview(source.read(ctx)) }
+            page = if (source == LogSource.Crash) 0 else loaded.pages.lastIndex.coerceAtLeast(0)
+            preview = loaded
+        } catch (e: Exception) {
+            error = "读取失败 · ${failure(e)}"
+        }
+    }
+    val loaded = preview
+    val content = loaded?.pages?.getOrNull(page)
+    val busy = working || (loaded == null && error == null)
     GlassDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!working) onDismiss() },
         title = { Text("运行日志", fontWeight = FontWeight.SemiBold) },
         text = {
             Column(Modifier.fillMaxWidth()) {
-                // 三个按钮等宽平分整行。以前是按内容宽度排在一行，
-                // 窄屏上「崩溃诊断」被挤得一个字一行，看着像个竖条。
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    LogTabButton("启动器日志", selected = tab == 0, enabled = !busy, modifier = Modifier.weight(1f)) {
-                        tab = 0
-                        onLoadLauncher()
-                    }
-                    LogTabButton("游戏日志", selected = tab == 1, enabled = !busy, modifier = Modifier.weight(1f)) {
-                        tab = 1
-                        onLoadGame()
-                    }
-                    LogTabButton("崩溃诊断", selected = tab == 2, enabled = !busy, modifier = Modifier.weight(1f)) {
-                        tab = 2
-                        onLoadCrash()
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LogSource.entries.forEach { source ->
+                        LogTabButton(source.title, tab == source, !working, Modifier.weight(1f)) {
+                            tab = source
+                            feedback = ""
+                            revision++
+                        }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     shape = RoundedCornerShape(8.dp),
-                    // 给一个足够高的阅读区：以前只有 max、没有 min，内容少时框会塌成一条
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 460.dp),
+                    modifier = Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(min = 180.dp, max = 440.dp),
                 ) {
                     Box(Modifier.padding(8.dp).fillMaxWidth()) {
-                        when {
-                            busy -> Text("读取中…", style = MaterialTheme.typography.bodySmall)
-                            text.isNullOrEmpty() -> Text(
-                                "闪退时点「崩溃诊断」：会整理本次启用的 MOD、加载顺序、冲突、" +
-                                    "FATAL/native 崩溃堆栈，并对比上次正常退出标出新增或版本变化的 MOD。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            else -> LogText(text)
+                        if (content == null) {
+                            Text(error ?: if (loaded == null) "读取中…" else tab.empty,
+                                style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            key(tab, revision, page) { LogText(content, tab != LogSource.Crash) }
                         }
                     }
                 }
-                if (tab == 2 && (onExport != null || onDisableSuspects != null || onRestoreSuspects != null)) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (onExport != null) {
-                            TextButton(
-                                onClick = onExport,
-                                enabled = !busy && !text.isNullOrEmpty(),
-                                contentPadding = PaddingValues(horizontal = 8.dp),
-                                modifier = Modifier.height(32.dp),
-                            ) { Text("导出", style = MaterialTheme.typography.labelSmall) }
-                        }
-                        if (onDisableSuspects != null) {
-                            TextButton(
-                                onClick = onDisableSuspects,
-                                enabled = !busy,
-                                contentPadding = PaddingValues(horizontal = 8.dp),
-                                modifier = Modifier.height(32.dp),
-                            ) { Text("禁用新增", style = MaterialTheme.typography.labelSmall) }
-                        }
-                        if (onRestoreSuspects != null) {
-                            TextButton(
-                                onClick = onRestoreSuspects,
-                                enabled = !busy,
-                                contentPadding = PaddingValues(horizontal = 8.dp),
-                                modifier = Modifier.height(32.dp),
-                            ) { Text("恢复", style = MaterialTheme.typography.labelSmall) }
+                if (loaded != null && loaded.pages.size > 1) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(enabled = !busy && page > 0, onClick = { page--; feedback = "" }) { Text("上一页") }
+                        Text("${page + 1} / ${loaded.pages.size}", style = MaterialTheme.typography.labelSmall)
+                        TextButton(enabled = !busy && page < loaded.pages.lastIndex, onClick = { page++; feedback = "" }) {
+                            Text("下一页")
                         }
                     }
                 }
+                if (tab == LogSource.Crash) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(enabled = !busy && content != null, onClick = onDisableSuspects) { Text("禁用新增") }
+                        TextButton(enabled = !busy, onClick = onRestoreSuspects) { Text("恢复") }
+                    }
+                }
+                if (feedback.isNotBlank()) Text(feedback, style = MaterialTheme.typography.bodySmall)
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { confirmClear = true }) {
+                Text(if (tab == LogSource.Game) "清屏" else "清空")
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy && content != null, onClick = {
+                try {
+                    val clipboard = checkNotNull(ctx.getSystemService(ClipboardManager::class.java))
+                    clipboard.setPrimaryClip(ClipData.newPlainText(tab.title, content))
+                    feedback = "已复制当前页"
+                } catch (e: Exception) {
+                    feedback = "复制失败 · ${failure(e)}"
+                }
+            }) { Text(if (loaded != null && loaded.pages.size > 1) "复制本页" else "复制") }
+            TextButton(enabled = !busy && content != null, onClick = {
+                if (loaded != null) scope.launch {
+                    working = true
+                    feedback = "正在准备导出…"
+                    try {
+                        val intent = withContext(Dispatchers.IO) { tab.shareIntent(ctx, state, loaded.text) }
+                        ctx.startActivity(intent)
+                        feedback = ""
+                    } catch (e: Exception) {
+                        feedback = "导出失败 · ${failure(e)}"
+                    } finally {
+                        working = false
+                    }
+                }
+            }) { Text("导出") }
+            TextButton(enabled = !working, onClick = onDismiss) { Text("关闭") }
+        },
+    )
+    if (confirmClear) GlassDialog(
+        onDismissRequest = { confirmClear = false },
+        title = { Text("清理${tab.title}？") },
+        text = { Text(tab.clearHint) },
+        confirmButton = {
+            TextButton(onClick = {
+                confirmClear = false
+                scope.launch {
+                    working = true
+                    feedback = "清理中…"
+                    try {
+                        withContext(Dispatchers.IO) { tab.clear(ctx) }
+                        feedback = if (tab == LogSource.Game) "已隐藏此前的游戏输出" else "已清空${tab.title}"
+                    } catch (e: Exception) {
+                        feedback = "清理失败 · ${failure(e)}"
+                    } finally {
+                        revision++
+                        working = false
+                    }
+                }
+            }) { Text("确认") }
+        },
+        dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
     )
 }
 
-/** 日志面板顶部那个等宽小按钮，选中态用实心背景标出来 */@Composable
+/** 日志面板顶部那个等宽小按钮，选中态用实心背景标出来 */
+@Composable
 private fun LogTabButton(
     label: String,
     selected: Boolean,
@@ -470,26 +546,15 @@ private fun LogTabButton(
     }
 }
 
-/**
- * 日志正文。等宽小字、可上下滚。
- *
- * 崩溃诊断里有很长的堆栈行和文件路径，这里让它横向也能滑（而不是硬换行把一行折成七八行），
- * 但默认仍按宽度换行——窄屏上大部分内容才看得见。
- */
+/** 按可见行排版，长堆栈可横向滑动。极长的单行分段显示，保留原始复制和导出内容。 */
 @Composable
-private fun LogText(text: String) {
-    val hScroll = rememberScrollState()
-    val vScroll = rememberScrollState()
-    Text(
-        text,
-        style = MaterialTheme.typography.labelSmall.copy(
-            fontFamily = FontFamily.Monospace,
-            fontSize = 10.sp,
-            lineHeight = 14.sp,
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(hScroll)
-            .verticalScroll(vScroll),
+private fun LogText(text: String, latest: Boolean) {
+    val lines = remember(text) { text.lineSequence().flatMap { it.chunked(1024).ifEmpty { listOf("") } }.toList() }
+    val scroll = rememberLazyListState(initialFirstVisibleItemIndex = if (latest) lines.lastIndex else 0)
+    val style = MaterialTheme.typography.labelSmall.copy(
+        fontFamily = FontFamily.Monospace, fontSize = 10.sp, lineHeight = 14.sp,
     )
+    LazyColumn(state = scroll, modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+        items(lines) { line -> Text(line, softWrap = false, style = style) }
+    }
 }
