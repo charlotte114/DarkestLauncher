@@ -132,8 +132,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *     这些放到界面出来之后再跑，别挡着列表显示。
      * 以前这两段是一个事务，慢的那步会把 mod 列表和数据包卡片一起拖住，看起来就是「启动卡一下」。
      */
+    private var refreshJob: kotlinx.coroutines.Job? = null
+
     fun refresh() {
-        viewModelScope.launch {
+        if (launchJob?.isActive == true) return
+        // 开关连点、切回前台时旧扫描可能更晚完成，取消旧协程，禁止它回填过期冲突。
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             val ctx = getApplication<Application>()
             val access = hasStorageAccess()
             _state.update { it.copy(hasAccess = access, loading = true, versionName = versionName()) }
@@ -145,10 +150,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val t0 = android.os.SystemClock.elapsedRealtime()
             val fast = withContext(Dispatchers.IO) {
                 repo.ensureDir()
-                val aliases = aliasStore.load()
-                val mods = repo.scan().map { mod ->
-                    aliases[mod.id]?.let { mod.copy(customName = it) } ?: mod
-                }
+                val mods = scanMods()
                 val installed = DataPack.isInstalled(ctx)
                 ScanResult(
                     mods = mods,
@@ -185,7 +187,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 算完按 id 贴回当前列表，中途用户切了开关也不会错位。
             if (fast.mods.isNotEmpty()) {
                 val analysis = withContext(Dispatchers.IO) {
-                    runCatching { repo.analyze(fast.mods) }.getOrNull()
+                    runCatching { repo.analyze(fast.mods) }.onFailure { DdLog.e(ctx, "conflict", it) }.getOrNull()
                 }
                 if (analysis != null) {
                     _state.update { ui ->
@@ -232,6 +234,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     "版本补齐 +${android.os.SystemClock.elapsedRealtime() - t0}ms ver=${ver ?: "无"}"
                 )
             }
+        }
+    }
+
+    private fun scanMods(strict: Boolean = false): List<ModInfo> {
+        val aliases = aliasStore.load()
+        return repo.scan(strict).map { mod ->
+            aliases[mod.id]?.let { mod.copy(customName = it) } ?: mod
         }
     }
 
@@ -572,8 +581,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // 同一帧点开关再点启动时，不能让磁盘扫描抢在改名之前读到旧状态。
+    private var toggleJob: kotlinx.coroutines.Job? = null
+
     fun toggle(info: ModInfo, enabled: Boolean) {
-        viewModelScope.launch {
+        if (launchJob?.isActive == true) return
+        val previous = toggleJob
+        toggleJob = viewModelScope.launch {
+            previous?.join()
             val ok = withContext(Dispatchers.IO) { repo.setEnabled(info, enabled) }
             val name = info.displayName
             note(
@@ -764,10 +779,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 游戏里每个存档的 mod 顺序是各一份的，这里只同步 UI 上选中的那个位子。
      */
     fun forceSyncMods() {
-        if (_state.value.syncRunning) return
+        if (_state.value.syncRunning || launchJob?.isActive == true) return
         viewModelScope.launch {
-            val ctx = getApplication<Application>()
             _state.update { it.copy(syncRunning = true) }
+            toggleJob?.join()
+            flushJob?.join()
+            val ctx = getApplication<Application>()
             val report = withContext(Dispatchers.IO) {
                 runCatching {
                     val aliases = aliasStore.load()
@@ -1438,9 +1455,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *
      * 只补写**明确记过**的槽位，绝不猜；写完就清掉记录，不会反复覆盖玩家后来在游戏里的改动。
      */
+    private var flushJob: kotlinx.coroutines.Job? = null
+
     fun flushPendingSlotOrder() {
-        if (pendingSlotOrder.isEmpty()) return
-        viewModelScope.launch {
+        if (pendingSlotOrder.isEmpty() || launchJob?.isActive == true ||
+            flushJob?.isActive == true || _state.value.syncRunning) return
+        flushJob = viewModelScope.launch {
             val ctx = getApplication<Application>()
             val done = ArrayList<Int>()
             withContext(Dispatchers.IO) {
@@ -2762,33 +2782,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * 点「启动」：每次都先把启用中的 mod 过一遍预转换，再拉起游戏。
-     * 指纹仍然有效的 mod 会立刻返回，多数情况下这一步只要几十毫秒，不会多等。
-     * 转换和启动前的准备工作都放在协程里跑，UI 显示进度；扫描、同步等阻塞 IO
-     * 一律切到 [Dispatchers.IO]，不再占用主线程。
-     */
+    private var launchJob: kotlinx.coroutines.Job? = null
+
     fun launch() {
+        val ui = _state.value
+        if (launchJob?.isActive == true || ui.busy != null || ui.packProgress != null || ui.syncRunning) return
         val ctx = getApplication<Application>()
-        val enabledDirs = _state.value.mods.filter { it.enabled }.map { it.dir }
-        viewModelScope.launch {
-            val bridgeOk = withContext(Dispatchers.IO) { ModPreconvert.available() }
-            DdLog.i(ctx, "preconvert", "启动前检查 bridge=$bridgeOk dirs=${enabledDirs.size}")
-            if (_state.value.packInstalled && bridgeOk && enabledDirs.isNotEmpty()) {
-                // 每次启动都调用一次 prepareBatch：指纹有效的会立刻返回，只有真的缺转换才写文件
-                runCatching { preconvertBeforeLaunch(ctx, enabledDirs) }
-                    .onFailure { DdLog.e(ctx, "preconvert", it) }
-            }
+        launchJob = viewModelScope.launch {
             _state.update { it.copy(busy = "正在启动游戏…") }
             try {
-                note(launchGame().ifBlank { "正在启动游戏…" })
+                launchGame()
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
-                DdLog.e(ctx, "game", t)
-                note("启动失败：${t.message ?: t.javaClass.simpleName}")
+                DdLog.e(ctx, "launch", t)
+                val reason = t.message ?: t.javaClass.simpleName
+                android.widget.Toast.makeText(ctx, "启动失败：$reason", android.widget.Toast.LENGTH_LONG).show()
             } finally {
-                _state.update { it.copy(busy = null) }
+                _state.update { it.copy(busy = null, loading = false) }
             }
         }
     }
@@ -2826,58 +2837,96 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun gameProcessAlive(): Boolean = gamePids().isNotEmpty()
 
-    /**
-     * 启动前的准备全是阻塞 IO（等旧进程退出、写片头设置、扫盘、同步 mod 顺序），
-     * 统一放到 IO 线程做，只在返回主线程时更新状态、拉起 Activity。
-     * 返回给用户看的提示文案（空串表示正常发起启动）。
+    /** 目录、顺序、文件统计取自同一轮读取。旧游戏退出和 prepare 都可能改写磁盘，
+     * 所以只在这些边界重新读取，不能再拿首页上一次异步统计的结果同步存档。
      */
-    private suspend fun launchGame(): String {
-        if (!_state.value.packInstalled) return "还没导入数据包，先点上面那张卡片"
+    private class LaunchMods(
+        val ordered: List<ModInfo>,
+        val enabled: List<ModInfo>,
+        val analysis: ModRepo.Analysis,
+    )
+
+    private suspend fun launchGame() {
         val ctx = getApplication<Application>()
-        // 在 IO 里准备，只把结果带回来；pendingSlotOrder 等状态仍在主线程改，避免跨线程竞争。
+        // 让待写的开关和顺序先落盘，取消首屏统计以免它回填过期冲突。
+        toggleJob?.join()
+        flushJob?.join()
+        refreshJob?.cancel()
         val prep = withContext(Dispatchers.IO) {
-            // 上一个 :nx 还没死透就拉起新 Activity，会复用那个进程里旧的引擎状态
-            // （读档、mod 列表全是上一把的）。等它退出，最多等 3 秒。
+            check(DataPack.isInstalled(ctx)) { "还没有导入数据包，请先导入游戏本体。" }
+            repo.ensureDir()
+            val snap = groupStore.also { it.invalidate() }.snapshot()
+            val slot = snap.activeSlot
+
+            fun readMods(): LaunchMods {
+                val mods = scanMods(strict = true)
+                val ordered = snap.loadOrderOf(mods)
+                val enabled = ordered.filter { it.enabled }
+                val analysis = repo.analyze(enabled)
+                val conflicts = analysis.conflicts
+                val current = _state.value.mods.associateBy { it.id }
+                val patched = mods.map { mod ->
+                    val stats = analysis.stats[mod.id]
+                    val old = current[mod.id]
+                    mod.copy(
+                        fileCount = stats?.files ?: old?.fileCount ?: -1,
+                        sizeBytes = stats?.bytes ?: old?.sizeBytes ?: -1L,
+                    )
+                }
+                _state.update { ui ->
+                    ui.copy(
+                        mods = patched, groups = snap, activeSlot = slot, loading = false,
+                        sections = snap.arrangeForSlot(patched), conflicts = conflicts,
+                    )
+                }
+                return LaunchMods(ordered, enabled, analysis)
+            }
+
+            var current = readMods()
+            crashCheckJob?.cancel()
+            // :nx 缓存分辨率和存档。保留原有的正常退出宽限，发送 kill 后按实际状态
+            // 继续，不再固定睡 300ms，更不能在进程仍存活时覆盖布局或同步存档。
             if (gamePids().isNotEmpty()) {
-                runCatching {
-                    withTimeoutOrNull(3000L) {
-                        while (gamePids().isNotEmpty()) delay(100L)
-                    }
+                withTimeoutOrNull(3000L) {
+                    while (gamePids().isNotEmpty()) delay(80L)
                 }
-                if (gamePids().isNotEmpty()) {
-                    DdLog.i(ctx, "game", "previous :nx still alive, killing before launch")
-                    gamePids().forEach { runCatching { android.os.Process.killProcess(it) } }
-                    runCatching { delay(300L) }
+                gamePids().forEach { android.os.Process.killProcess(it) }
+                withTimeoutOrNull(1000L) {
+                    while (gamePids().isNotEmpty()) delay(25L)
                 }
+                check(gamePids().isEmpty()) { "上一局游戏仍在退出，请稍后重试。" }
+                // 旧进程可能在退出时刚写完清单。只在确实等过上一局时重新核对。
+                current = readMods()
             }
             // :nx 会缓存绘制层尺寸，也会持续读取布局。等它退出后再切换，避免一帧里
             // 同时使用旧投影和新坐标。这里的异常要交给 launch()，不能忽略后继续开游戏。
             WideScreen.prepare(ctx) { gamePids().isEmpty() }
             runCatching { IntroSkip.applySavedPreference(ctx) }
-                .onSuccess { err -> if (err != null) DdLog.i(ctx, "introskip", err) }
                 .onFailure { DdLog.e(ctx, "introskip", it) }
-            // 游戏里的 mod 优先级是每个存档各一份，启动前把**当前存档位**的顺序写进去
-            runCatching {
-                // 用磁盘上的 project.xml / project.xml.off 重新扫一遍，避免刚切开关就点启动时用到旧状态
-                val mods = repo.scan()
-                val snap = groupStore.also { it.invalidate() }.snapshot()
-                val slot = snap.activeSlot
-                // 和主页列表一致：段间按分组，段内按这个存档位排过的顺序
-                val ordered = snap.arrangeForSlot(mods, slot).flatMap { it.mods }
-                CrashLog.begin(ctx, ordered, _state.value.conflicts)
-                if (ordered.isEmpty()) return@runCatching null
-                val r = ModOrderSync.sync(ordered, slot)
-                DdLog.i(ctx, "modorder", r.summary)
-                r.notes.forEach { DdLog.i(ctx, "modorder", it) }
-                DdLog.i(
-                    ctx, "modorder",
-                    ordered.filter { it.enabled }
-                        .joinToString(" > ") { it.title.trim().ifBlank { it.dir.name } },
-                )
-                LaunchPrep(ordered, slot, r)
-            }.onFailure { DdLog.e(ctx, "modorder", it) }.getOrNull()
+                .getOrThrow()?.let { error(it) }
+            val enabled = current.enabled
+            if (enabled.isNotEmpty() && ModPreconvert.available()) {
+                val dirs = enabled.map { it.dir }
+                if (dirs.isNotEmpty()) {
+                    preconvertBeforeLaunch(ctx, dirs)
+                    // 移植层可能重写清单、布局，甚至隔离损坏的 project.xml。
+                    // 后续存档顺序和会话记录必须使用转换完成后的实际目录。
+                    current = readMods()
+                    DdLog.i(ctx, "preconvert", "转换后启用 ${current.enabled.size} 个 MOD")
+                }
+            }
+            val ordered = current.ordered
+            val conflicts = current.analysis.conflicts
+            val sync = if (ordered.isEmpty()) null else ModOrderSync.sync(ordered, slot)
+            if (sync != null) {
+                DdLog.i(ctx, "modorder", sync.summary)
+                sync.notes.forEach { DdLog.i(ctx, "modorder", it) }
+            }
+            crashCheckJob?.join()
+            CrashLog.begin(ctx, ordered, conflicts)
+            LaunchPrep(ordered, slot, sync)
         }
-        if (prep != null) {
+        if (prep.sync != null) {
             // 没建档就记下这份顺序，等这次进游戏建完档、回到启动器时自动补写
             if (prep.sync.noSaveYet) {
                 setPendingOrder(prep.slot, prep.ordered.map { it.dir.name })
@@ -2894,8 +2943,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             component = ComponentName(ctx.packageName, Game.LAUNCH_ACTIVITY)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return try {
-            ctx.startActivity(intent)
+        ctx.startActivity(intent)
+        runCatching {
             // 返回键退出确认（装在游戏进程里，不需要悬浮权限）
             ExitOverlay.start(ctx)
             // 顺手在后台留一份存档快照（6 小时内已备份过就跳过），mod 把存档搞坏时能退回去
@@ -2910,16 +2959,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }.onFailure { DdLog.e(getApplication(), "save", it) }
             }
-            ""
-        } catch (t: Throwable) {
-            "启动失败：${t.message ?: t.javaClass.simpleName}"
-        }
+        }.onFailure { DdLog.e(ctx, "game", it) }
     }
 
     /** [launchGame] 在 IO 线程算好、带回主线程更新状态的结果 */
     private class LaunchPrep(
         val ordered: List<ModInfo>,
         val slot: Int,
-        val sync: ModOrderSync.Result,
+        val sync: ModOrderSync.Result?,
     )
 }

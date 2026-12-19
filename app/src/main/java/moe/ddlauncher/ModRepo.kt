@@ -2,6 +2,10 @@ package moe.ddlauncher
 
 import java.io.File
 import java.io.RandomAccessFile
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructStat
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -38,12 +42,15 @@ class ModRepo {
      * 34 个 mod 走一圈接近 1 秒 —— 那是首屏「卡一下」的另一半原因。
      * 文件数和体积交给 [analyze] 在后台补，界面上先显示「统计中」。
      */
-    fun scan(): List<ModInfo> {
+    fun scan(strict: Boolean = false): List<ModInfo> {
         val root = Game.modsDir()
-        if (!root.isDirectory) return emptyList()
+        val children = root.listFiles() ?: run {
+            if (strict) throw IOException("无法读取 MOD 目录，请检查存储权限后刷新。")
+            return emptyList()
+        }
         val marks = Game.switchMarks()
         val list = ArrayList<ModInfo>()
-        for (child in root.listFiles().orEmpty()) {
+        for (child in children) {
             if (!child.isDirectory) continue
             if (child.name.startsWith(".")) continue
             val info = read(child, File(marks, child.name).isFile) ?: continue
@@ -136,61 +143,55 @@ class ModRepo {
         return ok
     }
 
-    /**
-     * 跨 mod 覆盖冲突：DD 没有加载顺序，两个 mod 改同一个文件时谁生效是随机的。
-     * .darkest / .json 是数据（会影响玩法），其余算资源。
-     */
-    fun conflicts(mods: List<ModInfo>): List<Conflict> = analyze(mods).conflicts
-
     data class Stats(val files: Int, val bytes: Long)
 
     data class Analysis(
-        /** mod id → 文件数 / 体积 */
         val stats: Map<String, Stats>,
         val conflicts: List<Conflict>,
     )
 
     /**
-     * 一次遍历同时得到「每个 mod 的文件数和体积」和「跨 mod 冲突」。
-     * 原来 scan() 走一遍统计、conflicts() 再走一遍找冲突，同样 2800 个文件要 stat 两次。
+     * 每个文件只做一次 lstat，避免在外部存储上反复查询类型和大小。
+     * 首页按需统计全部 MOD，启动只传入当前存档启用的目录。扫描失败必须上报，
+     * 否则一个无权读取的目录会被当成空目录，后续记录也会错误地显示没有冲突。
      */
     fun analyze(mods: List<ModInfo>): Analysis {
-        val stats = HashMap<String, Stats>(mods.size * 2)
+        val stats = HashMap<String, Stats>()
         val owners = HashMap<String, MutableList<Pair<String, File>>>()
-        val data = HashMap<String, Boolean>()
-
+        val checkConflicts = mods.count { it.enabled } >= 2
         for (m in mods) {
             var files = 0
             var bytes = 0L
-            walk(m.dir) { f ->
+            walk(m.dir) { f, stat ->
                 files++
-                bytes += f.length()
+                bytes += stat.st_size
                 if (!m.enabled) return@walk
                 val rel = relative(m.dir, f) ?: return@walk
+                if (!checkConflicts) return@walk
                 val lower = rel.lowercase(Locale.ROOT)
                 val leaf = lower.substringAfterLast('/')
-                if (leaf in metadataNames) return@walk
-                if (lower.startsWith(".port-") || lower.contains("/.port-")) return@walk
-                if (leaf.startsWith("._") || leaf == ".ds_store" || leaf == "thumbs.db") return@walk
-                if (lower.endsWith(".md") || lower.endsWith(".txt")) return@walk
-                owners.getOrPut(lower) { ArrayList() }.add(m.displayName to f)
-                data[lower] = lower.endsWith(".darkest") || lower.endsWith(".json")
+                if (leaf in metadataNames || leaf.startsWith("._") || leaf == ".ds_store" ||
+                    leaf == "thumbs.db" || lower.endsWith(".md") || lower.endsWith(".txt")) return@walk
+                owners.getOrPut(lower) { ArrayList() }.add(m.id to f)
             }
             stats[m.id] = Stats(files, bytes)
         }
-
-        val conflicts = owners.entries.mapNotNull { (path, list) ->
-            if (list.size < 2) return@mapNotNull null
-            // 同一个文件、内容完全一样（比如几个 mod 各自带了一份原版文件）不算冲突
-            val signatures = list.map { it.first to contentSignature(it.second) }
-            if (signatures.map { it.second }.distinct().size < 2) return@mapNotNull null
-            val names = signatures.map { it.first }.distinct().sorted()
-            if (names.size < 2) return@mapNotNull null
-            Conflict(path, names, data[path] == true)
-        }
-            .sortedWith(compareByDescending<Conflict> { it.mods.size }.thenBy { it.path })
-
+        val conflicts = findConflicts(owners, mods)
         return Analysis(stats, conflicts)
+    }
+
+    private fun findConflicts(
+        owners: Map<String, List<Pair<String, File>>>,
+        mods: List<ModInfo>,
+    ): List<Conflict> {
+        val names = mods.associate { it.id to it.displayName }
+        return owners.mapNotNull { (path, list) ->
+            if (list.size < 2) return@mapNotNull null
+            val labels = list.mapNotNull { names[it.first] }.distinct().sorted()
+            if (labels.size < 2) return@mapNotNull null
+            if (list.map { contentSignature(it.second) }.distinct().size < 2) return@mapNotNull null
+            Conflict(path, labels, path.endsWith(".darkest") || path.endsWith(".json"))
+        }.sortedWith(compareByDescending<Conflict> { it.mods.size }.thenBy { it.path })
     }
 
     /**
@@ -229,24 +230,20 @@ class ModRepo {
         return String(md.digest(), Charsets.ISO_8859_1)
     }
 
-    // ---- 文件树工具 ----
-
-    private fun walk(root: File, onFile: (File) -> Unit) {
+    private fun walk(root: File, onFile: (File, StructStat) -> Unit) {
         val stack = ArrayDeque<File>()
         stack.addLast(root)
         var guard = 0
-        while (stack.isNotEmpty() && guard < 250_000) {
+        while (stack.isNotEmpty()) {
             val dir = stack.removeLast()
-            val children = dir.listFiles() ?: continue
-            for (c in children) {
-                guard++
-                if (c.isDirectory) {
-                    if (c.name.startsWith(".port-")) continue
-                    stack.addLast(c)
-                } else {
-                    if (c.name == ".DS_Store" || c.name == "Thumbs.db") continue
-                    onFile(c)
-                }
+            val children = dir.listFiles() ?: throw IOException("无法读取 MOD 目录：${dir.name}")
+            // 文件系统不保证枚举顺序。对同一目录稳定排序，避免两次检查产生无意义的差异。
+            for (c in children.sortedBy { it.name }) {
+                if (++guard > 250_000) throw IOException("MOD 文件过多：${root.name}")
+                if (c.name.startsWith(".port-") || c.name == ".DS_Store" || c.name == "Thumbs.db") continue
+                val stat = Os.lstat(c.path)
+                if (OsConstants.S_ISDIR(stat.st_mode)) stack.addLast(c)
+                else if (OsConstants.S_ISREG(stat.st_mode)) onFile(c, stat)
             }
         }
     }
