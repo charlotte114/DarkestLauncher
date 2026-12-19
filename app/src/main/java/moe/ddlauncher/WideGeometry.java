@@ -57,7 +57,8 @@ final class WideGeometry {
         double x = Double.parseDouble(original);
         double out;
         switch (rule) {
-            // 补给面板改由父窗口居中。子项只需撤销旧版本写入的偏移，保留原文。
+            // 只参与旧版还原。补给子项跟随父窗口，确认框高亮沿用原版相对偏移。
+            // 这些值都不随画布宽度变化，写入时保留原文，避免改变长度或重复补偿。
             case "local": return original.getBytes(StandardCharsets.US_ASCII);
             case "center": out = x + extra / 2.0; break;
             case "right": out = x + extra; break;
@@ -71,9 +72,6 @@ final class WideGeometry {
             case "labelX": out = Math.rint((x + 110) * scale - 110); break;
             case "mapX": out = Math.rint(x * scale); break;
             case "mapY": out = Math.rint(Math.max(x - 52, x * scale + loadY)); break;
-            // 出发确认框的光圈偏移在引擎里的方向与字段名相反，原版 -23 会把光圈画到
-            // 两行选项之间，横线穿过文字。归零后光圈中心与按钮、文字和触摸区域一致。
-            case "overlayCenter": out = 0; break;
             default: throw new IllegalArgumentException("未知布局规则 " + rule);
         }
         return BigDecimal.valueOf(out).stripTrailingZeros().toPlainString().getBytes(StandardCharsets.US_ASCII);

@@ -413,7 +413,10 @@
 
 @romfs/shared/confirm_dialog/confirm_dialog.layout.darkest fe6823202fea258a8910e43866e0003904dca87edf5f9777d873178c424a9f59 393f0fcc79e52a0f5b91194c0c73613f49bf1bc63f651469ee246252fdf05909
 35 960 center
-446 -23 overlayCenter
+# 选项高 32，高亮图高 81。原版 Y=-23 让两者中心接近；归零会把高亮下移到两行之间。
+# 必须保留 446 这一项。v6～v8 可能已把 -23 写成 0，反向恢复需要这个原始偏移和值，
+# 否则原版 SHA-256 校验失败。local 只恢复旧值，正向适配只改上面的横坐标。
+446 -23 local
 
 @romfs/shared/menu/menu.layout.darkest f36bd2313e374aafeeead9ab483514f6ccb9097d96a3278f370b6590e92d782f f63f8d150718540913e18ddb6c8b5c31bdad5e2f2fc6b4973c919899a13a07ca
 25 450 center
