@@ -1,12 +1,10 @@
 package moe.ddlauncher
 
 import java.io.File
-import java.io.RandomAccessFile
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
 import java.io.IOException
-import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -152,6 +150,21 @@ class ModRepo {
         val stamps: Map<String, String>,
     )
 
+    /** 目录 ID 决定是否冲突，显示名和先后顺序跟随当前存档，不必为改名、拖动再扫磁盘。 */
+    fun orderedConflicts(conflicts: List<Conflict>, ordered: List<ModInfo>): List<Conflict> {
+        if (conflicts.isEmpty()) return emptyList()
+        val rank = ordered.withIndex().associate { it.value.id to it.index }
+        val duplicates = ordered.groupingBy { it.displayName }.eachCount()
+        return conflicts.map { c ->
+            val ids = c.ids.sortedBy { rank[it] }
+            val labels = ids.map { id ->
+                val name = rank[id]?.let { ordered[it].displayName } ?: id
+                if ((duplicates[name] ?: 0) > 1) "$name [$id]" else name
+            }
+            c.copy(mods = labels, ids = ids)
+        }
+    }
+
     /**
      * 每个文件只做一次 lstat，避免在外部存储上反复查询类型和大小。
      * 首页按需统计全部 MOD，启动只传入当前存档启用的目录。扫描失败必须上报，
@@ -195,7 +208,7 @@ class ModRepo {
                 val lower = rel.lowercase(Locale.ROOT)
                 val leaf = lower.substringAfterLast('/')
                 if (leaf in metadataNames || leaf.startsWith("._") || leaf == ".ds_store" ||
-                    leaf == "thumbs.db" || lower.endsWith(".md") || lower.endsWith(".txt")) return@walk
+                    leaf == "thumbs.db" || lower.endsWith(".md") || leaf == "readme.txt") return@walk
                 owners.getOrPut(lower) { ArrayList() }.add(m.id to f)
             }
             stats[m.id] = Stats(files, bytes)
@@ -222,50 +235,33 @@ class ModRepo {
         owners: Map<String, List<Pair<String, File>>>,
         mods: List<ModInfo>,
     ): List<Conflict> {
-        val names = mods.associate { it.id to it.displayName }
-        return owners.mapNotNull { (path, list) ->
+        // 只读不同 MOD 提供的同路径候选。大贴图的头尾可能相同，中间像素仍不同。
+        // 缓冲区按扫描复用，内存开销不随贴图大小增加。
+        val bufferA = ByteArray(64 * 1024)
+        val bufferB = ByteArray(bufferA.size)
+        val conflicts = owners.mapNotNull { (path, list) ->
             if (list.size < 2) return@mapNotNull null
-            val labels = list.mapNotNull { names[it.first] }.distinct().sorted()
-            if (labels.size < 2) return@mapNotNull null
-            if (list.map { contentSignature(it.second) }.distinct().size < 2) return@mapNotNull null
-            Conflict(path, labels, path.endsWith(".darkest") || path.endsWith(".json"))
-        }.sortedWith(compareByDescending<Conflict> { it.mods.size }.thenBy { it.path })
+            val ids = list.map { it.first }.distinct()
+            if (ids.size < 2) return@mapNotNull null
+            val first = list.first().second
+            if (list.drop(1).all { sameFileContent(first, it.second, bufferA, bufferB) }) return@mapNotNull null
+            Conflict(path, emptyList(), path.endsWith(".darkest") || path.endsWith(".json"), ids)
+        }.sortedWith(compareByDescending<Conflict> { it.ids.size }.thenBy { it.path })
+        return orderedConflicts(conflicts, mods)
     }
 
-    /**
-     * 冲突判定用的内容指纹。大文件只取头尾各 128 KB，避免为几个 GB 的资源做全量哈希；
-     * 同一个 mod 重复打包同一文件的情况基本都能识别出来。
-     */
-    private fun contentSignature(f: File): String {
-        val len = f.length()
-        val md = MessageDigest.getInstance("MD5")
-        md.update(len.toString().toByteArray())
-        if (len <= 2L * 1024 * 1024) {
-            runCatching {
-                f.inputStream().use { input ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        md.update(buf, 0, n)
-                    }
-                }
-            }
-        } else {
-            val chunk = 128 * 1024
-            runCatching {
-                RandomAccessFile(f, "r").use { raf ->
-                    val head = ByteArray(chunk)
-                    val headRead = raf.read(head)
-                    if (headRead > 0) md.update(head, 0, headRead)
-                    val tail = ByteArray(chunk)
-                    raf.seek((len - chunk).coerceAtLeast(0))
-                    val tailRead = raf.read(tail)
-                    if (tailRead > 0) md.update(tail, 0, tailRead)
+    private fun sameFileContent(a: File, b: File, left: ByteArray, right: ByteArray): Boolean {
+        if (a.length() != b.length()) return false
+        a.inputStream().use { x ->
+            java.io.DataInputStream(b.inputStream()).use { y ->
+                while (true) {
+                    val n = x.read(left)
+                    if (n < 0) return y.read() == -1
+                    y.readFully(right, 0, n)
+                    for (i in 0 until n) if (left[i] != right[i]) return false
                 }
             }
         }
-        return String(md.digest(), Charsets.ISO_8859_1)
     }
 
     private fun walk(root: File, onFile: (File, StructStat) -> Unit) {

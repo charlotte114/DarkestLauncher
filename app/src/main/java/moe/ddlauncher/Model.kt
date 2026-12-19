@@ -68,6 +68,8 @@ data class Conflict(
     val path: String,
     val mods: List<String>,
     val isData: Boolean,
+    // 目录名才是唯一 ID。两个 MOD 同名、修改别名、切换存档位时都不能丢掉真实归属。
+    val ids: List<String>,
 )
 
 data class ImportProgress(
