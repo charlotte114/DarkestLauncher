@@ -152,6 +152,24 @@ class NxPadProvider : ContentProvider() {
      */
     override fun onCreate(): Boolean {
         val ctx = context ?: return true
+        // startActivity 返回只表示系统接收了请求。进程创建、加载运行库也会花时间，
+        // 在游戏 Activity 进入 onStart 时再记一次，同一开机周期的单调时钟可跨进程比较。
+        val app = ctx.applicationContext as? android.app.Application
+        app?.registerActivityLifecycleCallbacks(object : android.app.Application.ActivityLifecycleCallbacks {
+            override fun onActivityStarted(a: android.app.Activity) {
+                if (a.javaClass.name != Game.LAUNCH_ACTIVITY) return
+                app.unregisterActivityLifecycleCallbacks(this)
+                val start = a.intent.getLongExtra("moe.ddlauncher.START_MS", -1L)
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (start in 1..now) DdLog.i(ctx, "launch", "点击至 NxActivity.onStart ${now - start}ms")
+            }
+            override fun onActivityCreated(a: android.app.Activity, state: android.os.Bundle?) = Unit
+            override fun onActivityResumed(a: android.app.Activity) = Unit
+            override fun onActivityPaused(a: android.app.Activity) = Unit
+            override fun onActivityStopped(a: android.app.Activity) = Unit
+            override fun onActivityDestroyed(a: android.app.Activity) = Unit
+            override fun onActivitySaveInstanceState(a: android.app.Activity, state: android.os.Bundle) = Unit
+        })
         lastCfg = GamePadOverlay.config(ctx)
         attachRequested = GamePadOverlay.isEnabled(ctx)
         if (attachRequested) startWatch()
