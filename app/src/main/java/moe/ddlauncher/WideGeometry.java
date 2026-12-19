@@ -57,6 +57,8 @@ final class WideGeometry {
         double x = Double.parseDouble(original);
         double out;
         switch (rule) {
+            // 补给面板改由父窗口居中。子项只需撤销旧版本写入的偏移，保留原文。
+            case "local": return original.getBytes(StandardCharsets.US_ASCII);
             case "center": out = x + extra / 2.0; break;
             case "right": out = x + extra; break;
             case "townWindow": out = x + townShift(840); break;
@@ -110,10 +112,10 @@ final class WideGeometry {
             case "scaleHi": word = high(9, (float) scale); break;
             case "scaleLo": word = low(9, (float) scale); break;
             // 地牢有自己的透视相机。保持高度和纵向视角，横向投影系数乘原宽 / 实宽。
-            // 以下四个常量由 LDR S 读取，写入小端 float 原值，不能编码成 MOV 指令。
+            // 以下四个常量由 LDR S 或 LDR W 读取，写入小端 float 原值，不能编码成 MOV 指令。
             case "raidScaleX": word = Float.floatToIntBits(1920f / canvas); break;
             case "rosterShift": word = Float.floatToIntBits(extra); break;
-            case "partyShift": word = Float.floatToIntBits(extra / 2f); break;
+            case "centerShift": word = Float.floatToIntBits(extra / 2f); break;
             case "characterShift": word = Float.floatToIntBits(townShift(820)); break;
             case "buildingHi": word = high(8, townShift(840)); break;
             case "buildingLo": word = low(8, townShift(840)); break;
