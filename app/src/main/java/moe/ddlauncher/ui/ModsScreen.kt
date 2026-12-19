@@ -171,6 +171,8 @@ fun ModsApp(
     onGrant: () -> Unit,
     onRefresh: () -> Unit,
     onLaunch: () -> Unit,
+    onLaunchDecision: (Boolean) -> Unit,
+    onDismissLaunchError: () -> Unit,
     onToggle: (ModInfo, Boolean) -> Unit,
     onRenameMod: (String, String) -> Boolean,
     onDelete: (ModInfo) -> Unit,
@@ -206,6 +208,7 @@ fun ModsApp(
     onDismissSyncReport: () -> Unit = {},
     onSelectSlot: (Int) -> Unit = {},
 ) {
+    var showConflicts by remember { mutableStateOf(false) }
     var detailId by remember { mutableStateOf<String?>(null) }
     var showGroups by remember { mutableStateOf(false) }
     var showSaves by remember { mutableStateOf(false) }
@@ -427,6 +430,16 @@ fun ModsApp(
                     )
                 }
 
+                if (state.conflicts.isNotEmpty()) {
+                    item("conflict-summary") {
+                        TextButton(onClick = { showConflicts = true }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("${state.conflicts.size} 处 MOD 文件冲突", modifier = Modifier.weight(1f))
+                            Text("查看详情")
+                        }
+                    }
+                }
                 item { Spacer(Modifier.height(12.dp)) }
 
                 item {
@@ -700,6 +713,60 @@ fun ModsApp(
     }
 
     state.busy?.let { BusyDialog(it) }
+    state.launchError?.let { message ->
+        GlassDialog(
+            onDismissRequest = onDismissLaunchError,
+            title = { Text("无法启动游戏") },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = onDismissLaunchError) { Text("知道了") } },
+        )
+    }
+
+    // 首页查看和启动确认共用一份详情。只渲染可见行，以免大型整合包产生数千个控件。
+    val warning = state.launchWarning
+    if (warning != null || showConflicts) {
+        val conflicts = warning?.conflicts ?: state.conflicts
+        val slot = warning?.slot ?: state.activeSlot
+        val dismiss = {
+            showConflicts = false
+            if (warning != null) onLaunchDecision(false)
+        }
+        GlassDialog(
+            onDismissRequest = dismiss,
+            title = { Text("存档 ${slot + 1} · ${conflicts.size} 处文件冲突") },
+            text = {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 410.dp)) {
+                    item {
+                        Text(
+                            "多个已启用的 MOD 提供了同名文件，内容不同，可能导致覆盖或加载异常。下方按当前存档的优先级从高到低排列。",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    items(conflicts, key = { it.path }) { conflict ->
+                        HorizontalDivider(Modifier.padding(vertical = 10.dp))
+                        Text(
+                            if (conflict.isData) "数据冲突" else "资源冲突",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(conflict.path, style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            conflict.mods.joinToString("  →  "),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (warning != null) TextButton(onClick = { onLaunchDecision(true) }) { Text("继续启动") }
+                else TextButton(onClick = dismiss) { Text("关闭") }
+            },
+            dismissButton = {
+                if (warning != null) TextButton(onClick = dismiss) { Text("返回处理") }
+            },
+        )
+    }
 
     state.syncReport?.let { report ->
         val itemRegex = remember(report) { Regex("^\\d+\\.\\s+") }
