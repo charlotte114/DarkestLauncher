@@ -153,27 +153,27 @@ class ModRepo {
 
     data class Analysis(
         val stats: Map<String, Stats>,
-        val conflicts: List<Conflict>,
+        val dataOverrides: List<DataOverride>,
         // 只有启动检查才计算。无可靠时间戳、无移植层标记时不返回该 MOD 的快照。
         val stamps: Map<String, String>,
-        /** 不是「冲突」但界面可以顺手提示的覆盖数：资源 / 汉化按加载顺序被覆盖、移植层合并文件。 */
+        /** 按路径计数。资源覆盖和移植层合并另列，不混入数据文件列表。 */
         val overlaps: OverlapCounts = OverlapCounts(),
         /** 启用了多个相同 <Title> 的目录：游戏按 Title 登记 mod，存档里只会启用其中一个。 */
         val duplicateTitles: List<String> = emptyList(),
     )
 
-    /** 非冲突覆盖里内容不同的那部分：贴图 / 音频等资源按加载顺序生效的个数。 */
+    /** 只计入有不同内容的路径。 */
     data class OverlapCounts(
         val assets: Int = 0,
         val merged: Int = 0,
     )
 
-    /** 目录 ID 决定是否冲突，显示名和先后顺序跟随当前存档，不必为改名、拖动再扫磁盘。 */
-    fun orderedConflicts(conflicts: List<Conflict>, ordered: List<ModInfo>): List<Conflict> {
-        if (conflicts.isEmpty()) return emptyList()
+    /** 目录 ID 标识来源，显示名和先后顺序跟随当前存档，不必为改名、拖动再扫磁盘。 */
+    fun orderedOverrides(dataOverrides: List<DataOverride>, ordered: List<ModInfo>): List<DataOverride> {
+        if (dataOverrides.isEmpty()) return emptyList()
         val rank = ordered.withIndex().associate { it.value.id to it.index }
         val duplicates = ordered.groupingBy { it.displayName }.eachCount()
-        return conflicts.map { c ->
+        return dataOverrides.map { c ->
             val ids = c.ids.sortedBy { rank[it] }
             val labels = ids.map { id ->
                 val name = rank[id]?.let { ordered[it].displayName } ?: id
@@ -186,13 +186,13 @@ class ModRepo {
     /**
      * 每个文件只做一次 lstat，避免在外部存储上反复查询类型和大小。
      * 首页按需统计全部 MOD，启动只传入当前存档启用的目录。扫描失败必须上报，
-     * 否则一个无权读取的目录会被当成空目录，后续记录也会错误地显示没有冲突。
+     * 否则一个无权读取的目录会被当成空目录，后续记录也会漏掉它提供的文件。
      */
     fun analyze(mods: List<ModInfo>, forLaunch: Boolean = false): Analysis {
         val stats = HashMap<String, Stats>()
         val stamps = HashMap<String, String>()
-        val owners = HashMap<String, MutableList<Pair<String, File>>>()
-        val checkConflicts = mods.count { it.enabled } >= 2
+        val owners = HashMap<String, MutableList<Pair<ModInfo, File>>>()
+        val checkOverlaps = mods.count { it.enabled } >= 2
         val bufferA = ByteArray(64 * 1024)
         for (m in mods) {
             var files = 0
@@ -222,10 +222,10 @@ class ModRepo {
                     }
                     digest.update(0.toByte())
                 }
-                if (!checkConflicts) return@walk
-                val lower = rel.lowercase(Locale.ROOT)
-                if (ignoredPath(lower)) return@walk
-                owners.getOrPut(lower) { ArrayList() }.add(m.id to f)
+                if (!checkOverlaps) return@walk
+                // 只用相对 MOD 根目录的完整文件路径匹配。不同英雄各自的 skills.json
+                // 可以同时存在。必须在统计和启动快照之后筛选，不能让无关文件逃过预转换检查。
+                owners.getOrPut(rel.lowercase(Locale.ROOT)) { ArrayList() }.add(m to f)
             }
             stats[m.id] = Stats(files, bytes)
             if (digest != null && lists == 2) {
@@ -237,31 +237,34 @@ class ModRepo {
         val bufferB = ByteArray(bufferA.size)
         var assets = 0
         var merged = 0
-        val conflicts = ArrayList<Conflict>()
+        val dataOverrides = ArrayList<DataOverride>()
         for ((path, list) in owners) {
             if (list.size < 2) continue
-            val ids = list.map { it.first }.distinct()
-            if (ids.size < 2) continue
-            // 同一 <Title> 的两个目录在存档里只能启用一个，引擎看到的是同一个 mod。
-            if (ids.all { id ->
-                    mods.firstOrNull { it.id == id }?.let { it.enabled && it.titleKey in titles } == true
-                }) continue
-            val same = list.drop(1).all { sameContentOrKeep(list[0].second, it.second, bufferA, bufferB) }
-            if (isAssetPath(path)) {
-                if (!same) assets++
+            val kind = fileKind(path) ?: continue
+            // Title 是存档的登记名。只在这一条路径的提供者都属于同一个登记名时跳过。
+            // 不能用“每个 Title 都出现在重名列表里”代替相等判断，A/A 和 B/B 仍是两组。
+            val first = list.first()
+            if (list.all { it.first.titleKey == first.first.titleKey }) continue
+            // 只读同路径的候选文件。相同副本很常见，即使长度、头尾都一样也要核对中间。
+            // 单个文件读失败不能证明内容不同，也不应清空其他文件的分析结果。
+            val different = try {
+                list.drop(1).any { !sameFileContent(first.second, it.second, bufferA, bufferB) }
+            } catch (_: IOException) {
+                continue
+            } catch (_: SecurityException) {
                 continue
             }
-            if (isLocalizationPath(path)) {
-                if (!same) merged++
-                continue
+            if (!different) continue
+            when (kind) {
+                FileKind.ASSET -> assets++
+                FileKind.MERGED -> merged++
+                FileKind.DATA -> dataOverrides.add(DataOverride(path, emptyList(), list.map { it.first.id }.distinct()))
             }
-            if (isIgnoredLayoutPath(path)) continue
-            if (!same) conflicts.add(Conflict(path, emptyList(), true, ids))
         }
-        conflicts.sortWith(compareByDescending<Conflict> { it.ids.size }.thenBy { it.path })
+        dataOverrides.sortWith(compareByDescending<DataOverride> { it.ids.size }.thenBy { it.path })
         return Analysis(
             stats = stats,
-            conflicts = orderedConflicts(conflicts, mods),
+            dataOverrides = orderedOverrides(dataOverrides, mods),
             stamps = stamps,
             overlaps = OverlapCounts(assets, merged),
             duplicateTitles = titles.toList(),
@@ -278,13 +281,6 @@ class ModRepo {
         }
     }
 
-    /**
-     * 内容比较是对同一个路径反复读两个文件，外部存储上偶尔会读失败（文件刚被换掉、权限变了）。
-     * 这类比较失败只跳过这一个路径，不能让它把整份统计和冲突列表一起弄丢。
-     */
-    private fun sameContentOrKeep(a: File, b: File, left: ByteArray, right: ByteArray): Boolean =
-        runCatching { sameFileContent(a, b, left, right) }.getOrNull() ?: true
-
     /** 启用了多个目录、且 project.xml 的 <Title> 相同的那些 Title。 */
     fun duplicateTitles(mods: List<ModInfo>): Set<String> =
         mods.filter { it.enabled }
@@ -293,41 +289,34 @@ class ModRepo {
             .filter { it.value > 1 }
             .keys
 
-    private fun extensionOf(path: String): String = path.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    private enum class FileKind { DATA, ASSET, MERGED }
 
-    /** 布局文件：移植层用 LayoutMerge 按 mod 合并，不是「谁覆盖谁」。 */
-    private fun isIgnoredLayoutPath(path: String): Boolean = path.lowercase(Locale.ROOT).endsWith(".layout.darkest")
+    /**
+     * 只分类已经发现多个来源的路径。未知扩展名、说明文档和生成清单没有可靠的
+     * 数据覆盖语义，不能让它们落入兜底分支。传入的路径已用 Locale.ROOT 统一大小写。
+     */
+    private fun fileKind(path: String): FileKind? {
+        val leaf = path.substringAfterLast('/')
+        if (leaf in metadataNames || leaf.startsWith("._") || leaf.contains("preview_icon")) return null
+        val ext = leaf.substringAfterLast('.', "")
+        val dirs = path.split('/').dropLast(1)
+        if ("fonts" in dirs) return null
 
-    /** 移植层自己生成 / 合并的目录和清单，比较它们的原始文件内容没有意义。 */
-    private fun ignoredPath(path: String): Boolean {
-        val lower = path.lowercase(Locale.ROOT)
-        val leaf = lower.substringAfterLast('/')
-        if (leaf in metadataNames || leaf.startsWith("._") || leaf == ".ds_store" || leaf == "thumbs.db" ||
-            lower.endsWith(".md") || leaf == "readme.txt" || leaf.contains("preview_icon")
-        ) return true
-        if (isIgnoredLayoutPath(lower)) return true
-        val dirs = lower.split('/').dropLast(1)
-        for (i in dirs.indices) {
-            val d = dirs[i]
-            // fonts/<lang>/... 由 NxFonts 抽取合并；localization 由移植层逐 mod 合并；
-            // iphone / ipad 是手机平台目录，里面的布局参与 LayoutMerge。
-            if (d == "fonts" || d == "localization" || d == "iphone" || d == "ipad") return true
-            if (d == "scripts" && dirs.getOrNull(i + 1) == "layout") return true
+        // .layout.darkest 也以 .darkest 结尾。先识别移植层合并的布局和译文，再排除平台
+        // 目录内的其他文件。先过滤 localization 或 scripts/layout 会使合并统计始终漏项。
+        val scriptLayout = "/scripts/layout/" in "/$path"
+        return when {
+            leaf.endsWith(".layout.darkest") || (scriptLayout && ext == "darkest") ||
+                leaf.endsWith(".string_table.xml") || ext == "loc2" || ext == "loc" -> FileKind.MERGED
+            scriptLayout || "localization" in dirs || "iphone" in dirs || "ipad" in dirs -> null
+            ext in assetExts -> FileKind.ASSET
+            ext == "json" || ext == "darkest" -> FileKind.DATA
+            else -> null
         }
-        return false
     }
 
-    /** 资源类文件（贴图 / 图集 / 音频）的覆盖是按加载顺序确定的，不算冲突。 */
-    private fun isAssetPath(path: String): Boolean = extensionOf(path) in assetExts
-
-    /** 汉化 / 文本表：移植层按 mod 合并，不会互相覆盖，但可能出现同 key 不同译文。 */
-    private fun isLocalizationPath(path: String): Boolean {
-        val lower = path.lowercase(Locale.ROOT)
-        val leaf = lower.substringAfterLast('/')
-        return leaf.endsWith(".string_table.xml") || extensionOf(path) == "loc2" || extensionOf(path) == "loc"
-    }
-
-    private fun sameFileContent(a: File, b: File, left: ByteArray, right: ByteArray): Boolean {        if (a.length() != b.length()) return false
+    private fun sameFileContent(a: File, b: File, left: ByteArray, right: ByteArray): Boolean {
+        if (a.length() != b.length()) return false
         a.inputStream().use { x ->
             java.io.DataInputStream(b.inputStream()).use { y ->
                 while (true) {

@@ -207,7 +207,7 @@ fun ModsApp(
     onDismissSyncReport: () -> Unit = {},
     onSelectSlot: (Int) -> Unit = {},
 ) {
-    var showConflicts by remember { mutableStateOf(false) }
+    var showOverrides by remember { mutableStateOf(false) }
     var detailId by remember { mutableStateOf<String?>(null) }
     var showGroups by remember { mutableStateOf(false) }
     var showSaves by remember { mutableStateOf(false) }
@@ -429,13 +429,13 @@ fun ModsApp(
                     )
                 }
 
-                if (state.conflicts.isNotEmpty()) {
-                    item("conflict-summary") {
-                        TextButton(onClick = { showConflicts = true }, modifier = Modifier.fillMaxWidth()) {
+                if (state.dataOverrides.isNotEmpty()) {
+                    item("override-summary") {
+                        TextButton(onClick = { showOverrides = true }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "${state.conflicts.size} 个文件被多个 MOD 以不同内容提供（按顺序覆盖）",
+                                "${state.dataOverrides.size} 个数据文件按加载顺序生效",
                                 modifier = Modifier.weight(1f),
                             )
                             Text("查看详情")
@@ -447,7 +447,7 @@ fun ModsApp(
                         Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
                             if (state.overlaps.assets > 0) {
                                 Text(
-                                    "${state.overlaps.assets} 个贴图 / 资源按顺序覆盖（正常，排在前面的生效）",
+                                    "${state.overlaps.assets} 个资源文件按加载顺序生效",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -461,7 +461,7 @@ fun ModsApp(
                             }
                             if (state.duplicateTitles.isNotEmpty()) {
                                 Text(
-                                    "有 ${state.duplicateTitles.size} 组 MOD 的 Title 相同：游戏只会启用其中一个，建议改名或禁用多余的那个",
+                                    "有 ${state.duplicateTitles.size} 组 MOD 的存档登记名相同，可能只能启用其中一个。请检查 project.xml 中的 Title。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.tertiary,
                                 )
@@ -752,33 +752,31 @@ fun ModsApp(
     }
 
     // 只从首页的文件覆盖条目打开；启动不再弹确认框。只渲染可见行，以免大型整合包产生数千个控件。
-    if (showConflicts) {
-        val conflicts = state.conflicts
+    if (showOverrides) {
+        val dataOverrides = state.dataOverrides
         val slot = state.activeSlot
-        val dismiss = { showConflicts = false }
+        val dismiss = { showOverrides = false }
         GlassDialog(
             onDismissRequest = dismiss,
-            title = { Text("存档 ${slot + 1} · ${conflicts.size} 个文件被多个 MOD 以不同内容提供") },
+            title = { Text("存档 ${slot + 1} · ${dataOverrides.size} 个数据文件的覆盖顺序") },
             text = {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 410.dp)) {
                     item {
                         Text(
-                            "这些是数据文件（.json / .darkest）。游戏按下方顺序取第一个 MOD 的版本，后面的被覆盖——" +
-                                "顺序稳定，通常可以正常启动，只在两个 MOD 都要依赖该文件时才可能行为异常。" +
-                                "贴图和汉化按顺序覆盖属于正常用法，没有列在这里。",
+                            "只列出路径相同、内容不同的 .json 和 .darkest 数据文件。排在前面的 MOD 优先生效。" +
+                                "补丁和整合包常用这种方式修改数据，仅凭覆盖记录无法判断 MOD 是否兼容。",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
-                    items(conflicts, key = { it.path }) { conflict ->
+                    items(dataOverrides, key = { it.path }) { entry ->
                         HorizontalDivider(Modifier.padding(vertical = 10.dp))
                         Text(
-                            if (conflict.isData) "数据文件被覆盖" else "资源文件被覆盖",
+                            entry.path,
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        Text(conflict.path, style = MaterialTheme.typography.bodySmall)
                         Text(
-                            conflict.mods.joinToString("  →  "),
+                            entry.mods.joinToString("  →  "),
                             style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.padding(top = 4.dp),
                         )

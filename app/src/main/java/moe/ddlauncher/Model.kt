@@ -68,16 +68,12 @@ data class GameInfo(
 )
 
 /**
- * 同一个数据文件被多个 MOD 以不同内容提供。
- *
- * 引擎按存档的加载顺序优先取排在前面的 MOD，所以这只是「谁覆盖谁」；
- * 只有两个 MOD 确实都依赖它时才会出问题，所以界面上按提示处理，不挡启动。
- * 贴图 / 图集 / 音频 / 汉化 / 布局这类按顺序确定生效方的文件不在这里出现。
+ * 只记录同一相对路径下内容不同的数据文件，供玩家查看当前存档的加载顺序。
+ * 两个 MOD 可能有意修改同一份数据。仅凭文件名或字节差异无法推断两者能否一起运行。
  */
-data class Conflict(
+data class DataOverride(
     val path: String,
     val mods: List<String>,
-    val isData: Boolean = true,
     // 目录名才是唯一 ID。两个 MOD 同名、修改别名、切换存档位时都不能丢掉真实归属。
     val ids: List<String>,
 )
