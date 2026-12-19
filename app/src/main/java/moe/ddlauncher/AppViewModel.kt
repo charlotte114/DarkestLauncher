@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
 import java.io.File
@@ -452,17 +453,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- MOD 预转换 ----------
 
-    /**
-     * 启动前把启用中的 mod 逐个交给移植层 prepare。
-     *
-     * 指纹仍然有效的 mod 在移植层内部会直接跳过，只有真的缺转换才写文件，
-     * 所以每次启动都调用也不会拖慢秒启动。单个失败不拦启动，交给游戏自己兜底。
-     */
     private suspend fun preconvertBeforeLaunch(
         ctx: android.content.Context,
-        dirs: List<java.io.File>,
-    ) {
-        if (dirs.isEmpty()) return
+        dirs: List<File>,
+    ): ModPreconvert.Summary {
         // 只有真的开始转（超过 1.5 秒）才显示进度，避免每次都闪一下；
         // 正常情况下 45 个 mod 的指纹校验不到 1 秒，界面只显示「正在启动游戏…」
         val t0 = android.os.SystemClock.elapsedRealtime()
@@ -484,6 +478,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (summary.failCount > 0) {
             DdLog.i(ctx, "preconvert", "启动前有 ${summary.failCount} 个转换失败，交给游戏启动时兜底")
         }
+        return summary
     }
 
     /** 一键开启 / 关闭全部 mod（改 project.xml 后缀，启动游戏时同步进存档） */
@@ -2848,6 +2843,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun launchGame() {
         val ctx = getApplication<Application>()
+        val started = SystemClock.elapsedRealtime()
+        var last = started
+        val stages = StringBuilder()
+        fun stage(label: String) {
+            val now = SystemClock.elapsedRealtime()
+            stages.append(" $label=${now - last}ms")
+            last = now
+        }
         // 让待写的开关和顺序先落盘，取消首屏统计以免它回填过期冲突。
         toggleJob?.join()
         flushJob?.join()
@@ -2855,6 +2858,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prep = withContext(Dispatchers.IO) {
             check(DataPack.isInstalled(ctx)) { "还没有导入数据包，请先导入游戏本体。" }
             repo.ensureDir()
+            stage("数据包")
             val snap = groupStore.also { it.invalidate() }.snapshot()
             val slot = snap.activeSlot
 
@@ -2862,7 +2866,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val mods = scanMods(strict = true)
                 val ordered = snap.loadOrderOf(mods)
                 val enabled = ordered.filter { it.enabled }
-                val analysis = repo.analyze(enabled)
+                val analysis = repo.analyze(enabled, forLaunch = true)
                 val conflicts = analysis.conflicts
                 val current = _state.value.mods.associateBy { it.id }
                 val patched = mods.map { mod ->
@@ -2884,6 +2888,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
             var current = readMods()
             crashCheckJob?.cancel()
+            stage("目录及文件")
             // :nx 缓存分辨率和存档。保留原有的正常退出宽限，发送 kill 后按实际状态
             // 继续，不再固定睡 300ms，更不能在进程仍存活时覆盖布局或同步存档。
             if (gamePids().isNotEmpty()) {
@@ -2898,23 +2903,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // 旧进程可能在退出时刚写完清单。只在确实等过上一局时重新核对。
                 current = readMods()
             }
+            stage("旧进程")
             // :nx 会缓存绘制层尺寸，也会持续读取布局。等它退出后再切换，避免一帧里
             // 同时使用旧投影和新坐标。这里的异常要交给 launch()，不能忽略后继续开游戏。
             WideScreen.prepare(ctx) { gamePids().isEmpty() }
             runCatching { IntroSkip.applySavedPreference(ctx) }
                 .onFailure { DdLog.e(ctx, "introskip", it) }
                 .getOrThrow()?.let { error(it) }
+            stage("宽屏和片头")
             val enabled = current.enabled
             if (enabled.isNotEmpty() && ModPreconvert.available()) {
-                val dirs = enabled.map { it.dir }
+                val initialStamps = current.analysis.stamps
+                val dirs = ModPreconvert.pending(ctx, enabled, initialStamps)
+                DdLog.i(ctx, "preconvert", "检查 ${enabled.size}，需转换校验 ${dirs.size}，复用 ${enabled.size - dirs.size}")
                 if (dirs.isNotEmpty()) {
-                    preconvertBeforeLaunch(ctx, dirs)
+                    val result = preconvertBeforeLaunch(ctx, dirs)
                     // 移植层可能重写清单、布局，甚至隔离损坏的 project.xml。
                     // 后续存档顺序和会话记录必须使用转换完成后的实际目录。
                     current = readMods()
                     DdLog.i(ctx, "preconvert", "转换后启用 ${current.enabled.size} 个 MOD")
+
+                    // 未参与本次转换的目录也可能被外部改动。只有前后快照一致的旧结果
+                    // 和本轮成功的目录才可复用。失败、缺少清单和标记的目录下次继续校验。
+                    val completed = result.results.associate { it.id to it.ok }
+                    ModPreconvert.remember(ctx, current.analysis.stamps.filter { (id, stamp) ->
+                        completed[id] ?: (initialStamps[id] == stamp)
+                    })
                 }
             }
+            stage("转换")
             val ordered = current.ordered
             val conflicts = current.analysis.conflicts
             val sync = if (ordered.isEmpty()) null else ModOrderSync.sync(ordered, slot)
@@ -2922,8 +2939,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 DdLog.i(ctx, "modorder", sync.summary)
                 sync.notes.forEach { DdLog.i(ctx, "modorder", it) }
             }
+            stage("顺序")
             crashCheckJob?.join()
             CrashLog.begin(ctx, ordered, conflicts)
+            stage("会话")
             LaunchPrep(ordered, slot, sync)
         }
         if (prep.sync != null) {
@@ -2941,9 +2960,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val intent = Intent().apply {
             component = ComponentName(ctx.packageName, Game.LAUNCH_ACTIVITY)
+            putExtra("moe.ddlauncher.START_MS", started)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         ctx.startActivity(intent)
+        stage("拉起")
+        DdLog.i(ctx, "launch", "点击至发出启动请求 ${last - started}ms$stages")
         runCatching {
             // 返回键退出确认（装在游戏进程里，不需要悬浮权限）
             ExitOverlay.start(ctx)

@@ -148,6 +148,8 @@ class ModRepo {
     data class Analysis(
         val stats: Map<String, Stats>,
         val conflicts: List<Conflict>,
+        // 只有启动检查才计算。无可靠时间戳、无移植层标记时不返回该 MOD 的快照。
+        val stamps: Map<String, String>,
     )
 
     /**
@@ -155,18 +157,40 @@ class ModRepo {
      * 首页按需统计全部 MOD，启动只传入当前存档启用的目录。扫描失败必须上报，
      * 否则一个无权读取的目录会被当成空目录，后续记录也会错误地显示没有冲突。
      */
-    fun analyze(mods: List<ModInfo>): Analysis {
+    fun analyze(mods: List<ModInfo>, forLaunch: Boolean = false): Analysis {
         val stats = HashMap<String, Stats>()
+        val stamps = HashMap<String, String>()
         val owners = HashMap<String, MutableList<Pair<String, File>>>()
         val checkConflicts = mods.count { it.enabled } >= 2
+        val bufferA = ByteArray(64 * 1024)
         for (m in mods) {
             var files = 0
             var bytes = 0L
+            val mark = File(Game.switchMarks(), m.id)
+            // API 26 的 stat 只精确到秒，无法安全识别同秒等长覆盖，保留原版校验。
+            val digest = if (forLaunch && android.os.Build.VERSION.SDK_INT >= 27 && mark.isFile)
+                java.security.MessageDigest.getInstance("SHA-256") else null
+            var lists = 0
             walk(m.dir) { f, stat ->
                 files++
                 bytes += stat.st_size
                 if (!m.enabled) return@walk
                 val rel = relative(m.dir, f) ?: return@walk
+                if (digest != null && android.os.Build.VERSION.SDK_INT >= 27) {
+                    digest.update(rel.toByteArray())
+                    digest.update(0.toByte())
+                    if (rel == "project.xml" || rel == "modfiles.txt" || rel == "filelist.csv") {
+                        // 移植层会重写清单，即使内容完全相同。读内容避免每次误判变化。
+                        if (rel != "project.xml") lists++
+                        digest.updateFile(f, bufferA)
+                    } else {
+                        // 即使解压工具还原了 mtime，原位改写会变 ctime，替换文件会变 inode。
+                        val stamp = "${stat.st_ino}:${stat.st_size}:${stat.st_mtim.tv_sec}:" +
+                            "${stat.st_mtim.tv_nsec}:${stat.st_ctim.tv_sec}:${stat.st_ctim.tv_nsec}"
+                        digest.update(stamp.toByteArray())
+                    }
+                    digest.update(0.toByte())
+                }
                 if (!checkConflicts) return@walk
                 val lower = rel.lowercase(Locale.ROOT)
                 val leaf = lower.substringAfterLast('/')
@@ -175,9 +199,23 @@ class ModRepo {
                 owners.getOrPut(lower) { ArrayList() }.add(m.id to f)
             }
             stats[m.id] = Stats(files, bytes)
+            if (digest != null && lists == 2) {
+                digest.updateFile(mark, bufferA)
+                stamps[m.id] = android.util.Base64.encodeToString(digest.digest(), android.util.Base64.NO_WRAP)
+            }
         }
         val conflicts = findConflicts(owners, mods)
-        return Analysis(stats, conflicts)
+        return Analysis(stats, conflicts, stamps)
+    }
+
+    private fun java.security.MessageDigest.updateFile(file: File, buffer: ByteArray) {
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                update(buffer, 0, n)
+            }
+        }
     }
 
     private fun findConflicts(
