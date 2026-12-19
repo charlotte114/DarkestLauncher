@@ -155,6 +155,9 @@ class NxPadProvider : ContentProvider() {
         lastCfg = GamePadOverlay.config(ctx)
         attachRequested = GamePadOverlay.isEnabled(ctx)
         if (attachRequested) startWatch()
+        // 面板是否切换与虚拟手柄开关无关。Provider 比游戏窗口更早创建，稍后再取
+        // Activity。取不到窗口只缺这一条诊断，实际排帧由游戏运行时负责。
+        mainHandler.postDelayed({ currentNxActivity()?.let { FrameRate.logDisplay(it) } }, 1000L)
         DdLog.i(ctx, "nxpad", "provider created enabled=$attachRequested")
         return true
     }

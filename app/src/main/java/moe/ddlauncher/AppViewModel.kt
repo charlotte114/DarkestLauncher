@@ -2774,6 +2774,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // :nx 会缓存绘制层尺寸，也会持续读取布局。等它退出后再切换，避免一帧里
             // 同时使用旧投影和新坐标。这里的异常要交给 launch()，不能忽略后继续开游戏。
             WideScreen.prepare(ctx) { gamePids().isEmpty() }
+            // 必须在旧 :nx 退出后、创建新进程前发布，避免跨进程复用旧的偏好缓存。
+            FrameRate.logSelection(ctx)
             runCatching { IntroSkip.applySavedPreference(ctx) }
                 .onSuccess { err -> if (err != null) DdLog.i(ctx, "introskip", err) }
                 .onFailure { DdLog.e(ctx, "introskip", it) }

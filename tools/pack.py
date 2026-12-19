@@ -195,12 +195,18 @@ def gradle_build(root: Path, offline: bool):
     run(cmd, cwd=root)
 
 
+WIDE_DEX = "11bb264ea11c9320d7938217163c09636b883f707e0f31ef76d2a80137167d23"
+FPS_DEX = "3478093d8c1182d1ff444324214da99470e91826141a6a682a1c01316b554723"
+NX_LIB = "lib/arm64-v8a/libddnx.so"
+STOCK_NX = "fcae5e43f52600aa04eac0dc637f5b890da8c26d3f9d1fb5da7312295d013983"
+FPS_NX = "eada420b6de9b0ec0054aa353641affdcd113abd403da13b19bc128059226d44"
+
+
 def wide_runtime(dex: bytes) -> bytes | None:
     """按指纹识别 2.2.1 原版、#4 固定版和本版。未知来源原样保留。"""
     # DEX 中的偏移、方法号和字符串索引都会随编译变化。不能仅凭 APK 版本号判断。
-    patched_hash = "11bb264ea11c9320d7938217163c09636b883f707e0f31ef76d2a80137167d23"
     digest = hashlib.sha256(dex).hexdigest()
-    if digest == patched_hash:
+    if digest in (WIDE_DEX, FPS_DEX):
         return dex
     if digest not in {
         "8115a9884efc548e5941e7f49ae52ade0a9e3eb6cc81b29441a0f74e616f5a8f",
@@ -258,9 +264,91 @@ def wide_runtime(dex: bytes) -> bytes | None:
     # Adler-32 覆盖 SHA-1 字段，顺序不能反。
     result[12:32] = hashlib.sha1(result[32:]).digest()
     struct.pack_into("<I", result, 8, zlib.adler32(result[12:]))
-    if hashlib.sha256(result).hexdigest() != patched_hash:
+    if hashlib.sha256(result).hexdigest() != WIDE_DEX:
         die("动态宽屏运行时校验失败，请重新核对两处指令和偏移")
     return bytes(result)
+
+
+def frame_runtime(dex: bytes, lib: bytes) -> tuple[bytes, bytes] | None:
+    """2.2.1 有两道限帧。Surface 请求和 EGL 排帧须配套，未知版本不拼装。"""
+    dex_id = hashlib.sha256(dex).hexdigest()
+    lib_id = hashlib.sha256(lib).hexdigest()
+    if dex_id not in (WIDE_DEX, FPS_DEX) or lib_id not in (STOCK_NX, FPS_NX):
+        if dex_id == FPS_DEX or lib_id == FPS_NX:
+            die("帧率运行时与覆盖文件不配套，请从原版 2.2.1 重新打包")
+        return None
+
+    # NxActivity.surfaceChanged 在每次 nxSurface 之前调用 panelAt60()。沿用它按
+    # 物理像素宽高匹配 Display.Mode 的循环和 try/catch，绝不能为提帧切换分辨率。
+    # 复用两段硬编码「60 Hz」的日志空间，保持后续地址、异常表和宽屏补丁不动。
+    # 以下偏移从方法的 insns 起算，单位是字节，分支的相对距离单位是 16 位字。
+    panel = bytearray(dex)
+    method = 242776
+    struct.pack_into("<H", panel, method, 12)  # this 移至 v11，v9=屏幕 Hz，v10=目标 FPS
+
+    def code(offset, *words):
+        struct.pack_into(f"<{len(words)}H", panel, method + 16 + offset, *words)
+
+    code(4, 0xb807, 0x4428, 0, 0)  # v8=this，先到 +142 读取用户选择
+    code(98, 0x9701, 0)  # 将 abs(mode.refreshRate - 60f) 的常数换成 v9
+    code(124, 0x2828)  # 找到匹配模式后直接到 +204 设置窗口属性
+    # 未匹配时仅重试一次原版 60 Hz。原版也未匹配则交给系统，传 0 撤销自定义排帧。
+    code(132, 0x0a38, 65, 0x0a12, 0x0029, 25)
+    code(142,
+         0x0a12, 0x011a, 1586,                    # v10=0，v1="fixRefreshRate"
+         0x306e, 1415, 0x0a18, 0x020c,             # v2=getSharedPreferences(v1,0)
+         0x3072, 107, 0x0a12, 0x010c,              # v1=v2.getString(v1,null)
+         0x0138, 12, 0x0029, 53, 0, 0,             # 未设置到 +188，其余到 +274 校验
+         0x0913, 60, 0x9a34, 4, 0xa982, 0x0328,    # 30 FPS 也使用 60 Hz 面板
+         0x0915, 0x4270, 0x106e, 1418, 8, 0x010c,  # v1=getWindowManager()
+         0x0029, 0xffa2)                            # 回到原始 +12
+    code(232, 0x6432, 15)  # 面板已是期望模式，也要给 EGL 提交一次
+    # nxPerf(fd, description) 的负 fd 原本直接返回。只为本版保留 -1024+目标值，
+    # 让现有 JNI 传递一个整数。普通文件描述符和原版的失败值 -1 仍走原流程。
+    code(262, 0xaad0, 0xfc00, 0x2071, 1443, 0x000a, 0x000e)
+    code(274, 0x1071, 564, 1, 0x0a0a,              # v10=Integer.parseInt(v1)
+         0x0913, 30, 0x9a32, 0xffc9,               # 30 或 60..240 才会提交
+         0x0913, 60, 0x9a34, 0xffb1,
+         0x0913, 240, 0x9a36, 0xffad,
+         0x0029, 0xffbf, *([0] * 20))
+    panel[12:32] = hashlib.sha1(panel[32:]).digest()
+    struct.pack_into("<I", panel, 8, zlib.adler32(panel[12:]))
+
+    # 原库在建 Surface、重建和切帧率时三次解析 ANativeWindow_setFrameRate，
+    # 却从未调用它。复用这三段空间及独占指针槽 0x1e06d0，不动 EGL 上下文管理。
+    # 只改 eglPresentationTimeANDROID 的时间间隔，游戏逻辑计时与动画保持原样。
+    nx = bytearray(lib)
+
+    def arm(start, end, *words):
+        payload = struct.pack(f"<{len(words)}I", *words)
+        if len(payload) > end - start:
+            die("排帧指令超出预留范围")
+        nx[start:end] = payload.ljust(end - start, bytes(1))
+
+    arm(0xb53c4, 0xb53c8, 0x37FDD6A2)  # nxPerf: tbnz w2,#31,0xb0e98
+    arm(0xb0e94, 0xb0ec0,
+        0x1400000B,                              # 重建 Surface 时直接到原 +0xb0ec0
+        0x11100048, 0x7103C11F, 0x54023BC8,      # w8=fd+1024，无符号 >240 直接返回
+        0x34000068, 0x7100791F, 0x54023B63,      # 仅写入 0 或 >=30
+        0x90000989, 0xB906D128, 0x140011D8)      # str w8,[0x1e06d0]，回原 epilogue
+    arm(0xb0f78, 0xb0f7c, 0x17FFFEBA)  # nx_eglSwapBuffers 到 0xb0a60
+    arm(0xb0a5c, 0xb0a8c,
+        0x1400000C,                              # 创建 Surface 时跳过借用区
+        0xB946D349, 0x34000069,                   # w9=[x26+0x6d0]，0 保留原分支
+        0x1E230120, 0x1400014E,                   # s0=float(w9)，回 0xb0fa4
+        0xB4002968, 0x14000142)                   # 原 cbz x8，继续读取游戏 60/30 档
+    # 原缓存初值 60 会漏掉首帧日志。这里为 0 使首帧和目标变化时各记录一次，
+    # 数据段的文件偏移比虚拟地址 0x12b990 少 0x8000。目标值不是实测 FPS。
+    nx[0x123990:0x123994] = bytes(4)
+    nx[0x77af5:0x77af5 + 27] = b"nx: fps target=%d".ljust(27, bytes(1))
+    arm(0xb0fb8, 0xb0fec,
+        0xBD099380, 0x1E380003, 0x52800080,      # 缓存 s0，w3=目标，w0=INFO
+        0x70E3F8A1, 0x30E35962, 0x94015F09,      # __android_log_print，tag=dd
+        0x14000007)                              # 原逻辑清除旧时间戳
+    if hashlib.sha256(panel).hexdigest() != FPS_DEX or hashlib.sha256(nx).hexdigest() != FPS_NX:
+        die("帧率运行时校验失败，请核对 DEX 和 libddnx.so")
+    return bytes(panel), bytes(nx)
+
 
 def merge(start: Path, src: Path, stage: Path):
     """合入运行时，并只在配套运行时存在时标记宽屏可用。"""
@@ -302,8 +390,11 @@ def merge(start: Path, src: Path, stage: Path):
             # 旧签名一旦改了内容就失效，必须全部丢掉重签
             if name.startswith("META-INF/") and low.endswith(SIG_SUFFIX + (".mf",)):
                 continue
+            if name in ("assets/fps-runtime", "assets/wide-runtime"):
+                continue  # 能力标记只能由本次实际合入的运行时产生
             dst.writestr(info_, s.read(name))
             written.add(name)
+        libs = {entry.filename: data for entry, data in runtime}
         for info_, data in runtime:
             if info_.filename in written:
                 if info_.filename == "classes4.dex":
@@ -315,8 +406,19 @@ def merge(start: Path, src: Path, stage: Path):
                     data = wide
                     dst.writestr("assets/wide-runtime", b"aspect-v2")
                     info("已接入 2.2.1 可选宽屏模式")
+                    # RUNTIME 中 classes4.dex 在 libddnx.so 前面。不得向已含同名
+                    # 库的启动器只写 DEX 半边，否则界面会错误地声称能解锁。
+                    pair = frame_runtime(data, libs[NX_LIB]) if NX_LIB not in written else None
+                    if pair is not None:
+                        data, libs[NX_LIB] = pair
+                        dst.writestr("assets/fps-runtime", b"panel-egl-v1")
+                        info("已接入 2.2.1 可选屏幕刷新率和 EGL 排帧")
+                    else:
+                        info("没有配套的原生库，保留原版帧率")
                 else:
                     info("未识别的运行时，保留原版显示方式")
+            elif info_.filename == NX_LIB:
+                data = libs[NX_LIB]
             dst.writestr(info_, data)
             written.add(info_.filename)
     return len(runtime)

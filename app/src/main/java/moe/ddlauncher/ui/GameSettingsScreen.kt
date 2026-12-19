@@ -51,6 +51,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import moe.ddlauncher.AppViewModel
+import moe.ddlauncher.FrameRate
 import moe.ddlauncher.GameFont
 import moe.ddlauncher.GameOptions
 import moe.ddlauncher.WideScreen
@@ -60,10 +61,10 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 常规游戏设置写入 persist.options.json。宽屏和跳过片头由启动器单独处理。
+ * 常规游戏设置写入 persist.options.json。宽屏、目标帧率和跳过片头由启动器单独处理。
  *
  * 控件原则：能用选择就不用打字 —— 语言/字幕/分辨率都是弹窗选，音量是滑块，
- * 开关是 Switch，只有档位型（gamma/帧率）用 −/+ 步进。
+ * 开关是 Switch，只有档位型（如 gamma）用 −/+ 步进。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,6 +86,8 @@ fun GameSettingsScreen(
     // 普通档位仍写入游戏配置。宽屏只在启动时接管绘制层，关闭后沿用用户之前的档位。
     val size = remember(ctx, LocalConfiguration.current) { WideScreen.landscapeSize(ctx) }
     val unavailable = remember(ctx, size) { WideScreen.unavailableReason(ctx, size) }
+    val frameSupport = remember(ctx, LocalConfiguration.current) { FrameRate.support(ctx) }
+    var targetFps by remember(ctx) { mutableStateOf(FrameRate.selected(ctx)) }
     var wide by remember(ctx) { mutableStateOf(WideScreen.enabled(ctx)) }
     val useWide = wide && unavailable == null
     val presets = remember(size) {
@@ -172,6 +175,12 @@ fun GameSettingsScreen(
                 }
             }
             item {
+                FrameRateCard(frameSupport, targetFps, state.options.find { it.key == "framerate" }?.text) {
+                    FrameRate.select(ctx, it)
+                    targetFps = it
+                }
+            }
+            item {
                 IntroSkipCard(
                     state = state,
                     onToggle = onSetIntroSkip,
@@ -211,7 +220,11 @@ fun GameSettingsScreen(
             }
 
             if (state.options.isNotEmpty()) {
-                val visible = state.options.filterNot { useWide && it.kind == GameOptions.Kind.RESOLUTION }
+                // 有配套运行时时只保留一个帧率入口。旧运行时仍可照旧编辑游戏的原始档位。
+                val visible = state.options.filterNot {
+                    (useWide && it.kind == GameOptions.Kind.RESOLUTION) ||
+                        (frameSupport.targets.isNotEmpty() && it.key == "framerate")
+                }
                 visible.groupBy { it.group }.forEach { (group, list) ->
                     item { SectionLabel(group) }
                     item {
@@ -365,6 +378,51 @@ private fun WideScreenCard(enabled: Boolean, unavailable: String?, onToggle: (Bo
                 onCheckedChange = onToggle,
             )
         }
+    }
+}
+
+@Composable
+private fun FrameRateCard(
+    support: FrameRate.Support,
+    selected: Int,
+    stockValue: String?,
+    onChange: (Int) -> Unit,
+) {
+    var picking by remember { mutableStateOf(false) }
+    val stock = stockValue?.toIntOrNull()?.let { if (it == 0) 60 else 30 }
+    val original = if (stock != null && support.targets.isNotEmpty()) "原版（$stock FPS）" else "原版"
+    val active = selected in support.targets
+    val hint = when {
+        support.reason != null -> "${support.reason}，使用原版设置。"
+        selected != 0 && !active -> "当前屏幕不支持 $selected FPS，下次启动使用原版设置。"
+        else -> "下次启动生效。高帧率更耗电，实际帧率受系统刷新率和设备性能限制。"
+    }
+    Card(colors = glassCardColors(), border = glassCardBorder()) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("游戏帧率", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                if (support.targets.isEmpty()) {
+                    Text("原版", style = MaterialTheme.typography.bodyMedium)
+                } else {
+                    PickerButton(if (active) "$selected FPS" else original) { picking = true }
+                }
+            }
+            Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (selected != 0) {
+                TextButton(onClick = { onChange(0) }) { Text("恢复原版帧率") }
+            }
+        }
+    }
+    if (picking) {
+        ChoiceDialog(
+            title = "目标帧率",
+            choices = (listOf(0) + support.targets).map { it.toString() },
+            selected = if (active) selected.toString() else "0",
+            labelOf = { if (it == "0") original else "$it FPS" },
+            extra = null,
+            onPick = { picking = false; onChange(it.toInt()) },
+            onDismiss = { picking = false },
+        )
     }
 }
 
