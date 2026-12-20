@@ -73,10 +73,8 @@ object WideScreen {
         // 不同物理比例可能取整到同一个绘制层。画布宽度也要加入比较，否则点击可能错位。
         // 修改布局算法时应升级版本前缀，让旧数据先还原再计算。#4 没有 PROFILE，也走重算。
         val layer = desired?.let { "${it.layerW}x${it.layerH}" }
-        // v8 已将布局配平到 filelist.csv 的长度，但仍把确认框末尾的 -23 写成了 0。
-        // v9 强制同分辨率的旧安装也走一次“还原再生成”，否则已记录的哈希仍会命中
-        // 快速路径，修改补丁表后旧高亮也不会更新。绘制层协议和补给窗口居中规则不变。
-        val profile = desired?.let { "v9:${it.canvas}:$layer" }
+        // v10 将小镇面板的点击边界随名单右移。已有 v9 安装即使分辨率不变也要重算。
+        val profile = desired?.let { "v10:${it.canvas}:$layer" }
         val same = !p.contains(PENDING) && profile == p.getString(PROFILE, null) &&
             layer == p.getString(ACTIVE, null)
         val known = p.getStringSet(HASHES, null).orEmpty()

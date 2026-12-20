@@ -281,6 +281,12 @@
 @overlay/campaign/town/estate_summary/estate_summary.layout.darkest 74fe511a4f9744ca5f965493f24739ae67e716a790fe18e480f2d236503b87a0 12a81aeab3b20715dc5b7c8360ac8c82b5edcb068b0f03ac9409c493aa469761
 217 1800 right
 
+# 任务地图的点击先受 town_screen_layout.panel_size 裁剪。海湾和极暗地牢的图标
+# 在 2400 画布上已移到 x≈1608，超过原宽 1550。让面板右缘跟随名单左缘移动。
+# 平台优先读取 overlay；romfs 的同一字段原宽为 1600，两份都要加宽差，保留原高度。
+@overlay/campaign/town/town.layout.darkest 59b725c75e880dec8f5bd7813604206c9bf4585e7d08defd22b2adc447741635 -
+678 1550 right
+
 @overlay/fe_flow/fe_flow.layout.darkest 644a823ce8e3e817a8b627f1b20cb2a59895e025e922ef33696c2356673c605d 9e5be07bb8f1ddb5944125db20ff1ceeee42fef8899aa2dd65264c0b3a616202
 886 544.5 center
 921 350 center
@@ -348,6 +354,7 @@
 317 144 townWindow
 354 144 townWindow
 408 754 center
+678 1600 right
 
 @romfs/fe_flow/fe_flow.layout.darkest ef120106c54ea3f5409505a269da3cf0cae7a8a372bcefd618ecf2e693e932f7 1e2574d9c3b8e5dc0d1a2c699f1e008da177810cccd7ade28f1378fd95684850
 911 544.5 center
