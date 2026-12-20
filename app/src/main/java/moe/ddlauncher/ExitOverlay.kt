@@ -48,9 +48,8 @@ class ExitOverlayService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
 
-    /** 返回键弹窗是否已装过（游戏重启后要重装）。 */
-    private var backInstalled = false
-    private var lastGamePid = 0
+    /** 返回键弹窗已成功安装到哪个游戏进程 pid（进程重启后要重装）。 */
+    private var backInstalledPid = 0
     private var missingSince = 0L
 
     private val watch = object : Runnable {
@@ -71,11 +70,15 @@ class ExitOverlayService : Service() {
             val pid = pids.first()
             // 游戏还活着时按 pid 持续抓日志，避免长会话退出后 logcat 缓冲区已经滚掉
             runCatching { CrashLog.Live.start(this@ExitOverlayService, pid) }
-            // 手机返回键 → 弹窗问要不要退出游戏（装在游戏进程里，游戏重启要重装）
-            if (isForeground(pid) && (!backInstalled || pid != lastGamePid)) {
-                lastGamePid = pid
+            // 手机返回键 → 弹窗问要不要退出游戏（装在游戏进程里，游戏重启要重装）。
+            // 只有真正注册成功才记住 pid；Activity 还没建好时继续每 500ms 重试，
+            // 不能一次失败就永远不再尝试。
+            if (isForeground(pid) && backInstalledPid != pid) {
                 runCatching {
-                    if (NxPad.installBackDialog(this@ExitOverlayService)) backInstalled = true
+                    if (NxPad.installBackDialog(this@ExitOverlayService)) {
+                        backInstalledPid = pid
+                        DdLog.i(this@ExitOverlayService, "exit", "back dialog ready pid=$pid")
+                    }
                 }.onFailure { DdLog.e(this@ExitOverlayService, "exit", it) }
             }
             handler.postDelayed(this, 500L)

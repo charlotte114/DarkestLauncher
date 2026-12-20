@@ -35,7 +35,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -340,7 +339,7 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Switch(
+                        CompactSwitch(
                             checked = wattOn,
                             onCheckedChange = {
                                 wattOn = it
@@ -773,7 +772,7 @@ private fun GamePadSettings() {
         ) {
             Text("虚拟手柄", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.weight(1f))
-            Switch(
+            CompactSwitch(
                 checked = on,
                 onCheckedChange = {
                     on = it
@@ -830,6 +829,6 @@ private fun GamePadGroupRow(
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyMedium)
         }
-        Switch(checked = checked, onCheckedChange = onChange)
+        CompactSwitch(checked = checked, onCheckedChange = onChange)
     }
 }

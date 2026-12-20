@@ -81,14 +81,6 @@ class MainActivity : ComponentActivity() {
                     if (showSettings) vm.settingsInit()
                 }
 
-                if (state.showCrash) {
-                    moe.ddlauncher.ui.LogDialog(
-                        state = state, initialTab = LogSource.Crash,
-                        onDisableSuspects = vm::disableSuspectMods,
-                        onRestoreSuspects = vm::restoreSuspectMods,
-                        onDismiss = vm::dismissCrash,
-                    )
-                }
                 val screen = when {
                     showGameSettings -> Screen.GameSettings
                     showSettings -> Screen.Settings

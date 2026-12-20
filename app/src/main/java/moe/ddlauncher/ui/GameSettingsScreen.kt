@@ -31,7 +31,6 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -372,7 +371,7 @@ private fun WideScreenCard(enabled: Boolean, unavailable: String?, onToggle: (Bo
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Switch(
+            CompactSwitch(
                 checked = enabled,
                 enabled = unavailable == null,
                 onCheckedChange = onToggle,
@@ -408,9 +407,6 @@ private fun FrameRateCard(
                 }
             }
             Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (selected != 0) {
-                TextButton(onClick = { onChange(0) }) { Text("恢复原版帧率") }
-            }
         }
     }
     if (picking) {
@@ -448,7 +444,7 @@ private fun IntroSkipCard(
                 }
             }
             Spacer(Modifier.width(12.dp))
-            Switch(
+            CompactSwitch(
                 checked = state.introSkipEnabled,
                 enabled = state.introSkipAvailable && !state.saving,
                 onCheckedChange = onToggle,
@@ -522,7 +518,7 @@ private fun OptionRow(
             }
 
             when (opt.kind) {
-                GameOptions.Kind.TOGGLE -> Switch(
+                GameOptions.Kind.TOGGLE -> CompactSwitch(
                     checked = value.trim() == "1",
                     onCheckedChange = { onChange(if (it) "1" else "0") },
                 )

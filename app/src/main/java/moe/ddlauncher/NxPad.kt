@@ -11,6 +11,8 @@ import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
 import java.lang.reflect.Method
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * 在游戏进程（`:nx`）里给引擎喂手柄按键。
@@ -123,9 +125,10 @@ object NxPad {
      */
     fun installBackDialog(ctx: Context): Boolean {
         if (gamePids(ctx).isEmpty()) return false
-        return runCatching {
-            ctx.contentResolver.call(URI, "backDialog", null, null) != null
-        }.onFailure { DdLog.e(ctx, "nxpad", it) }.getOrDefault(false)
+        val result = runCatching {
+            ctx.contentResolver.call(URI, "backDialog", null, null)
+        }.onFailure { DdLog.e(ctx, "nxpad", it) }.getOrNull() ?: return false
+        return result.getBoolean("installed", false)
     }
 
     private fun call(ctx: Context, method: String, buttons: Long): Boolean {
@@ -154,20 +157,36 @@ class NxPadProvider : ContentProvider() {
         val ctx = context ?: return true
         // startActivity 返回只表示系统接收了请求。进程创建、加载运行库也会花时间，
         // 在游戏 Activity 进入 onStart 时再记一次，同一开机周期的单调时钟可跨进程比较。
+        //
+        // 同时持续监听 Activity 生命周期：NxActivity.onCreate 里游戏会先注册一个
+        // PRIORITY_DEFAULT 的返回键回调，我们必须在它之后用 PRIORITY_OVERLAY 注册，
+        // 才能保证按返回键先弹「退出游戏？」。Activity 重建时也要重装，所以不能
+        // 像以前那样在第一次 onStart 后就把生命周期回调注销掉。
         val app = ctx.applicationContext as? android.app.Application
         app?.registerActivityLifecycleCallbacks(object : android.app.Application.ActivityLifecycleCallbacks {
             override fun onActivityStarted(a: android.app.Activity) {
                 if (a.javaClass.name != Game.LAUNCH_ACTIVITY) return
-                app.unregisterActivityLifecycleCallbacks(this)
-                val start = a.intent.getLongExtra("moe.ddlauncher.START_MS", -1L)
-                val now = android.os.SystemClock.elapsedRealtime()
-                if (start in 1..now) DdLog.i(ctx, "launch", "点击至 NxActivity.onStart ${now - start}ms")
+                if (!launchStartLogged) {
+                    launchStartLogged = true
+                    val start = a.intent.getLongExtra("moe.ddlauncher.START_MS", -1L)
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (start in 1..now) DdLog.i(ctx, "launch", "点击至 NxActivity.onStart ${now - start}ms")
+                }
+                // onCreate 已经执行完，此时注册能稳定盖住游戏自己的返回键回调。
+                ensureBackDialog(a)
+            }
+            override fun onActivityResumed(a: android.app.Activity) {
+                if (a.javaClass.name == Game.LAUNCH_ACTIVITY) ensureBackDialog(a)
+            }
+            override fun onActivityDestroyed(a: android.app.Activity) {
+                if (backActivity === a) {
+                    clearBackDialog(a)
+                    exitDialogShowing = false
+                }
             }
             override fun onActivityCreated(a: android.app.Activity, state: android.os.Bundle?) = Unit
-            override fun onActivityResumed(a: android.app.Activity) = Unit
             override fun onActivityPaused(a: android.app.Activity) = Unit
             override fun onActivityStopped(a: android.app.Activity) = Unit
-            override fun onActivityDestroyed(a: android.app.Activity) = Unit
             override fun onActivitySaveInstanceState(a: android.app.Activity, state: android.os.Bundle) = Unit
         })
         lastCfg = GamePadOverlay.config(ctx)
@@ -235,12 +254,23 @@ class NxPadProvider : ContentProvider() {
                     postMain { detachPad() }
                 }
                 "rect" -> return Bundle().apply { putIntArray("r", gameRect()) }
-                "backDialog" -> installBackDialog()
+                "backDialog" -> {
+                    // 必须把真实结果返回给启动器服务：Activity 还没建好时返回 false，
+                    // 服务才会继续重试；不能走进下面的 ok=1，把失败当成功。
+                    val installed = installBackDialog()
+                    return Bundle().apply {
+                        putBoolean("installed", installed)
+                        putString("ok", if (installed) "1" else "0")
+                    }
+                }
             }
             Bundle().apply { putString("ok", "1") }
         } catch (t: Throwable) {
             context?.let { DdLog.e(it, "nxpad", t) }
-            Bundle().apply { putString("err", "${t.javaClass.simpleName}: ${t.message}") }
+            Bundle().apply {
+                putString("err", "${t.javaClass.simpleName}: ${t.message}")
+                putBoolean("installed", false)
+            }
         }
     }
 
@@ -344,6 +374,16 @@ class NxPadProvider : ContentProvider() {
     /** 我们注册的返回键回调（退出时要撤掉）。 */
     private var backCallback: android.window.OnBackInvokedCallback? = null
 
+    /** 返回键回调对应的 Activity（Activity 重建后要换新回调）。 */
+    private var backActivity: android.app.Activity? = null
+
+    private var backNotReadyLogged = false
+    private var backUnsupportedLogged = false
+    private var launchStartLogged = false
+
+    /** 游戏内「立即备份」是否在进行，防止连点重复打包。 */
+    private val saveBackupRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** 上次的摇杆轴值（虚拟方向键也会用）。 */
     private var lastLx = 0f
     private var lastLy = 0f
@@ -391,37 +431,95 @@ class NxPadProvider : ContentProvider() {
     /**
      * 把手机返回键改成「弹窗问要不要退出游戏」。
      *
-     * 在 :nx 进程里做：游戏自己注册了 OnBackInvokedCallback（走 nxBack()），
-     * 我们用优先级更高的回调把它顶掉，按返回键先弹窗。
+     * 在 :nx 进程里做：游戏自己在 NxActivity.onCreate 里注册了一个
+     * PRIORITY_DEFAULT 的 OnBackInvokedCallback（直接走 nxBack()）。
+     * 同优先级下后注册的优先，而 ExitOverlayService 的调用时机不确定，
+     * 所以不能只靠「比它晚注册」；这里固定用 PRIORITY_OVERLAY 注册，
+     * 无论先后都排到游戏回调前面。
+     *
      * 选「退出」→ 调游戏自己的 nxBack()（它会走游戏内的退出流程）；
      * 选「取消」→ 什么都不做。
      *
      * NxActivity 有个 private static self 字段指向当前 Activity，反射拿得到。
      */
-    private fun installBackDialog() {
-        val ctx = context ?: return
-        val act = currentNxActivity()
-        if (act == null) {
-            DdLog.i(ctx, "nxpad", "back dialog: activity not ready")
-            return
-        }
-        runCatching {
-            if (Build.VERSION.SDK_INT >= 33) {
-                // 已经装过就不用重复注册（会叠出好几个弹窗）
-                if (backCallback != null) return@runCatching
-                val dispatcher = act.onBackInvokedDispatcher
-                val cb = android.window.OnBackInvokedCallback { showExitDialog(act) }
-                backCallback = cb
-                dispatcher.registerOnBackInvokedCallback(
-                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                    cb,
-                )
-                DdLog.i(ctx, "nxpad", "back dialog installed")
-            } else {
-                // Android 13 以下的返回键在 Activity.onBackPressed 里，改不了，只能靠设置页的「结束游戏」
-                DdLog.i(ctx, "nxpad", "back dialog needs API 33+")
+    private fun installBackDialog(): Boolean {
+        val ctx = context ?: return false
+        if (Build.VERSION.SDK_INT < 33) {
+            if (!backUnsupportedLogged) {
+                backUnsupportedLogged = true
+                DdLog.i(ctx, "nxpad", "back dialog needs API 33+ (sdk=${Build.VERSION.SDK_INT})")
             }
-        }.onFailure { DdLog.e(ctx, "nxpad", it) }
+            return false
+        }
+        fun attempt(): Boolean {
+            val act = currentNxActivity()
+            if (act == null) {
+                if (!backNotReadyLogged) {
+                    backNotReadyLogged = true
+                    DdLog.i(ctx, "nxpad", "back dialog: activity not ready")
+                }
+                return false
+            }
+            backNotReadyLogged = false
+            return ensureBackDialog(act)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) return attempt()
+        // ContentProvider.call 跑在 Binder 线程；返回键回调的注册和游戏自己的
+        // 注册都在主线程，必须切到主线程串行做，避免并发改同一个 dispatcher。
+        val latch = CountDownLatch(1)
+        var ok = false
+        if (!mainHandler.post {
+                ok = runCatching { attempt() }
+                    .onFailure { DdLog.e(ctx, "nxpad", it) }
+                    .getOrDefault(false)
+                latch.countDown()
+            }
+        ) return false
+        return try {
+            if (latch.await(1200L, TimeUnit.MILLISECONDS)) ok else false
+        } catch (t: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    /** 在主线程给指定 NxActivity 装上高优先级返回键拦截。 */
+    private fun ensureBackDialog(act: android.app.Activity): Boolean {
+        val ctx = context ?: return false
+        if (act.javaClass.name != Game.LAUNCH_ACTIVITY) return false
+        if (Build.VERSION.SDK_INT < 33) return false
+        return runCatching {
+            val fresh = backActivity !== act || backCallback == null
+            if (fresh) {
+                clearBackDialog()
+                backCallback = android.window.OnBackInvokedCallback { showExitDialog(act) }
+                backActivity = act
+                exitDialogShowing = false
+            }
+            val cb = backCallback ?: return false
+            // 同一个回调重复注册会被系统移到栈顶；onResume 时重注册一次也能
+            // 修复窗口重建/回调被清空的情况。
+            act.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY,
+                cb,
+            )
+            if (fresh) DdLog.i(ctx, "nxpad", "back dialog installed priority=overlay")
+            true
+        }.onFailure {
+            backCallback = null
+            backActivity = null
+            DdLog.e(ctx, "nxpad", it)
+        }.getOrDefault(false)
+    }
+
+    /** 撤掉当前返回键回调；Activity 销毁或确认退出时调用。 */
+    private fun clearBackDialog(act: android.app.Activity? = backActivity) {
+        val cb = backCallback
+        backCallback = null
+        backActivity = null
+        if (act != null && cb != null && Build.VERSION.SDK_INT >= 33) {
+            runCatching { act.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb) }
+        }
     }
 
     /** 弹「退出游戏？」对话框。 */
@@ -432,7 +530,11 @@ class NxPadProvider : ContentProvider() {
                 exitDialogShowing = true
                 val dlg = android.app.AlertDialog.Builder(act)
                     .setTitle("退出游戏？")
-                    .setMessage("退出后回到启动器，存档已自动备份。")
+                    .setMessage("「立即备份」把当前存档存一份到 内部存储/Documents/DarkestSaves；「退出」结束游戏并回到启动器。")
+                    .setNeutralButton("立即备份") { _, _ ->
+                        exitDialogShowing = false
+                        backupSaveFromDialog(act)
+                    }
                     .setPositiveButton("退出") { _, _ ->
                         exitDialogShowing = false
                         doExit(act)
@@ -448,6 +550,51 @@ class NxPadProvider : ContentProvider() {
             exitDialogShowing = false
             DdLog.e(context ?: act, "nxpad", it)
         }
+    }
+
+    /**
+     * 游戏内点「立即备份」：在 :nx 进程里直接打一份手动存档快照，不退出游戏。
+     * 压缩是 IO，放到后台线程做，完成后回主线程弹结果框。
+     */
+    private fun backupSaveFromDialog(act: android.app.Activity) {
+        val ctx = act.applicationContext
+        if (!saveBackupRunning.compareAndSet(false, true)) {
+            showInGameMessage(act, "存档备份", "正在备份，请稍候…")
+            return
+        }
+        Thread({
+            val result = runCatching { SaveRepo.create("manual") }
+            val title = if (result.isSuccess) "已备份当前存档" else "备份失败"
+            val message = result.fold(
+                onSuccess = { s ->
+                    DdLog.i(ctx, "save", "in-game backup ok ${s.file.name} ${s.sizeBytes}")
+                    "${s.file.name}\n${SaveRepo.sizeText(s.sizeBytes)} · 内部存储/Documents/DarkestSaves"
+                },
+                onFailure = { e ->
+                    DdLog.e(ctx, "save", e)
+                    FailText.of(e)
+                },
+            )
+            saveBackupRunning.set(false)
+            mainHandler.post {
+                if (act.isFinishing || act.isDestroyed) return@post
+                showInGameMessage(act, title, message)
+            }
+        }, "nx-save-backup").start()
+    }
+
+    /** 游戏进程里弹一个只有「好的」的提示框。 */
+    private fun showInGameMessage(act: android.app.Activity, title: String, message: String) {
+        runCatching {
+            act.runOnUiThread {
+                if (act.isFinishing || act.isDestroyed) return@runOnUiThread
+                android.app.AlertDialog.Builder(act)
+                    .setTitle(title)
+                    .setMessage(message)
+                    .setPositiveButton("好的", null)
+                    .show()
+            }
+        }.onFailure { DdLog.e(context ?: act, "nxpad", it) }
     }
 
     /**
@@ -474,13 +621,7 @@ class NxPadProvider : ContentProvider() {
         }.onFailure { DdLog.e(ctx, "nxpad", it) }
 
         // 2) 把返回键回调撤掉，避免 finish 时再弹一次
-        runCatching {
-            val cb = backCallback
-            if (Build.VERSION.SDK_INT >= 33 && cb != null) {
-                act.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
-                backCallback = null
-            }
-        }
+        clearBackDialog(act)
 
         // 3) 标记正常退出，避免下次启动被当成「上次崩溃」
         runCatching { moe.ddlauncher.CrashLog.markCleanExit(ctx) }

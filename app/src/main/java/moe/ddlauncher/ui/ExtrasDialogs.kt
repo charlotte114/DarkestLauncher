@@ -85,49 +85,55 @@ fun SaveDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Spacer(Modifier.height(10.dp))
-                Button(
-                    onClick = onBackup,
-                    enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    if (busy) {
-                        CircularProgressIndicator(Modifier.height(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Text("立即备份当前存档")
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(
+                        onClick = onBackup,
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(Modifier.height(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("立即备份", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onImportSave,
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("导入 zip", style = MaterialTheme.typography.labelMedium)
                     }
                 }
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = onImportSave,
-                    enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("从 zip 导入存档")
-                }
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
                         onClick = { snapshots.firstOrNull()?.let { onExportDefault(it.id) } },
                         enabled = !busy && snapshots.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                         modifier = Modifier.weight(1f),
-                    ) { Text("导出最新备份", style = MaterialTheme.typography.labelMedium) }
+                    ) { Text("导出最新", style = MaterialTheme.typography.labelSmall) }
                     OutlinedButton(
                         onClick = { snapshots.firstOrNull()?.let { onExport(it.id) } },
                         enabled = !busy && snapshots.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                         modifier = Modifier.weight(1f),
-                    ) { Text("选文件夹导出", style = MaterialTheme.typography.labelMedium) }
-                }
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = { pendingWipe = true },
-                    enabled = !busy && snapshots.size >= 2,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        "一键清空备份历史",
-                        color = dangerColor(),
-                    )
+                    ) { Text("导出到…", style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(
+                        onClick = { pendingWipe = true },
+                        enabled = !busy && snapshots.size >= 2,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            "清空历史",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = dangerColor(),
+                        )
+                    }
                 }
                 if (!exportNote.isNullOrBlank()) {
                     Spacer(Modifier.height(6.dp))
@@ -137,7 +143,7 @@ fun SaveDialog(
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(8.dp))
                 if (snapshots.isEmpty()) {
                     Text(
                         if (Game.saveDir().isDirectory) "还没有备份"
@@ -146,38 +152,35 @@ fun SaveDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
+                    val manual = snapshots.filter { it.reason == "manual" }
+                    val auto = snapshots.filter { it.reason != "manual" }
                     LazyColumn(Modifier.heightIn(max = 300.dp)) {
-                        items(snapshots, key = { it.id }) { s ->
-                            Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(s.timeText, style = MaterialTheme.typography.bodyMedium)
-                                        Text(
-                                            "${s.reasonText} · ${SaveRepo.sizeText(s.sizeBytes)}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    TextButton(
-                                        onClick = { onExport(s.id) },
-                                        enabled = !busy,
-                                        contentPadding = PaddingValues(horizontal = 4.dp),
-                                    ) { Text("导出", style = MaterialTheme.typography.labelSmall) }
-                                    TextButton(
-                                        onClick = { pendingRestore = s },
-                                        enabled = !busy,
-                                        contentPadding = PaddingValues(horizontal = 4.dp),
-                                    ) { Text("还原", style = MaterialTheme.typography.labelSmall) }
-                                    TextButton(
-                                        onClick = { onDelete(s.id) },
-                                        enabled = !busy,
-                                        contentPadding = PaddingValues(horizontal = 4.dp),
-                                    ) {
-                                        Text("删除", style = MaterialTheme.typography.labelSmall,
-                                            color = dangerColor())
-                                    }
-                                }
-                                HorizontalDivider()
+                        item(key = "section-manual") { SaveSectionHeader("手动备份", manual.size) }
+                        if (manual.isEmpty()) {
+                            item(key = "empty-manual") { SaveSectionEmpty("还没有手动备份") }
+                        } else {
+                            items(manual, key = { it.id }) { s ->
+                                SaveSnapshotRow(
+                                    s = s,
+                                    busy = busy,
+                                    onExport = onExport,
+                                    onRestore = { pendingRestore = it },
+                                    onDelete = onDelete,
+                                )
+                            }
+                        }
+                        item(key = "section-auto") { SaveSectionHeader("自动备份", auto.size) }
+                        if (auto.isEmpty()) {
+                            item(key = "empty-auto") { SaveSectionEmpty("还没有自动备份") }
+                        } else {
+                            items(auto, key = { it.id }) { s ->
+                                SaveSnapshotRow(
+                                    s = s,
+                                    busy = busy,
+                                    onExport = onExport,
+                                    onRestore = { pendingRestore = it },
+                                    onDelete = onDelete,
+                                )
                             }
                         }
                     }
@@ -227,6 +230,72 @@ fun SaveDialog(
                 TextButton(onClick = { pendingWipe = false }) { Text("取消") }
             },
         )
+    }
+}
+
+@Composable
+private fun SaveSectionHeader(title: String, count: Int) {
+    Row(
+        Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(title, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+        Text(
+            "$count 份",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun SaveSectionEmpty(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(vertical = 4.dp),
+    )
+}
+
+@Composable
+private fun SaveSnapshotRow(
+    s: SaveRepo.Snapshot,
+    busy: Boolean,
+    onExport: (String) -> Unit,
+    onRestore: (SaveRepo.Snapshot) -> Unit,
+    onDelete: (String) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(s.timeText, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "${s.reasonText} · ${SaveRepo.sizeText(s.sizeBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            TextButton(
+                onClick = { onExport(s.id) },
+                enabled = !busy,
+                contentPadding = PaddingValues(horizontal = 4.dp),
+            ) { Text("导出", style = MaterialTheme.typography.labelSmall) }
+            TextButton(
+                onClick = { onRestore(s) },
+                enabled = !busy,
+                contentPadding = PaddingValues(horizontal = 4.dp),
+            ) { Text("还原", style = MaterialTheme.typography.labelSmall) }
+            TextButton(
+                onClick = { onDelete(s.id) },
+                enabled = !busy,
+                contentPadding = PaddingValues(horizontal = 4.dp),
+            ) {
+                Text("删除", style = MaterialTheme.typography.labelSmall, color = dangerColor())
+            }
+        }
+        HorizontalDivider()
     }
 }
 

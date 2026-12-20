@@ -26,7 +26,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val LAUNCHER_VERSION = "1.6"
+        const val LAUNCHER_VERSION = "1.7"
 
         /** 用户点过「忽略这个版本」的那个版本号 */
         private const val KEY_SKIP_UPDATE = "skip_update_version"
@@ -79,7 +79,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         /** 清理下载缓存的结果，显示在设置页那张卡里 */
         val cacheNote: String? = null,
         val cacheBusy: Boolean = false,
-        val showCrash: Boolean = false,
         /** 自定义分组：组列表 + 归属 + 组内顺序 + 下载目标组 */
         val groups: ModGroups.Snapshot = ModGroups.Snapshot(),
         /** mod 详情里改分组后，重新按组排好的段落（给 UI 直接用）；按当前存档位排 */
@@ -1152,7 +1151,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * 游戏退出、启动器回到前台时调用。若上次启动没有正常结束且系统日志里有崩溃标记，
-     * 自动生成报告并放进日志面板；普通返回桌面/划掉进程不会误报。
+     * 自动生成报告并只写进日志；普通返回桌面/划掉进程不会误报。
+     * 不自动弹窗，想看时走 设置 → 运行日志 → 崩溃诊断。
      */
     private var crashCheckJob: kotlinx.coroutines.Job? = null
 
@@ -1166,7 +1166,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 result = withContext(Dispatchers.IO) { CrashLog.checkPending(ctx) }
             }
             if (result.hasCrash && result.report != null) {
-                _state.update { it.copy(showCrash = true) }
+                // 只记日志，不自动弹出运行日志窗口
                 note(
                     "检测到游戏异常退出，已生成崩溃诊断；" +
                         "设置 → 运行日志 → 崩溃诊断可查看",
@@ -1175,8 +1175,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
-
-    fun dismissCrash() = _state.update { it.copy(showCrash = false) }
 
     /**
      * 崩溃排查模式：把「本次新增 / 版本变化」的 MOD 一次性关掉，并记下名单，

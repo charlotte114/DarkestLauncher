@@ -88,7 +88,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -1279,7 +1278,7 @@ private fun SummaryRow(
                 color = muted,
             )
             Spacer(Modifier.width(2.dp))
-            Switch(checked = allOn, onCheckedChange = onToggleAll)
+            CompactSwitch(checked = allOn, onCheckedChange = onToggleAll)
         }
         Spacer(Modifier.height(4.dp))
         // 第二行：统计 + 多选 / 强制同步
@@ -1603,7 +1602,7 @@ private fun ModRow(
                 )
             }
             if (!selectionMode) {
-                Switch(checked = mod.enabled, onCheckedChange = onToggle)
+                CompactSwitch(checked = mod.enabled, onCheckedChange = onToggle)
             }
         }
     }
@@ -1716,7 +1715,7 @@ private fun ModSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Switch(checked = mod.enabled, onCheckedChange = onToggle)
+                CompactSwitch(checked = mod.enabled, onCheckedChange = onToggle)
             }
 
             Spacer(Modifier.height(10.dp))
