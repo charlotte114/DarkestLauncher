@@ -84,8 +84,8 @@ object GameOptions {
             ),
         ),
         "subtitles" to Meta(
-            "字幕", "语言", Kind.TEXT, choices = listOf("low", "high"),
-            choiceLabels = mapOf("low" to "低（只显示关键）", "high" to "高（全部）"),
+            "字幕", "语言", Kind.TEXT, choices = listOf("off", "low", "high"),
+            choiceLabels = mapOf("off" to "关闭", "low" to "屏幕下方", "high" to "屏幕上方"),
         ),
 
         "tutorial" to Meta("新手提示", "玩法", Kind.TOGGLE, "1 = 显示"),
