@@ -239,6 +239,11 @@
 # 两侧装饰的入口，见 0x8F161C。
 0xD6734C bb1ee797 b428ee97
 0xD674F8 501ee797 4b28ee97
+# 地牢相机 +0x7F4/+0x7F8 是场景的逻辑宽高。原版按宽度 × 3/8 算高，2400 宽时
+# 会把 720 算成 900，英雄的点击区向下盖住技能、换位和跳过。画布高固定 1080，
+# 场景到 panel_top=720 为止。用 MOV W8,#720 替换最后的右移，保留后面的 UCVTF
+# 和写回；不改 +0x7EC/+0x7F0 的离屏绘制尺寸，也不缩放底栏触点。
+0xD8A06C 08fd65d3 085a8052
 0xD8A4E0 0218221e 783eed97
 # 角色详情与其他界面共用入口。只有城镇和出征地图传入的局部 x 为 -60 时，
 # 才在加共享 UI 原点前补上角色窗口的位移。保留原 y 和其他界面的自定义原点。
@@ -280,6 +285,12 @@
 
 @overlay/campaign/town/estate_summary/estate_summary.layout.darkest 74fe511a4f9744ca5f965493f24739ae67e716a790fe18e480f2d236503b87a0 12a81aeab3b20715dc5b7c8360ac8c82b5edcb068b0f03ac9409c493aa469761
 217 1800 right
+
+# 任务地图的点击先受 town_screen_layout.panel_size 裁剪。海湾和极暗地牢的图标
+# 在 2400 画布上已移到 x≈1608，超过原宽 1550。让面板右缘跟随名单左缘移动。
+# 平台优先读取 overlay；romfs 的同一字段原宽为 1600，两份都要加宽差，保留原高度。
+@overlay/campaign/town/town.layout.darkest 59b725c75e880dec8f5bd7813604206c9bf4585e7d08defd22b2adc447741635 -
+678 1550 right
 
 @overlay/fe_flow/fe_flow.layout.darkest 644a823ce8e3e817a8b627f1b20cb2a59895e025e922ef33696c2356673c605d 9e5be07bb8f1ddb5944125db20ff1ceeee42fef8899aa2dd65264c0b3a616202
 886 544.5 center
@@ -348,6 +359,7 @@
 317 144 townWindow
 354 144 townWindow
 408 754 center
+678 1600 right
 
 @romfs/fe_flow/fe_flow.layout.darkest ef120106c54ea3f5409505a269da3cf0cae7a8a372bcefd618ecf2e693e932f7 1e2574d9c3b8e5dc0d1a2c699f1e008da177810cccd7ade28f1378fd95684850
 911 544.5 center

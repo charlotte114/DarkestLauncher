@@ -84,7 +84,7 @@ final class WidePatch {
         // 1201.5 后，文件由 449 变为 452 字节，末尾 selected_overlay_offset 的 -23
         // 就读不到了。文字和热区仍对齐，只有高亮下移。不能靠挪文字或改触控来补偿。
         //
-        // 只使用已校验的 21 份原版布局中可逆的空白。20 份统一用 CRLF，改一处为 LF
+        // 只使用已校验的原版布局中可逆的空白。除下面的特例外均用 CRLF，改一处为 LF
         // 可省一字节。唯一的 LF 文件有 19 行以四个空格加点开头，没有三空格加点的行，
         // 因此可以把部分四空格缩成三个。用单字节映射，其他字节（包括非 ASCII）原样保留。
         private boolean usesLfOnly() {
@@ -187,8 +187,8 @@ final class WidePatch {
                 }
             }
         }
-        // 1 个引擎和 21 个布局是一套。术语表有独立坐标，不能只移动建筑窗口。
-        if (files.size() != 22) throw new IOException("宽屏补丁不完整");
+        // 1 个引擎和 22 个布局是一套，包括平台优先读取的 overlay 小镇面板。
+        if (files.size() != 23) throw new IOException("宽屏补丁不完整");
         List<Path> staged = new ArrayList<>();
         List<Path> destinations = new ArrayList<>();
         Set<String> current = new HashSet<>();
