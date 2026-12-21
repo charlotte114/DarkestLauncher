@@ -13,7 +13,7 @@ import java.io.File
  *  - libddastc.so 也在 APK 的 lib/ 里，Textures.astcEncode/Decode 这些 native 桥随用随绑。
  * 所以这里用反射调 `NxMods.prepare(Context, modsRoot, modDir)` —— 和游戏启动时
  * `NxMods.prepareAll()` 对每个 mod 调的是**同一个方法**：`.port-switch` 指纹、modfiles.txt /
- * filelist.csv、字体合并（NxFonts）、布局合并（LayoutMerge）、iOS 贴图解包、ASTC 编码，
+ * filelist.csv、字体合并（NxFonts）、布局合并（LayoutMerge）、iOS 贴图解包。普通 PC PNG 的 ASTC 编码不在这条路径里，
  * 行为与游戏自己转完全一致（包括指纹格式），游戏启动时看到指纹存在就跳过。
  *
  * 逐 mod 粒度（而不是调 prepareAll 整批跑）是刻意的：

@@ -283,6 +283,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 手动点设置里的「检查更新」走 prompt = false，只更新设置页那一块状态。
      */
     fun checkLauncherUpdate(prompt: Boolean) {
+        if (Game.textureTest) {
+            if (!prompt) note("贴图测试版不安装正式版更新")
+            return
+        }
         if (_state.value.launcherUpdate.busy) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
@@ -1074,7 +1078,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             r.onSuccess { s ->
                 DdLog.i(ctx, "modsbackup", "ok ${s.id} ${SaveRepo.sizeText(s.sizeBytes)}")
                 loadModsSnapshots()
-                note("mods 已备份（${SaveRepo.sizeText(s.sizeBytes)}），存在 Documents/DarkestMods")
+                note("mods 已备份（${SaveRepo.sizeText(s.sizeBytes)}），存在 Documents/${Game.modBackups}")
             }.onFailure {
                 DdLog.e(ctx, "modsbackup", it)
                 note("备份失败：${it.message ?: it.javaClass.simpleName}")
@@ -2882,13 +2886,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             stage("旧进程")
             // :nx 会缓存绘制层尺寸，也会持续读取布局。等它退出后再切换，避免一帧里
             // 同时使用旧投影和新坐标。这里的异常要交给 launch()，不能忽略后继续开游戏。
-            WideScreen.prepare(ctx) { gamePids().isEmpty() }
+            if (!Game.textureTest) WideScreen.prepare(ctx) { gamePids().isEmpty() }
             // 必须在旧 :nx 退出后、创建新进程前发布，避免跨进程复用旧的偏好缓存。
             FrameRate.logSelection(ctx)
             runCatching { IntroSkip.applySavedPreference(ctx) }
                 .onFailure { DdLog.e(ctx, "introskip", it) }
                 .getOrThrow()?.let { error(it) }
-            stage("宽屏和片头")
+            stage("画面和片头")
             val enabled = current.enabled
             if (enabled.isNotEmpty() && ModPreconvert.available()) {
                 val initialStamps = current.analysis.stamps
@@ -2910,6 +2914,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             stage("转换")
+            val textureMirror = if (Game.textureTest) {
+                check(gamePids().isEmpty()) { "上一局游戏仍在退出，请稍后重试。" }
+                TextureLab.prepare(ctx, current.enabled, current.analysis) { text ->
+                    _state.update { it.copy(busy = text) }
+                }.also { stage("贴图") }
+            } else false
             val ordered = current.ordered
             val dataOverrides = current.analysis.dataOverrides
             val sync = if (ordered.isEmpty()) null else ModOrderSync.sync(ordered, slot)
@@ -2921,7 +2931,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             crashCheckJob?.join()
             CrashLog.begin(ctx, ordered, dataOverrides)
             stage("会话")
-            LaunchPrep(ordered, slot, sync)
+            LaunchPrep(ordered, slot, sync, textureMirror)
         } ?: return
         if (prep.sync != null) {
             // 没建档就记下这份顺序，等这次进游戏建完档、回到启动器时自动补写
@@ -2939,6 +2949,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val intent = Intent().apply {
             component = ComponentName(ctx.packageName, Game.LAUNCH_ACTIVITY)
             putExtra("moe.ddlauncher.START_MS", started)
+            if (prep.textureMirror) putExtra(TextureLab.EXTRA, true)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         ctx.startActivity(intent)
@@ -2967,5 +2978,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val ordered: List<ModInfo>,
         val slot: Int,
         val sync: ModOrderSync.Result?,
+        val textureMirror: Boolean,
     )
 }

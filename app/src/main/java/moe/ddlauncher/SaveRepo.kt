@@ -55,7 +55,7 @@ object SaveRepo {
     fun saveDir(): File = Game.saveDir()
 
     fun snapDir(): File =
-        File(Environment.getExternalStorageDirectory(), "Documents/DarkestSaves")
+        File(Environment.getExternalStorageDirectory(), "Documents/${Game.saveBackups}")
 
     fun hasSaves(): Boolean {
         val d = saveDir()
@@ -117,7 +117,7 @@ object SaveRepo {
         val name = snapshot.file.name
 
         if (treeUri == null) {
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DarkestSaves")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), Game.saveBackups)
             if (!dir.exists() && !dir.mkdirs()) throw IllegalStateException("建不了导出目录：${dir.absolutePath}")
             val target = File(dir, name)
             snapshot.file.copyTo(target, overwrite = true)
@@ -226,7 +226,7 @@ object SaveRepo {
         val maxDepth = segs.minOf { it.size } - 1
         val allowed = setOf(
             "save", "nx", "files", "android", "data",
-            "com.darkestdungeon", "com.darkestdungeon.launcher", "darkestdungeon",
+            "com.darkestdungeon", "com.darkestdungeon.launcher", Game.PKG, "darkestdungeon",
         )
         var depth = 0
         var prefix = ""

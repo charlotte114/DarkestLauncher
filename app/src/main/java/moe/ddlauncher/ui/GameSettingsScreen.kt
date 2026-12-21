@@ -51,8 +51,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.FrameRate
+import moe.ddlauncher.Game
 import moe.ddlauncher.GameFont
 import moe.ddlauncher.GameOptions
+import moe.ddlauncher.TextureLab
 import moe.ddlauncher.WideScreen
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -84,10 +86,10 @@ fun GameSettingsScreen(
 
     // 普通档位仍写入游戏配置。宽屏只在启动时接管绘制层，关闭后沿用用户之前的档位。
     val size = remember(ctx, LocalConfiguration.current) { WideScreen.landscapeSize(ctx) }
-    val unavailable = remember(ctx, size) { WideScreen.unavailableReason(ctx, size) }
+    val unavailable = remember(ctx, size) { if (Game.textureTest) null else WideScreen.unavailableReason(ctx, size) }
     val frameSupport = remember(ctx, LocalConfiguration.current) { FrameRate.support(ctx) }
     var targetFps by remember(ctx) { mutableStateOf(FrameRate.selected(ctx)) }
-    var wide by remember(ctx) { mutableStateOf(WideScreen.enabled(ctx)) }
+    var wide by remember(ctx) { mutableStateOf(!Game.textureTest && WideScreen.enabled(ctx)) }
     val useWide = wide && unavailable == null
     val presets = remember(size) {
         val base = listOf("1920x1080", "2560x1440", "1600x900", "1280x720", "1024x576")
@@ -168,7 +170,7 @@ fun GameSettingsScreen(
         ) {
             item { InfoCard(state, onReload, onDump, onRestoreLatest, onShowRaw = { showRaw = true }) }
             item {
-                WideScreenCard(useWide, unavailable) {
+                if (Game.textureTest) TextureLabCard() else WideScreenCard(useWide, unavailable) {
                     WideScreen.select(ctx, it)
                     wide = it
                 }
@@ -347,6 +349,43 @@ private fun FontCard(
                     Text("恢复原版字体")
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TextureLabCard() {
+    val ctx = LocalContext.current
+    var mode by remember { mutableStateOf(TextureLab.mode(ctx)) }
+    val astc = remember { TextureLab.supportsAstc(ctx) }
+    val last = remember { TextureLab.last(ctx) }
+    Card(colors = glassCardColors(), border = glassCardBorder()) {
+        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+            Text("MOD 贴图测试", fontWeight = FontWeight.SemiBold)
+            Text(
+                "下次启动生效。按已启用的贴图将 6 个读取缓冲从 6 MiB 调至最多 20 MiB，最多多占 84 MiB。",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            for (option in TextureLab.Mode.entries) {
+                val enabled = option != TextureLab.Mode.ASTC || astc
+                Row(
+                    Modifier.fillMaxWidth().clickable(enabled = enabled) {
+                        TextureLab.select(ctx, option)
+                        mode = option
+                    },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = mode == option, onClick = null, enabled = enabled, modifier = Modifier.height(44.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text(option.label, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            Text(
+                if (astc) "ASTC 有损压缩英雄、怪物的大图集，不缩放。首次较慢且占用存储；切回其他模式后启动一次可清除缓存。"
+                else "设备未确认支持 ASTC，仅提供读取扩容。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (last != null) Text("上次：$last", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
         }
     }
 }
