@@ -6,6 +6,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.DataOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -92,9 +93,22 @@ class TextureLabTest {
         assertEquals("abc", xml.readText())
     }
 
+    private val table = File("src/main/assets/widescreen.patch")
+    private var known = emptySet<String>()
+    private var previous: WideGeometry? = null
+
+    private fun apply(limit: Int, wide: WideGeometry? = null, reuse: Boolean = false): Boolean {
+        var changed = false
+        known = WidePatch.apply(tmp.root, table.inputStream(), wide, limit, previous != null, known, reuse) {
+            changed = true
+        }
+        previous = wide
+        return changed
+    }
+
     @Test fun unknownEngineIsNotWritten() {
-        val file = tmp.newFile().apply { writeText("unknown") }
-        assertThrows(IllegalStateException::class.java) { TextureReadLimit.apply(file, 9) }
+        val file = File(tmp.newFolder("exefs"), "main").apply { writeText("unknown") }
+        assertThrows(IOException::class.java) { apply(9) }
         assertEquals("unknown", file.readText())
     }
 
@@ -102,11 +116,11 @@ class TextureLabTest {
     @Test fun roundtripOriginalEngine() {
         val source = System.getenv("DD_TEST_MAIN")?.let(::File)
         org.junit.Assume.assumeTrue(source?.isFile == true)
-        val file = source!!.copyTo(File(tmp.root, "main"))
+        val file = source!!.copyTo(File(tmp.root, "exefs/main"))
         val original = file.readBytes()
         for (limit in listOf(7, 9, 19, 20, 6)) {
-            assertTrue(TextureReadLimit.apply(file, limit))
-            assertFalse(TextureReadLimit.apply(file, limit))
+            assertTrue(apply(limit))
+            assertFalse(apply(limit, reuse = true))
             val bytes = file.readBytes()
             val code = MessageDigest.getInstance("SHA-256")
             code.update(bytes, 0x108, 0xe67038 - 0x108)
@@ -120,7 +134,35 @@ class TextureLabTest {
         assertArrayEquals(original, file.readBytes())
         original[original.lastIndex] = original.last().inc()
         file.writeBytes(original)
-        assertThrows(IllegalStateException::class.java) { TextureReadLimit.apply(file, 9) }
+        assertThrows(IOException::class.java) { apply(9) }
         assertArrayEquals(original, file.readBytes())
+    }
+
+    // 仅检查本地副本的补丁合成与可逆性，不代表运行时的 MOD 兼容性。
+    @Test fun wideAndTexturesCanBeRestoredIndependently() {
+        val source = System.getenv("DD_TEST_NX")?.let(::File)
+        org.junit.Assume.assumeTrue(source?.isDirectory == true)
+        val originals = table.readLines().filter { it.startsWith('@') }.associate { line ->
+            val (name, sha) = line.drop(1).split(' ')
+            File(source, name).copyTo(File(tmp.root, name)) to sha
+        }
+        val file = File(tmp.root, "exefs/main")
+        val wide = WideGeometry(2400, 1080)
+        assertTrue(apply(6, wide))
+        val wideHash = AstcTexture.key(file)
+        assertTrue(apply(9, wide))
+        assertFalse(apply(9, wide, reuse = true))
+        val bytes = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(9, (bytes.getInt(0x8ad14c) ushr 9) and 255)
+        assertEquals(0x52805a08, bytes.getInt(0xd8a06c))
+        assertTrue(apply(6, wide))
+        assertEquals(wideHash, AstcTexture.key(file))
+        assertTrue(apply(9, wide))
+        assertTrue(apply(9))
+        assertEquals(1, known.size)
+        originals.filterKeys { it != file }.forEach { (f, sha) -> assertEquals(sha, AstcTexture.key(f)) }
+        assertTrue(apply(6))
+        assertEquals(originals.getValue(file), AstcTexture.key(file))
+        assertTrue(known.isEmpty())
     }
 }

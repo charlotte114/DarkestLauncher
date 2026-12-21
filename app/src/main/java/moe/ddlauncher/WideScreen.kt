@@ -58,27 +58,33 @@ object WideScreen {
         return if (supported) null else "当前启动器没有配套的 2.2.1 宽屏运行时。"
     }
 
-    /** 从启动器的 IO 线程调用。普通用户不开宽屏时，连 18 MB 的引擎文件也不读取。 */
+    /** 宽屏和读取扩容共用一份引擎与过渡记录。两者都不需要时不读取 18 MB 的引擎。 */
     @Synchronized
-    fun prepare(ctx: Context, gameStopped: () -> Boolean) {
+    internal fun prepare(ctx: Context, textureMiB: Int, gameStopped: () -> Boolean) {
         val p = prefs(ctx)
-        if (!enabled(ctx) && !p.contains(ACTIVE) && !p.contains(PENDING)) return
+        val restore = p.contains(ACTIVE) || p.contains(PENDING) || p.contains(PROFILE)
         // 重新读取本次启动的屏幕尺寸。用户可能在设置页关闭后切换了分辨率或展开折叠屏。
-        val size = landscapeSize(ctx)
-        val desired = if (enabled(ctx) && size != null && unavailableReason(ctx, size) == null) {
+        val size = if (enabled(ctx)) landscapeSize(ctx) else null
+        val desired = if (size != null && unavailableReason(ctx, size) == null) {
             WideGeometry(size.first, size.second)
         } else null
-        if (desired == null && !p.contains(ACTIVE) && !p.contains(PENDING)) return
+        if (desired == null && textureMiB == TextureReadLimit.STOCK && !restore) return
         check(gameStopped()) { "游戏进程还未退出，请稍后重试" }
         // 不同物理比例可能取整到同一个绘制层。画布宽度也要加入比较，否则点击可能错位。
         // 修改布局算法时应升级版本前缀，让旧数据先还原再计算。#4 没有 PROFILE，也走重算。
         val layer = desired?.let { "${it.layerW}x${it.layerH}" }
         // v13 将面板加宽限定在出征地图，旧版写过的小镇布局和引擎必须一起还原、重算。
-        val profile = desired?.let { "v13:${it.canvas}:$layer" }
+        val wideProfile = desired?.let { "v13:${it.canvas}:$layer" }
+        // 不扩容时兼容旧的 v13 记录。仅扩容时也要保存指纹，但绝不能发布非空 ACTIVE。
+        val profile = if (textureMiB == TextureReadLimit.STOCK) wideProfile
+            else "${wideProfile ?: "normal"}:read=$textureMiB"
         val same = !p.contains(PENDING) && profile == p.getString(PROFILE, null) &&
             layer == p.getString(ACTIVE, null)
         val known = p.getStringSet(HASHES, null).orEmpty()
-        val next = WidePatch.apply(DataPack.dir(ctx), ctx.assets.open("widescreen.patch"), desired, known, same) {
+        // 第一次开启宽屏时若在 rename 中途退出，ACTIVE 尚未发布，但过渡记录已包含布局。
+        val wasWide = p.contains(ACTIVE) || known.any { !it.startsWith("exefs/main:") }
+        val next = WidePatch.apply(DataPack.dir(ctx), ctx.assets.open("widescreen.patch"),
+            desired, textureMiB, wasWide, known, same) {
             // 必须在首个 rename 之前同步保存过渡期指纹。中断后不使用快速路径。
             check(p.edit().putBoolean(PENDING, true).putStringSet(HASHES, it).commit()) {
                 "无法记录宽屏切换状态"
@@ -88,8 +94,9 @@ object WideScreen {
             // 新启动的 :nx 第一次读偏好时就会决定绘制层。apply() 异步写盘有机会让
             // 它读到旧值。所有目标文件就绪后，用同一次 commit 发布结果并清除中断标志。
             val edit = p.edit().remove(PENDING)
-            if (desired == null) edit.remove(ACTIVE).remove(PROFILE).remove(HASHES)
-            else edit.putString(ACTIVE, layer).putString(PROFILE, profile).putStringSet(HASHES, next)
+            if (layer == null) edit.remove(ACTIVE) else edit.putString(ACTIVE, layer)
+            if (profile == null) edit.remove(PROFILE).remove(HASHES)
+            else edit.putString(PROFILE, profile).putStringSet(HASHES, next)
             check(edit.commit()) { "无法保存画面设置，请重试" }
         }
     }

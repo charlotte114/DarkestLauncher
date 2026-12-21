@@ -3,10 +3,9 @@ package moe.ddlauncher
 import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
-import android.os.FileObserver
 import java.io.File
 
-/** 仅 textureTest 使用。启动器在 :nx 退出后准备镜像，游戏进程只做一次目录切换。 */
+/** 启动器在 :nx 退出后准备贴图镜像，游戏进程只做一次目录切换。 */
 internal object TextureLab {
     const val EXTRA = "moe.ddlauncher.TEXTURE_MIRROR"
     private const val TAG = "textures"
@@ -14,17 +13,23 @@ internal object TextureLab {
     private fun root(ctx: Context) = File(ctx.filesDir, "texture-v1")
 
     enum class Mode(val label: String) {
-        STOCK("原版对照"), AUTO("按需扩容"), ASTC("按需扩容 + ASTC 6×6"),
+        STOCK("关闭"), AUTO("按需扩容"), ASTC("按需扩容 + ASTC 6×6"),
     }
 
-    fun mode(ctx: Context) = Mode.entries.find { it.name == prefs(ctx).getString("mode", null) } ?: Mode.AUTO
+    fun mode(ctx: Context) = Mode.entries.find { it.name == prefs(ctx).getString("mode", null) } ?: Mode.STOCK
     fun select(ctx: Context, mode: Mode) = prefs(ctx).edit().putString("mode", mode.name).apply()
     fun last(ctx: Context) = prefs(ctx).getString("result", null)
 
     // GLES 3.2 和 Android Extension Pack 均要求 ASTC LDR；其余设备保守地只做读取扩容。
-    fun supportsAstc(ctx: Context) = (ctx.getSystemService(ActivityManager::class.java)
-        ?.deviceConfigurationInfo?.reqGlEsVersion ?: 0) >= 0x30002 ||
-        ctx.packageManager.hasSystemFeature("android.hardware.opengles.aep")
+    fun supportsAstc(ctx: Context): Boolean {
+        val paired = runCatching {
+            ctx.assets.open("astc-runtime").bufferedReader().use { it.readText() == "nxmods-v1" }
+        }.getOrDefault(false)
+        if (!paired) return false
+        return (ctx.getSystemService(ActivityManager::class.java)
+            ?.deviceConfigurationInfo?.reqGlEsVersion ?: 0) >= 0x30002 ||
+            ctx.packageManager.hasSystemFeature("android.hardware.opengles.aep")
+    }
 
     private class Mod(val dir: File, val sizes: Map<String, Long>, val stamp: String?) {
         // 文件名来自 ModRepo 的真实目录遍历。CSV 仅用于比对，不能拿它的路径拼写入目标。
@@ -117,18 +122,32 @@ internal object TextureLab {
         next.apply()
     }
 
-    /** 只有全部目录就绪才发布；失败时整批回退，不会悄悄漏掉某个 MOD。 */
-    fun prepare(ctx: Context, enabled: List<ModInfo>, analysis: ModRepo.Analysis, progress: (String) -> Unit): Boolean {
-        check(Game.textureTest)
-        val mode = mode(ctx)
+    data class Prepared(val limit: Int, val mirror: Boolean, val summary: String? = null) {
+        // 合并引擎补丁成功后才更新设置页，不能把失败的尝试显示为已生效。
+        fun record(ctx: Context) {
+            if (last(ctx) != summary) prefs(ctx).edit().putString("result", summary).apply()
+        }
+    }
+
+    /** 只计算容量并准备镜像，不直接写引擎。目录不完整时整批回退，不能漏掉某个 MOD。 */
+    fun prepare(
+        ctx: Context, mode: Mode, enabled: List<ModInfo>, analysis: ModRepo.Analysis, progress: (String) -> Unit,
+    ): Prepared {
+        if (mode == Mode.STOCK) {
+            if (root(ctx).exists()) runCatching {
+                TextureMirror.remove(root(ctx))
+                ctx.getSharedPreferences("texture-index-v1", Context.MODE_PRIVATE).edit().clear().apply()
+            }.onFailure { DdLog.e(ctx, TAG, it) }
+            return Prepared(TextureReadLimit.STOCK, false)
+        }
         val blobs = File(root(ctx), "dds")
         val mirror = File(root(ctx), "mods")
         val report = Report()
-        val mods = if (mode == Mode.STOCK) emptyList() else enabled.map {
+        val mods = enabled.map {
             Mod(it.dir, analysis.textureFiles.getValue(it.id), analysis.stamps[it.id])
         }
         val astc = mode == Mode.ASTC && supportsAstc(ctx)
-        if (mode == Mode.ASTC && !astc) report.warn("设备未确认支持 ASTC，使用原图")
+        if (mode == Mode.ASTC && !astc) report.warn("设备或运行时未确认支持 ASTC，使用原图")
         var published = false
         try {
             TextureMirror.remove(mirror)
@@ -161,28 +180,22 @@ internal object TextureLab {
             }
             limit = maxOf(limit, TextureReadLimit.required(size))
         }
-        // 未通过指纹、指令或写入校验时不能用超出缓冲的 DDS 启动。
-        progress("核对贴图读取容量…")
-        val changed = TextureReadLimit.apply(File(DataPack.dir(ctx), "exefs/main"), limit)
         val result = buildString {
             append("${mode.label} · 每缓冲 $limit MiB")
-            if (mode != Mode.STOCK) append(" · ${mods.sumOf { it.images.size }} 张，超 6 MiB：$oversize")
+            append(" · ${mods.sumOf { it.images.size }} 张，超 6 MiB：$oversize")
             if (published) append(" · ASTC 新建 ${report.converted}，复用 ${report.reused}")
             if (report.issues > 0) append(" · ${report.issues} 条提示，详见日志")
         }
-        prefs(ctx).edit().putString("result", result).apply()
-        DdLog.i(ctx, TAG, "$result；引擎更新=$changed，镜像=$published，候选页 RGBA=${report.uncompressed} ASTC=${report.compressed} B\n" + report.warnings.joinToString("\n"))
-        return published
+        DdLog.i(ctx, TAG, "准备：$result；镜像=$published，候选页 RGBA=${report.uncompressed} ASTC=${report.compressed} B\n" + report.warnings.joinToString("\n"))
+        return Prepared(limit, published, result)
     }
-
-    private var observer: FileObserver? = null
 
     /** 2.2.1 的 onCreate 先登记原目录，异步 prepareAll 完成后才经 UI 队列调用 nxStart。
      * 在首次 onStart 重新登记私有镜像，不更改 Java 转换目录，也不改游戏 DEX 或 SO。 */
-    @Suppress("DEPRECATION")
     fun attach(activity: Activity) {
         if (!activity.intent.getBooleanExtra(EXTRA, false)) return
         val ctx = activity.applicationContext
+        if (mode(ctx) != Mode.ASTC || !supportsAstc(ctx)) return
         val mirror = File(root(ctx), "mods")
         runCatching {
             check(mirror.isDirectory)
@@ -190,14 +203,6 @@ internal object TextureLab {
                 isAccessible = true
             }.invoke(null, mirror.absolutePath)
             DdLog.i(ctx, TAG, "已切换独立 MOD 清单")
-            observer = object : FileObserver(File(root(ctx), "dds").path, OPEN) {
-                var opens = 0
-                override fun onEvent(event: Int, path: String?) {
-                    if (path?.endsWith(".dds") != true) return
-                    opens++
-                    if (opens <= 5 || opens % 100 == 0) DdLog.i(ctx, TAG, "引擎打开缓存 #$opens ${path.take(12)}")
-                }
-            }.also { it.startWatching() }
         }.onFailure { DdLog.e(ctx, TAG, it) }
     }
 }

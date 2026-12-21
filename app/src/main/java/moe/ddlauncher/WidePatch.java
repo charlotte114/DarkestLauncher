@@ -59,8 +59,9 @@ final class WidePatch {
         }
 
         // main 只做等长替换。直接在已校验的内存副本上处理，换比例时避免同时保留
-        // 旧版、原版和新版三份 18 MB 的数组。传入 null 表示按差异表恢复原值。
-        private byte[] engine(byte[] data, WideGeometry geometry) throws IOException {
+        // 旧版、原版和新版三份 18 MB 的数组。宽屏和读取容量必须先一起还原，再按需重算。
+        private byte[] engine(byte[] data, WideGeometry geometry, int textureMiB) throws IOException {
+            TextureReadLimit.patch(data, textureMiB);
             for (Edit edit : changes) {
                 byte[] value = edit.original;
                 if (geometry != null) {
@@ -71,7 +72,7 @@ final class WidePatch {
                 if (value.length != edit.original.length) throw new IOException("引擎指令长度不符");
                 System.arraycopy(value, 0, data, edit.offset, value.length);
             }
-            if (geometry != null) {
+            if (geometry != null || textureMiB != TextureReadLimit.STOCK) {
                 // 2.2.1 未压缩代码段从文件偏移 0x108 开始，不含 NSO 头及后面的资源段。
                 MessageDigest digest = sha256();
                 digest.update(data, 0x108, 0xe67038 - 0x108);
@@ -149,8 +150,8 @@ final class WidePatch {
             return geometry == null ? result : fitLayout(result, input.length);
         }
 
-        byte[] convert(byte[] input, WideGeometry geometry) throws IOException {
-            return binary ? engine(input, geometry) : layout(input, geometry);
+        byte[] convert(byte[] input, WideGeometry geometry, int textureMiB) throws IOException {
+            return binary ? engine(input, geometry, textureMiB) : layout(input, geometry);
         }
     }
 
@@ -172,7 +173,7 @@ final class WidePatch {
     }
 
     static Set<String> apply(File root, InputStream patch, WideGeometry desired,
-                             Set<String> known, boolean sameProfile,
+                             int textureMiB, boolean wasWide, Set<String> known, boolean sameProfile,
                              Consumer<Set<String>> beforeCommit) throws IOException {
         List<Target> files = new ArrayList<>();
         try (BufferedReader reader = new BufferedReader(
@@ -188,13 +189,16 @@ final class WidePatch {
             }
         }
         // 1 个引擎和 22 个布局是一套，包括平台优先读取的 overlay 小镇面板。
-        if (files.size() != 23) throw new IOException("宽屏补丁不完整");
+        if (files.size() != 23 || !files.get(0).binary) throw new IOException("画面补丁不完整");
         List<Path> staged = new ArrayList<>();
         List<Path> destinations = new ArrayList<>();
         Set<String> current = new HashSet<>();
         Set<String> next = new HashSet<>();
         try {
             for (Target target : files) {
+                // 普通模式只调整贴图读取容量时，不读取或覆盖玩家自定义的布局。
+                if (!target.binary && desired == null && !wasWide) continue;
+                boolean active = desired != null || (target.binary && textureMiB != TextureReadLimit.STOCK);
                 File file = new File(root, target.name);
                 if (!file.isFile() || file.length() > 20 * 1024 * 1024) {
                     throw new IOException("未找到匹配的 2.2.1 文件：" + target.name);
@@ -208,18 +212,18 @@ final class WidePatch {
                         throw new IOException("版本不符或文件已修改，已保留原文件：" + target.name);
                     }
                     current.add(key);
-                    if (sameProfile && desired != null && known.contains(key)) {
+                    if (sameProfile && active && known.contains(key)) {
                         next.add(key);
                         continue;
                     }
-                    data = target.convert(data, null);
+                    data = target.convert(data, null, TextureReadLimit.STOCK);
                     if (!target.original.equals(hash(data))) {
                         throw new IOException("无法还原原版文件：" + target.name);
                     }
                 }
-                if (desired != null) data = target.convert(data, desired);
-                String outputHash = desired == null ? target.original : hash(data);
-                if (desired != null) next.add(target.name + ":" + outputHash);
+                if (active) data = target.convert(data, desired, textureMiB);
+                String outputHash = active ? hash(data) : target.original;
+                if (active) next.add(target.name + ":" + outputHash);
                 if (inputHash.equals(outputHash)) continue;
 
                 // 同一目录内才可以原子替换。先写临时文件，所有目标通过后再换入。

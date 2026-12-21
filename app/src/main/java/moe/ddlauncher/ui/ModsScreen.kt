@@ -294,7 +294,7 @@ fun ModsApp(
                     } else {
                         Column {
                             Text(
-                                if (Game.textureTest) "Darkest 贴图测试" else "Darkest 启动器",
+                                "Darkest 启动器",
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold,
                             )

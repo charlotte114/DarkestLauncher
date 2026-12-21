@@ -168,7 +168,7 @@ class NxPadProvider : ContentProvider() {
                 if (a.javaClass.name != Game.LAUNCH_ACTIVITY) return
                 if (!launchStartLogged) {
                     launchStartLogged = true
-                    if (Game.textureTest) TextureLab.attach(a)
+                    TextureLab.attach(a)
                     val start = a.intent.getLongExtra("moe.ddlauncher.START_MS", -1L)
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (start in 1..now) DdLog.i(ctx, "launch", "点击至 NxActivity.onStart ${now - start}ms")
