@@ -39,7 +39,7 @@ object ModsBackup {
     fun modsDir(): File = Game.modsDir()
 
     fun snapDir(): File =
-        File(Environment.getExternalStorageDirectory(), "Documents/DarkestMods")
+        File(Environment.getExternalStorageDirectory(), "Documents/${Game.modBackups}")
 
     fun hasMods(): Boolean {
         val d = modsDir()

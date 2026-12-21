@@ -8,7 +8,10 @@ import java.io.File
  * 实测出来的关键路径全部集中在这里。
  */
 object Game {
-    const val PKG = "com.darkestdungeon.launcher"
+    const val PKG = BuildConfig.APPLICATION_ID
+    val textureTest = BuildConfig.BUILD_TYPE == "textureTest"
+    val saveBackups = if (textureTest) "DarkestTextureTest/Saves" else "DarkestSaves"
+    val modBackups = if (textureTest) "DarkestTextureTest/Mods" else "DarkestMods"
     const val LAUNCH_ACTIVITY = "ru.darkest.port.NxActivity"
 
     /** mod 目录：公开可写，第三方 App 拿到「所有文件访问」即可读写 */

@@ -160,6 +160,8 @@ class ModRepo {
         val overlaps: OverlapCounts = OverlapCounts(),
         /** 启用了多个相同 <Title> 的目录：游戏按 Title 登记 mod，存档里只会启用其中一个。 */
         val duplicateTitles: List<String> = emptyList(),
+        // 贴图测试版直接复用启动扫描的真实文件名和长度，避免反复跨 FUSE 遍历。
+        val textureFiles: Map<String, Map<String, Long>> = emptyMap(),
     )
 
     /** 只计入有不同内容的路径。 */
@@ -191,6 +193,7 @@ class ModRepo {
     fun analyze(mods: List<ModInfo>, forLaunch: Boolean = false): Analysis {
         val stats = HashMap<String, Stats>()
         val stamps = HashMap<String, String>()
+        val textureFiles = mutableMapOf<String, Map<String, Long>>()
         val owners = HashMap<String, MutableList<Pair<ModInfo, File>>>()
         val checkOverlaps = mods.count { it.enabled } >= 2
         val bufferA = ByteArray(64 * 1024)
@@ -202,11 +205,14 @@ class ModRepo {
             val digest = if (forLaunch && android.os.Build.VERSION.SDK_INT >= 27 && mark.isFile)
                 java.security.MessageDigest.getInstance("SHA-256") else null
             var lists = 0
+            val snapshot = if (forLaunch && Game.textureTest) linkedMapOf<String, Long>() else null
             walk(m.dir) { f, stat ->
                 files++
                 bytes += stat.st_size
                 if (!m.enabled) return@walk
                 val rel = relative(m.dir, f) ?: return@walk
+                // 镜像只能使用 listFiles 读到的原始相对路径，不能归一化文件名中的反斜杠。
+                snapshot?.put(f.path.substring(m.dir.path.length + 1), stat.st_size)
                 if (digest != null && android.os.Build.VERSION.SDK_INT >= 27) {
                     digest.update(rel.toByteArray())
                     digest.update(0.toByte())
@@ -228,6 +234,7 @@ class ModRepo {
                 owners.getOrPut(rel.lowercase(Locale.ROOT)) { ArrayList() }.add(m to f)
             }
             stats[m.id] = Stats(files, bytes)
+            if (snapshot != null) textureFiles[m.id] = snapshot
             if (digest != null && lists == 2) {
                 digest.updateFile(mark, bufferA)
                 stamps[m.id] = android.util.Base64.encodeToString(digest.digest(), android.util.Base64.NO_WRAP)
@@ -268,6 +275,7 @@ class ModRepo {
             stamps = stamps,
             overlaps = OverlapCounts(assets, merged),
             duplicateTitles = titles.toList(),
+            textureFiles = textureFiles,
         )
     }
 

@@ -13,6 +13,7 @@
     python tools/pack.py --no-build     # 跳过 gradle，直接用现有 build 产物
     python tools/pack.py --from D:/path/to/game.apk   # 指定运行时来源（默认自动找）
     python tools/pack.py --offline false              # 允许 gradle 联网拉依赖
+    python tools/pack.py --texture-test --from ...   # 独立包名、调试签名，不打入宽屏补丁
 
 运行时来源的查找顺序：
     1. --from 指定的 apk
@@ -184,14 +185,14 @@ def run(cmd, **kw):
     return subprocess.run([str(c) for c in cmd], check=True, **kw)
 
 
-def gradle_build(root: Path, offline: bool):
+def gradle_build(root: Path, offline: bool, texture_test: bool = False):
     wrapper = root / ("gradlew.bat" if is_windows() else "gradlew")
     if not wrapper.is_file():
         die(f"找不到 {wrapper}（Linux/macOS 上先 chmod +x gradlew）")
-    cmd = [wrapper, ":app:assembleRelease"]
+    cmd = [wrapper, ":app:assembleTextureTest" if texture_test else ":app:assembleRelease"]
     if offline:
         cmd.append("--offline")
-    info("编译 release apk" + ("（offline）" if offline else ""))
+    info(f"编译 {cmd[1]}" + ("（offline）" if offline else ""))
     run(cmd, cwd=root)
 
 
@@ -350,7 +351,7 @@ def frame_runtime(dex: bytes, lib: bytes) -> tuple[bytes, bytes] | None:
     return bytes(panel), bytes(nx)
 
 
-def merge(start: Path, src: Path, stage: Path):
+def merge(start: Path, src: Path, stage: Path, *, texture_test: bool = False):
     """合入运行时，并只在配套运行时存在时标记宽屏可用。"""
     stage.parent.mkdir(parents=True, exist_ok=True)
     if stage.exists():
@@ -390,6 +391,8 @@ def merge(start: Path, src: Path, stage: Path):
             # 旧签名一旦改了内容就失效，必须全部丢掉重签
             if name.startswith("META-INF/") and low.endswith(SIG_SUFFIX + (".mf",)):
                 continue
+            if texture_test and name == "assets/widescreen.patch":
+                continue
             if name in ("assets/fps-runtime", "assets/wide-runtime"):
                 continue  # 能力标记只能由本次实际合入的运行时产生
             dst.writestr(info_, s.read(name))
@@ -400,7 +403,16 @@ def merge(start: Path, src: Path, stage: Path):
                 if info_.filename == "classes4.dex":
                     die("启动器已占用 classes4.dex，不能安全合入游戏运行时")
                 continue  # 产物里已有同名条目就保留产物自己的
-            if info_.filename == "classes4.dex" and "assets/widescreen.patch" in written:
+            if info_.filename == "classes4.dex" and texture_test:
+                # 仅验证过此版本的 nxMods 登记时序、ASTC 编码和上传路径。
+                wide = wide_runtime(data)
+                pair = frame_runtime(wide, libs[NX_LIB]) if wide is not None and NX_LIB not in written else None
+                encoder = libs["lib/arm64-v8a/libddastc.so"]
+                if not pair or hashlib.sha256(encoder).hexdigest() != "a16f773818daa5839269b4fb4f1c3382f1139a21a66ce196d24d23cb3eb4cfb4":
+                    die("贴图测试版需要配套的 2.2.1 运行时")
+                data, libs[NX_LIB] = pair
+                dst.writestr("assets/fps-runtime", b"panel-egl-v1")
+            elif info_.filename == "classes4.dex" and "assets/widescreen.patch" in written:
                 wide = wide_runtime(data)
                 if wide is not None:
                     data = wide
@@ -426,6 +438,7 @@ def merge(start: Path, src: Path, stage: Path):
 
 def main():
     ap = argparse.ArgumentParser(description="打完整包（编译 + 合运行时 + 对齐 + 签名）")
+    ap.add_argument("--texture-test", action="store_true", help="独立包名的贴图测试版，用本机 Android 调试签名")
     ap.add_argument("--no-build", action="store_true", help="跳过 gradle，直接用现有产物")
     ap.add_argument("--from", dest="source", help="运行时来源 apk（默认自动查找）")
     ap.add_argument("--offline", default="true", help="gradle 是否离线，默认 true")
@@ -434,8 +447,10 @@ def main():
 
     t0 = time.time()
     root = repo_root()
-    src_apk = root / "app/build/outputs/apk/release/app-release.apk"
-    out = Path(args.out).resolve() if args.out else root / "dist" / APK_OUT_NAME
+    variant = "textureTest" if args.texture_test else "release"
+    src_apk = root / f"app/build/outputs/apk/{variant}/app-{variant}.apk"
+    filename = "DarkestLauncher-texture-test.apk" if args.texture_test else APK_OUT_NAME
+    out = Path(args.out).resolve() if args.out else root / "dist" / filename
     stage = root / "build/tmp/pack-merge.apk"
     aligned = root / "build/tmp/pack-merge-aligned.apk"
 
@@ -443,10 +458,11 @@ def main():
     sdk = find_sdk(root)
     tools = find_build_tools(sdk)
     info(f"SDK {sdk}  build-tools {tools.name}")
-    props = read_props(root)
+    props = dict(storeFile=str(Path.home() / ".android/debug.keystore"), storePassword="android",
+                 keyAlias="androiddebugkey", keyPassword="android") if args.texture_test else read_props(root)
 
     if not args.no_build:
-        gradle_build(root, args.offline.strip().lower() not in ("false", "0", "no"))
+        gradle_build(root, args.offline.strip().lower() not in ("false", "0", "no"), args.texture_test)
     if not src_apk.is_file():
         die(f"没有 {src_apk}，先跑一次 gradlew :app:assembleRelease")
 
@@ -454,7 +470,7 @@ def main():
     info(f"运行时来源 {source.name}（{source.stat().st_size / 1048576:.1f} MB）")
 
     info("合并运行时")
-    n = merge(source, src_apk, stage)
+    n = merge(source, src_apk, stage, texture_test=args.texture_test)
     info(f"合入 {n} 个运行时条目")
 
     if aligned.exists():

@@ -43,6 +43,13 @@ android {
             isMinifyEnabled = false
             if (keystorePropsFile.isFile) signingConfig = signingConfigs.getByName("local")
         }
+        create("textureTest") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+            applicationIdSuffix = ".texturetest"
+            versionNameSuffix = "-texture-test"
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
 
     compileOptions {
@@ -57,11 +64,13 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")

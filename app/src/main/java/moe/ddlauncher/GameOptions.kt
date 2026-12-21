@@ -1,7 +1,6 @@
 package moe.ddlauncher
 
 import android.content.Context
-import android.os.Environment
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -128,7 +127,7 @@ object GameOptions {
     fun file(): File = File(Game.saveDir(), "persist.options.json")
 
     fun backupDir(): File =
-        File(Environment.getExternalStorageDirectory(), "Documents/DarkestSaves/options")
+        File(SaveRepo.snapDir(), "options")
 
     fun load(ctx: Context): Loaded {
         val f = file()

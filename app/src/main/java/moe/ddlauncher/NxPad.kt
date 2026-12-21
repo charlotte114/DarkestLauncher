@@ -25,7 +25,7 @@ import java.util.concurrent.TimeUnit
  */
 object NxPad {
 
-    const val AUTHORITY = "com.darkestdungeon.launcher.nxpad"
+    const val AUTHORITY = "${Game.PKG}.nxpad"
     private val URI = Uri.parse("content://$AUTHORITY/entry")
 
     /** 游戏进程（:nx）是否活着。没活着时调 provider 会空起一个没加载 libddnx 的 :nx，必须拦掉。 */
@@ -168,6 +168,7 @@ class NxPadProvider : ContentProvider() {
                 if (a.javaClass.name != Game.LAUNCH_ACTIVITY) return
                 if (!launchStartLogged) {
                     launchStartLogged = true
+                    if (Game.textureTest) TextureLab.attach(a)
                     val start = a.intent.getLongExtra("moe.ddlauncher.START_MS", -1L)
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (start in 1..now) DdLog.i(ctx, "launch", "点击至 NxActivity.onStart ${now - start}ms")
@@ -530,7 +531,7 @@ class NxPadProvider : ContentProvider() {
                 exitDialogShowing = true
                 val dlg = android.app.AlertDialog.Builder(act)
                     .setTitle("退出游戏？")
-                    .setMessage("「立即备份」把当前存档存一份到 内部存储/Documents/DarkestSaves；「退出」结束游戏并回到启动器。")
+                    .setMessage("「立即备份」把当前存档存一份到 内部存储/Documents/${Game.saveBackups}；「退出」结束游戏并回到启动器。")
                     .setNeutralButton("立即备份") { _, _ ->
                         exitDialogShowing = false
                         backupSaveFromDialog(act)
@@ -568,7 +569,7 @@ class NxPadProvider : ContentProvider() {
             val message = result.fold(
                 onSuccess = { s ->
                     DdLog.i(ctx, "save", "in-game backup ok ${s.file.name} ${s.sizeBytes}")
-                    "${s.file.name}\n${SaveRepo.sizeText(s.sizeBytes)} · 内部存储/Documents/DarkestSaves"
+                    "${s.file.name}\n${SaveRepo.sizeText(s.sizeBytes)} · 内部存储/Documents/${Game.saveBackups}"
                 },
                 onFailure = { e ->
                     DdLog.e(ctx, "save", e)

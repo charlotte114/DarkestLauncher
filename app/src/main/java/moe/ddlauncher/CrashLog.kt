@@ -562,7 +562,7 @@ object CrashLog {
             // logcat -v time 输出 I/dd (pid): ...，部分帧耗时行正文没有 nx: 前缀。
             lower.contains("/dd ") || lower.contains("/dd(") ||
             lower.contains("/nx ") || lower.contains("/nx(") ||
-            lower.contains("com.darkestdungeon.launcher") ||
+            lower.contains(Game.PKG) ||
             lower.contains("ru.darkest.port") ||
             lower.contains("nxactivity") ||
             lower.contains("libddnx") ||
