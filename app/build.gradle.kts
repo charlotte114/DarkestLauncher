@@ -43,13 +43,6 @@ android {
             isMinifyEnabled = false
             if (keystorePropsFile.isFile) signingConfig = signingConfigs.getByName("local")
         }
-        create("textureTest") {
-            initWith(getByName("release"))
-            matchingFallbacks += "release"
-            applicationIdSuffix = ".texturetest"
-            versionNameSuffix = "-texture-test"
-            signingConfig = signingConfigs.getByName("debug")
-        }
     }
 
     compileOptions {

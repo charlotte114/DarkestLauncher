@@ -160,7 +160,7 @@ class ModRepo {
         val overlaps: OverlapCounts = OverlapCounts(),
         /** 启用了多个相同 <Title> 的目录：游戏按 Title 登记 mod，存档里只会启用其中一个。 */
         val duplicateTitles: List<String> = emptyList(),
-        // 贴图测试版直接复用启动扫描的真实文件名和长度，避免反复跨 FUSE 遍历。
+        // 仅启用贴图增强时复用启动扫描的真实文件名和长度，避免反复跨 FUSE 遍历。
         val textureFiles: Map<String, Map<String, Long>> = emptyMap(),
     )
 
@@ -190,7 +190,7 @@ class ModRepo {
      * 首页按需统计全部 MOD，启动只传入当前存档启用的目录。扫描失败必须上报，
      * 否则一个无权读取的目录会被当成空目录，后续记录也会漏掉它提供的文件。
      */
-    fun analyze(mods: List<ModInfo>, forLaunch: Boolean = false): Analysis {
+    fun analyze(mods: List<ModInfo>, forLaunch: Boolean = false, collectTextures: Boolean = false): Analysis {
         val stats = HashMap<String, Stats>()
         val stamps = HashMap<String, String>()
         val textureFiles = mutableMapOf<String, Map<String, Long>>()
@@ -205,7 +205,7 @@ class ModRepo {
             val digest = if (forLaunch && android.os.Build.VERSION.SDK_INT >= 27 && mark.isFile)
                 java.security.MessageDigest.getInstance("SHA-256") else null
             var lists = 0
-            val snapshot = if (forLaunch && Game.textureTest) linkedMapOf<String, Long>() else null
+            val snapshot = if (forLaunch && collectTextures) linkedMapOf<String, Long>() else null
             walk(m.dir) { f, stat ->
                 files++
                 bytes += stat.st_size

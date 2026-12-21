@@ -70,6 +70,15 @@ object FrameRate {
         DdLog.i(ctx, "fps", message)
     }
 
+    /** SurfaceTexture 不会像系统窗口那样按引擎的 presentation time 限帧。
+     * 画面增强线程以本次已发布的档位排帧，未覆盖时沿用原版 0=60、非零=30 的约定。 */
+    internal fun outputTarget(ctx: Context): Int {
+        val active = prefs(ctx).getString(ACTIVE, null)?.toIntOrNull()
+        if (active != null && (active == 30 || active in 60..240)) return active
+        val stock = GameOptions.load(ctx).options.firstOrNull { it.key == "framerate" }?.text?.toIntOrNull()
+        return if (stock == null || stock == 0) 60 else 30
+    }
+
     /** 系统可能因省电或温度策略拒绝切换。延迟读取一次，避免把请求值当成实际刷新率。 */
     fun logDisplay(activity: Activity) {
         activity.window.decorView.postDelayed({

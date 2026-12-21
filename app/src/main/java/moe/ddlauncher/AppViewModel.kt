@@ -283,10 +283,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 手动点设置里的「检查更新」走 prompt = false，只更新设置页那一块状态。
      */
     fun checkLauncherUpdate(prompt: Boolean) {
-        if (Game.textureTest) {
-            if (!prompt) note("贴图测试版不安装正式版更新")
-            return
-        }
         if (_state.value.launcherUpdate.busy) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
@@ -2829,12 +2825,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             stage("数据包")
             val snap = groupStore.also { it.invalidate() }.snapshot()
             val slot = snap.activeSlot
+            // 所有重扫与镜像生成共用本次启动的选择，关闭时不收集额外的文件快照。
+            val textureMode = TextureLab.mode(ctx)
 
             fun readMods(): LaunchMods {
                 val mods = scanMods(strict = true)
                 val ordered = snap.loadOrderOf(mods)
                 val enabled = ordered.filter { it.enabled }
-                val analysis = repo.analyze(enabled, forLaunch = true)
+                val analysis = repo.analyze(enabled, forLaunch = true, collectTextures = textureMode != TextureLab.Mode.STOCK)
                 val dataOverrides = analysis.dataOverrides
                 val current = _state.value.mods.associateBy { it.id }
                 val patched = mods.map { mod ->
@@ -2884,15 +2882,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 current = readMods()
             }
             stage("旧进程")
-            // :nx 会缓存绘制层尺寸，也会持续读取布局。等它退出后再切换，避免一帧里
-            // 同时使用旧投影和新坐标。这里的异常要交给 launch()，不能忽略后继续开游戏。
-            if (!Game.textureTest) WideScreen.prepare(ctx) { gamePids().isEmpty() }
             // 必须在旧 :nx 退出后、创建新进程前发布，避免跨进程复用旧的偏好缓存。
             FrameRate.logSelection(ctx)
             runCatching { IntroSkip.applySavedPreference(ctx) }
                 .onFailure { DdLog.e(ctx, "introskip", it) }
                 .getOrThrow()?.let { error(it) }
-            stage("画面和片头")
+            stage("帧率和片头")
             val enabled = current.enabled
             if (enabled.isNotEmpty() && ModPreconvert.available()) {
                 val initialStamps = current.analysis.stamps
@@ -2914,12 +2909,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             stage("转换")
-            val textureMirror = if (Game.textureTest) {
-                check(gamePids().isEmpty()) { "上一局游戏仍在退出，请稍后重试。" }
-                TextureLab.prepare(ctx, current.enabled, current.analysis) { text ->
-                    _state.update { it.copy(busy = text) }
-                }.also { stage("贴图") }
-            } else false
+            check(gamePids().isEmpty()) { "上一局游戏仍在退出，请稍后重试。" }
+            val textures = TextureLab.prepare(ctx, textureMode, current.enabled, current.analysis) { text ->
+                _state.update { it.copy(busy = text) }
+            }
+            stage("贴图")
+            // 转换后的 DDS 大小才是实际的读取需求。两项共用 exefs/main，必须一起校验、
+            // 还原并写入；失败时不得把镜像或不匹配的布局交给游戏进程。
+            WideScreen.prepare(ctx, textures.limit) { gamePids().isEmpty() }
+            textures.record(ctx)
+            stage("画面")
             val ordered = current.ordered
             val dataOverrides = current.analysis.dataOverrides
             val sync = if (ordered.isEmpty()) null else ModOrderSync.sync(ordered, slot)
@@ -2931,7 +2930,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             crashCheckJob?.join()
             CrashLog.begin(ctx, ordered, dataOverrides)
             stage("会话")
-            LaunchPrep(ordered, slot, sync, textureMirror)
+            LaunchPrep(ordered, slot, sync, textures.mirror)
         } ?: return
         if (prep.sync != null) {
             // 没建档就记下这份顺序，等这次进游戏建完档、回到启动器时自动补写
@@ -2950,6 +2949,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             component = ComponentName(ctx.packageName, Game.LAUNCH_ACTIVITY)
             putExtra("moe.ddlauncher.START_MS", started)
             if (prep.textureMirror) putExtra(TextureLab.EXTRA, true)
+            RenderOptions.selected(ctx).publish(this)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         ctx.startActivity(intent)

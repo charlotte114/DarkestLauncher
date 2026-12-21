@@ -9,9 +9,8 @@ import java.io.File
  */
 object Game {
     const val PKG = BuildConfig.APPLICATION_ID
-    val textureTest = BuildConfig.BUILD_TYPE == "textureTest"
-    val saveBackups = if (textureTest) "DarkestTextureTest/Saves" else "DarkestSaves"
-    val modBackups = if (textureTest) "DarkestTextureTest/Mods" else "DarkestMods"
+    const val saveBackups = "DarkestSaves"
+    const val modBackups = "DarkestMods"
     const val LAUNCH_ACTIVITY = "ru.darkest.port.NxActivity"
 
     /** mod 目录：公开可写，第三方 App 拿到「所有文件访问」即可读写 */
