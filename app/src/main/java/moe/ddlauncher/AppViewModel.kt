@@ -2949,6 +2949,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             component = ComponentName(ctx.packageName, Game.LAUNCH_ACTIVITY)
             putExtra("moe.ddlauncher.START_MS", started)
             if (prep.textureMirror) putExtra(TextureLab.EXTRA, true)
+            RenderOptions.selected(ctx).publish(this)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         ctx.startActivity(intent)

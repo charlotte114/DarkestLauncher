@@ -173,6 +173,14 @@ class NxPadProvider : ContentProvider() {
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (start in 1..now) DdLog.i(ctx, "launch", "点击至 NxActivity.onStart ${now - start}ms")
                 }
+                val effects = RenderOptions.from(a.intent)
+                if (effects.enabled && a is android.view.SurfaceHolder.Callback) {
+                    runCatching {
+                        val layer = findLayerView(a.window.decorView) as? android.view.SurfaceView
+                            ?: error("未找到游戏 SurfaceView，保留原版输出")
+                        GameSurface(layer, a, effects, staticInt("LAYER_W"), staticInt("LAYER_H")).install()
+                    }.onFailure { DdLog.e(ctx, "render", it) }
+                }
                 // onCreate 已经执行完，此时注册能稳定盖住游戏自己的返回键回调。
                 ensureBackDialog(a)
             }

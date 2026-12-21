@@ -49,11 +49,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import moe.ddlauncher.AntiAliasing
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.FrameRate
 import moe.ddlauncher.GameFont
 import moe.ddlauncher.GameOptions
+import moe.ddlauncher.RenderOptions
 import moe.ddlauncher.TextureLab
+import moe.ddlauncher.UpscaleLimit
+import moe.ddlauncher.Upscaling
 import moe.ddlauncher.WideScreen
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -61,7 +65,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 常规游戏设置写入 persist.options.json。宽屏、目标帧率和跳过片头由启动器单独处理。
+ * 常规游戏设置写入 persist.options.json。宽屏、贴图与画面增强、目标帧率和跳过片头由启动器单独处理。
  *
  * 控件原则：能用选择就不用打字 —— 语言/字幕/分辨率都是弹窗选，音量是滑块，
  * 开关是 Switch，只有档位型（如 gamma）用 −/+ 步进。
@@ -89,9 +93,10 @@ fun GameSettingsScreen(
     val frameSupport = remember(ctx, LocalConfiguration.current) { FrameRate.support(ctx) }
     var targetFps by remember(ctx) { mutableStateOf(FrameRate.selected(ctx)) }
     var wide by remember(ctx) { mutableStateOf(WideScreen.enabled(ctx)) }
+    var effects by remember(ctx) { mutableStateOf(RenderOptions.selected(ctx)) }
     val useWide = wide && unavailable == null
     val presets = remember(size) {
-        val base = listOf("1920x1080", "2560x1440", "1600x900", "1280x720", "1024x576")
+        val base = listOf("1920x1080", "2560x1440", "1600x900", "1280x720", "1024x576", "640x360")
         val native = size?.let { (w, h) ->
             // 2.2.1 会忽略非 16:9 的配置值，不能用这里的原生档位代替宽屏开关。
             if (w > 0 && h > 0 && w * 9 == h * 16) "${w}x${h}" else null
@@ -175,6 +180,13 @@ fun GameSettingsScreen(
                 }
             }
             item { TextureLabCard(useWide) }
+            item {
+                val resolution = edits["resolution"] ?: state.options.find { it.key == "resolution" }?.text
+                RenderCard(effects, size, useWide, resolution) {
+                    effects = it
+                    it.save(ctx)
+                }
+            }
             item {
                 FrameRateCard(frameSupport, targetFps, state.options.find { it.key == "framerate" }?.text) {
                     FrameRate.select(ctx, it)
@@ -424,6 +436,96 @@ private fun WideScreenCard(enabled: Boolean, unavailable: String?, onToggle: (Bo
                 onCheckedChange = onToggle,
             )
         }
+    }
+}
+
+@Composable
+private fun RenderCard(
+    effects: RenderOptions,
+    size: Pair<Int, Int>?,
+    wide: Boolean,
+    resolution: String?,
+    onChange: (RenderOptions) -> Unit,
+) {
+    val hint = remember(size, wide, resolution, effects.sr, effects.limit) {
+        if (effects.sr == Upscaling.OFF) return@remember ""
+        if (size == null) return@remember "仅在游戏分辨率低于显示区域时放大。"
+        val plan = RenderOptions.preview(size.first, size.second, wide, resolution, effects.limit)
+        when {
+            plan != null -> {
+                val ratio = String.format(Locale.ROOT, "%.2f", plan.outH.toDouble() / plan.h)
+                val steps = plan.upscaleSteps().size
+                val note = if (steps > 1) "分 $steps 次放大，开销较高。" else "最多放大到显示区域。"
+                "${if (wide) "全屏" else ""}预计：${plan.w} × ${plan.h} → ${plan.outW} × ${plan.outH}（约 $ratio×）。$note"
+            }
+            wide -> "绘制层已达到屏幕尺寸，无需放大。"
+            else -> "当前分辨率无需放大。可在下方选择较低的 16:9 分辨率并保存。"
+        }
+    }
+    Card(colors = glassCardColors(), border = glassCardBorder()) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Text("画面增强", fontWeight = FontWeight.SemiBold)
+            EffectPicker("抗锯齿", effects.aa, AntiAliasing.entries, { it.label }, {
+                when (it) {
+                    AntiAliasing.OFF -> "关闭"
+                    AntiAliasing.FXAA_2 -> "${it.label} · 轻量"
+                    AntiAliasing.FXAA -> "${it.label} · 均衡"
+                    AntiAliasing.FXAA_8 -> "${it.label} · 更密的边缘采样"
+                    AntiAliasing.SMAA -> "${it.label} · 保留细线"
+                    AntiAliasing.SMAA_ULTRA -> "${it.label} · 更长的边缘搜索"
+                }
+            }) { onChange(effects.copy(aa = it)) }
+            EffectPicker("超分辨率", effects.sr, Upscaling.entries, { it.label }, {
+                when (it) {
+                    Upscaling.OFF -> "关闭"
+                    Upscaling.EASU -> "FSR 1 EASU · 边缘自适应放大"
+                    Upscaling.SGSR -> "SGSR 1 · 移动端放大与锐化"
+                }
+            }) { onChange(effects.copy(sr = it)) }
+            if (effects.sr != Upscaling.OFF) {
+                EffectPicker("超分上限（每边）", effects.limit, UpscaleLimit.entries, { "${it.factor}×" }, {
+                    when (it) {
+                        UpscaleLimit.X2 -> "2× · 默认，单次放大"
+                        UpscaleLimit.X4 -> "4× · 最多两次放大"
+                        UpscaleLimit.X8 -> "8× · 最多三次，开销最高"
+                    }
+                }) { onChange(effects.copy(limit = it)) }
+            }
+            Text(
+                buildString {
+                    if (effects.aa.edgeTaps > 0) appendLine("点数指 FXAA 边缘滤波采样点，不是 MSAA 倍率。")
+                    if (hint.isNotEmpty()) appendLine(hint)
+                    append("下次启动生效，支持全屏。画面增强会增加 GPU 开销。")
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun <T : Enum<T>> EffectPicker(
+    title: String,
+    selected: T,
+    choices: List<T>,
+    label: (T) -> String,
+    detail: (T) -> String,
+    onPick: (T) -> Unit,
+) {
+    var picking by remember { mutableStateOf(false) }
+    Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        PickerButton(label(selected)) { picking = true }
+    }
+    if (picking) {
+        val byName = choices.associateBy { it.name }
+        ChoiceDialog(
+            title = title, choices = byName.keys.toList(), selected = selected.name, extra = null,
+            labelOf = { detail(byName.getValue(it)) },
+            onPick = { picking = false; onPick(byName.getValue(it)) },
+            onDismiss = { picking = false },
+        )
     }
 }
 
