@@ -73,8 +73,8 @@ object WideScreen {
         // 不同物理比例可能取整到同一个绘制层。画布宽度也要加入比较，否则点击可能错位。
         // 修改布局算法时应升级版本前缀，让旧数据先还原再计算。#4 没有 PROFILE，也走重算。
         val layer = desired?.let { "${it.layerW}x${it.layerH}" }
-        // v12 同时更新小镇面板和地牢相机，不能复用只包含一项修复的 v10 / v11 测试版缓存。
-        val profile = desired?.let { "v12:${it.canvas}:$layer" }
+        // v13 将面板加宽限定在出征地图，旧版写过的小镇布局和引擎必须一起还原、重算。
+        val profile = desired?.let { "v13:${it.canvas}:$layer" }
         val same = !p.contains(PENDING) && profile == p.getString(PROFILE, null) &&
             layer == p.getString(ACTIVE, null)
         val known = p.getStringSet(HASHES, null).orEmpty()

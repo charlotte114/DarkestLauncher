@@ -113,10 +113,9 @@ final class WideGeometry {
             case "canvasInt": word = mov(4, width); break;
             case "layerW": word = mov(0, layerW); break;
             case "layerH": word = mov(1, layerH); break;
-            case "scaleHi": word = high(9, (float) scale); break;
-            case "scaleLo": word = low(9, (float) scale); break;
+            // 以下常量由 LDR S 或 LDR W 读取，写入小端 float 原值，不能编码成 MOV 指令。
+            case "backgroundScale": word = Float.floatToIntBits((float) scale); break;
             // 地牢有自己的透视相机。保持高度和纵向视角，横向投影系数乘原宽 / 实宽。
-            // 以下四个常量由 LDR S 或 LDR W 读取，写入小端 float 原值，不能编码成 MOV 指令。
             case "raidScaleX": word = Float.floatToIntBits(1920f / canvas); break;
             case "rosterShift": word = Float.floatToIntBits(extra); break;
             case "centerShift": word = Float.floatToIntBits(extra / 2f); break;
