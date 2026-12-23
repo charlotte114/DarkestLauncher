@@ -11,13 +11,24 @@ import java.util.Locale
  * mod 目录的读写都在这里。
  *
  * 关键事实（从游戏 dex / 原生库确认）：
- *  - 游戏只在文件夹里存在 project.xml 时才把它当 mod  → 所以「禁用」= 把 project.xml 改名，
- *    这是全量可逆的，不动游戏私有存档，也不需要 root。
+ *  - 游戏只在文件夹里存在 project.xml 时才把它当 mod；移植层仍会准备禁用目录。
+ *    因此「禁用」同时改 project.xml.off 并把处于顶层、未隐藏的 MOD 目录前缀为
+ *    `.darkest-disabled-`，让运行时的顶层点目录过滤跳过整棵目录树。原目录名存回
+ *    ModInfo，启动器和存档顺序仍然认为它没改名；启用时恢复目录前缀和 project.xml。
  *  - 游戏启动时会跑 NxMods.prepareAll()，把 PC 格式 mod 转成手机版并写 .port-switch 指纹；
  *    启动器现在也能预转换（ModPreconvert，反射调同一个 prepare），启动前就转好，
  *    引擎看到指纹直接跳过。
  */
 class ModRepo {
+
+    companion object {
+        const val DISABLED_PREFIX = ".darkest-disabled-"
+
+        fun logicalId(dir: File): String = dir.name.removePrefix(DISABLED_PREFIX)
+
+        /** 即使外部文件管理器改了 project.xml，也只看隐藏前缀判断运行时是否会扫描。 */
+        fun hiddenByLauncher(dir: File): Boolean = dir.name.startsWith(DISABLED_PREFIX)
+    }
 
     private val metadataNames = setOf(
         "project.xml", "project.xml.off", "project.xml.broken",
@@ -58,8 +69,14 @@ class ModRepo {
         val list = ArrayList<ModInfo>()
         for (child in children) {
             if (!child.isDirectory) continue
-            if (child.name.startsWith(".")) continue
-            val info = read(child, File(marks, child.name).isFile) ?: continue
+            val hidden = child.name.startsWith(DISABLED_PREFIX)
+            val name = if (hidden) child.name.removePrefix(DISABLED_PREFIX) else child.name
+            if (!hidden && child.name.startsWith(".")) continue
+            if (name.isBlank()) continue
+            val legacy = File(root, name)
+            // 同类物理目录并存时不能凭逻辑同名导回两个，留下前缀名供人工恢复。
+            if (hidden && legacy.exists()) continue
+            val info = read(child, name, File(marks, name).isFile) ?: continue
             list.add(info)
         }
         return list.sortedWith(
@@ -67,7 +84,7 @@ class ModRepo {
         )
     }
 
-    private fun read(dir: File, prepared: Boolean): ModInfo? {
+    private fun read(dir: File, name: String, prepared: Boolean): ModInfo? {
         val on = File(dir, "project.xml")
         val off = File(dir, "project.xml.off")
         val xml = when {
@@ -120,32 +137,74 @@ class ModRepo {
             sizeBytes = bytes,
             modified = dir.lastModified(),
             notes = notes,
+            logicalName = name,
         )
     }
 
-    /** 启用 = 恢复 project.xml；禁用 = 改名 project.xml.off（游戏就不再认得这个文件夹） */
+    /** 启用 = 恢复隐藏的目录前缀和 project.xml；禁用 = 标记 project.xml.off 并隐藏顶层目录。 */
     fun setEnabled(info: ModInfo, enabled: Boolean): Boolean {
+        val root = Game.modsDir()
         val on = File(info.dir, "project.xml")
         val off = File(info.dir, "project.xml.off")
         return if (enabled) {
-            when {
-                on.isFile -> true
-                off.isFile -> off.renameTo(on)
-                else -> false
+            if (!hiddenByLauncher(info.dir)) {
+                // 外部搬入的可见目录或仍用旧开关的目录不因点启用而被改成隐藏。
+                when {
+                    on.isFile -> true
+                    off.isFile -> off.renameTo(on)
+                    else -> false
+                }
+            } else {
+                val visible = File(root, logicalId(info.dir))
+                // 名称被外部占用（或同名目录并存）时不要覆盖。
+                if (visible.exists()) return false
+                if (!info.dir.renameTo(visible)) return false
+                val targetOn = File(visible, "project.xml")
+                val targetOff = File(visible, "project.xml.off")
+                if (targetOn.isFile || (targetOff.isFile && targetOff.renameTo(targetOn))) true
+                else {
+                    info.dir.renameTo(visible)
+                    false
+                }
             }
         } else {
-            when {
+            val marked = when {
                 off.isFile -> true
                 on.isFile -> on.renameTo(off)
                 else -> false
             }
+            // 旧禁用目录没有 project.xml.off 时，维持现有扫描行为；文件改名失败也不隐藏，
+            // 否则丢失 project.xml 的目录会被扫描跳过，用户就看不到失败原因。
+            if (!marked) return false
+            if (info.dir.parentFile != root || info.dir.name.startsWith(DISABLED_PREFIX)) return true
+            val hidden = File(root, DISABLED_PREFIX + info.dir.name)
+            // 前缀只用于排重。另一个隐藏目录同名时不要跨目录覆盖或隐藏两份。
+            if (hidden.exists() || !info.dir.renameTo(hidden)) return true
+            true
         }
+    }
+
+    /** 兼容只改了 project.xml 后缀的旧禁用项：启动前让它们也进入运行时跳过的隐藏目录。 */
+    fun hideLegacyDisabled(): Int {
+        val root = Game.modsDir()
+        if (!root.isDirectory) return 0
+        var moved = 0
+        for (dir in root.listFiles().orEmpty()) {
+            if (!dir.isDirectory || dir.name.startsWith(".")) continue
+            val on = File(dir, "project.xml")
+            val off = File(dir, "project.xml.off")
+            if (on.isFile || !off.isFile) continue
+            val hidden = File(root, DISABLED_PREFIX + dir.name)
+            if (hidden.exists()) continue
+            if (dir.renameTo(hidden)) moved++
+        }
+        return moved
     }
 
     fun delete(info: ModInfo): Boolean {
         val ok = deleteTree(info.dir)
-        File(Game.switchMarks(), info.dir.name).delete()
-        deleteTree(File(Game.nxOriginals(), info.dir.name))
+        File(Game.switchMarks(), info.id).delete()
+        deleteTree(File(Game.nxOriginals(), info.id))
         return ok
     }
 
@@ -198,7 +257,7 @@ class ModRepo {
         val checkOverlaps = mods.count { it.enabled } >= 2
         val bufferA = ByteArray(64 * 1024)
         for (m in mods) {
-            var files = 0
+                        var files = 0
             var bytes = 0L
             val mark = File(Game.switchMarks(), m.id)
             // API 26 的 stat 只精确到秒，无法安全识别同秒等长覆盖，保留原版校验。
@@ -269,7 +328,7 @@ class ModRepo {
             }
         }
         dataOverrides.sortWith(compareByDescending<DataOverride> { it.ids.size }.thenBy { it.path })
-        return Analysis(
+        val analysis = Analysis(
             stats = stats,
             dataOverrides = orderedOverrides(dataOverrides, mods),
             stamps = stamps,
@@ -277,6 +336,7 @@ class ModRepo {
             duplicateTitles = titles.toList(),
             textureFiles = textureFiles,
         )
+        return analysis
     }
 
     private fun java.security.MessageDigest.updateFile(file: File, buffer: ByteArray) {

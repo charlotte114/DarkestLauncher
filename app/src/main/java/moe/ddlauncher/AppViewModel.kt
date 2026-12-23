@@ -134,7 +134,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 以前这两段是一个事务，慢的那步会把 mod 列表和数据包卡片一起拖住，看起来就是「启动卡一下」。
      */
     private var refreshJob: kotlinx.coroutines.Job? = null
-
     fun refresh() {
         if (launchJob?.isActive == true) return
         // 开关连点、切回前台时旧扫描可能更晚完成，取消旧协程，禁止它回填过期覆盖记录。
@@ -157,6 +156,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val t0 = android.os.SystemClock.elapsedRealtime()
             val fast = withContext(Dispatchers.IO) {
                 repo.ensureDir()
+                val hidden = repo.hideLegacyDisabled()
+                if (hidden > 0) DdLog.i(ctx, "mods", "启用过滤：隐藏 $hidden 个旧禁用目录")
                 val mods = scanMods()
                 val installed = DataPack.isInstalled(ctx)
                 ScanResult(
@@ -733,7 +734,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * （[launchGame] / [flushPendingSlotOrder]），否则「建完档又拖了一下」会把顺序丢掉。
      */
     private fun queueIfNoSave(slot: Int, loadOrder: List<ModInfo>) {
-        val enabled = loadOrder.filter { it.enabled }.map { it.dir.name }
+        val enabled = loadOrder.filter { it.enabled }.map { it.id }
         if (enabled.isEmpty()) return
         if (SaveSlots.gameFile(slot).isFile) return
         setPendingOrder(slot, enabled)
@@ -837,11 +838,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     DdLog.i(ctx, "modorder", "manual slot=$slot: ${r.summary}")
                     r.notes.forEach { DdLog.i(ctx, "modorder", it) }
                     // 没建档：记下顺序，等玩家进游戏建完档回来自动补写（只记启用中的）
-                    if (r.noSaveYet) setPendingOrder(slot, ordered.filter { it.enabled }.map { it.dir.name })
+                    if (r.noSaveYet) setPendingOrder(slot, ordered.filter { it.enabled }.map { it.id })
                     // 真写进存档了才清暂存；结构不认识时保留，别静默丢掉排好的顺序
                     else if (r.saves > 0 && r.skipped.isEmpty()) clearPendingOrder(slot)
                     val names = ordered.filter { it.enabled }
-                        .map { m -> m.title.trim().ifBlank { m.dir.name } }
+                        .map { m -> m.title.trim().ifBlank { m.id } }
                     buildString {
                         append(r.summary)
                         if (r.noSaveYet) {
@@ -1194,13 +1195,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val names = suspects.map { it.dirName }.toSet()
-        val targets = _state.value.mods.filter { it.dir.name in names && it.enabled }
+        val targets = _state.value.mods.filter { it.id in names && it.enabled }
         if (targets.isEmpty()) {
             note("这些 MOD 已经处于禁用状态")
             return
         }
         runCatching {
-            org.json.JSONArray(targets.map { it.dir.name }).toString()
+            org.json.JSONArray(targets.map { it.id }).toString()
         }.onSuccess { saved ->
             ctx.getSharedPreferences("crash-debug", 0).edit()
                 .putString("suspect-disabled", saved)
@@ -1228,7 +1229,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             note("没有需要恢复的 MOD")
             return
         }
-        val targets = _state.value.mods.filter { it.dir.name in names && !it.enabled }
+        val targets = _state.value.mods.filter { it.id in names && !it.enabled }
         if (targets.isEmpty()) {
             note("这些 MOD 已经恢复或已被删除")
             return
@@ -1423,7 +1424,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (!file.isFile) return@forEach
                     val rank = ids.withIndex().associate { it.value to it.index }
                     // 按当时记下的顺序重排，磁盘上已经没有的 mod 自动忽略
-                    val ordered = mods.sortedBy { rank[it.dir.name] ?: Int.MAX_VALUE }
+                    val ordered = mods.sortedBy { rank[it.id] ?: Int.MAX_VALUE }
                     val r = runCatching { ModOrderSync.sync(ordered, slot) }.getOrNull()
                     DdLog.i(ctx, "modorder", "flush slot=$slot ${r?.summary ?: "失败"}")
                     r?.notes?.forEach { DdLog.i(ctx, "modorder", "  $it") }
@@ -1450,10 +1451,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val at = v as? Long ?: 0L
             // 目录已经不在了（在启动器里删的、或外部文件管理器删的）就顺手清掉记录，
             // 工坊页不再显示「已安装」。没有 dir_ 记录的老条目（0.4.0 之前）没法校验，保持原样。
-            val dirName = prefs.getString("dir_$id", null)
-            if (dirName != null && !File(root, dirName).isDirectory) {
+            val storedName = prefs.getString("dir_$id", null)
+            val dirName = storedName?.removePrefix(ModRepo.DISABLED_PREFIX)
+            val visible = dirName?.let { matchInstalledModDir(root, it) }
+            if (storedName != null && visible == null) {
                 prefs.edit().remove(id.toString()).remove("dir_$id").apply()
                 return@mapNotNull null
+            }
+            if (dirName != null && storedName != visible) {
+                prefs.edit().putString("dir_$id", visible).apply()
             }
             id to at
         }.toMap()
@@ -1471,16 +1477,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         all.forEach { (k, v) ->
             if (!k.startsWith("dir_")) return@forEach
             val id = k.removePrefix("dir_").toLongOrNull() ?: return@forEach
-            val name = v as? String ?: return@forEach
+            val storedName = v as? String ?: return@forEach
+            val name = ModRepo.logicalId(File(storedName))
             // 目录已经没了的记录：跳过并清掉，检查更新不再把它们算进来
-            if (!File(root, name).isDirectory) {
+            val matched = matchInstalledModDir(root, name ?: storedName)
+            if (matched == null) {
                 prefs.edit().remove(id.toString()).remove("dir_$id").apply()
                 return@forEach
             }
             val installedAt = (all[id.toString()] as? Long) ?: 0L
-            out[name] = id to installedAt
+            out[matched] = id to installedAt
         }
         return out
+    }
+
+    /** 工坊记录可能来自改名前的禁用目录；真实路径统一成启动器界面的逻辑目录名。 */
+    private fun matchInstalledModDir(root: File, name: String): String? {
+        if (name.isBlank() || name != name.trim() || '/' in name || '\\' in name) return null
+        if (File(root, name).isDirectory) return name
+        if (File(root, ModRepo.DISABLED_PREFIX + name).isDirectory) return name
+        return null
     }
 
     /** 主界面「检查工坊更新」：批量问一次工坊的 time_updated，比本地记录新就算有更新 */
@@ -1537,8 +1553,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 优先级：显式指定 > prefs 记的目录名 > 扫 project.xml 里的 PublishedFileId
             // 最后这条是为了 0.4.0 装过的老 mod —— 那时候还没记 dir_<id>，
             // 不兜底就会在前面加一份「标题 (2)」出来。
-            val dirName = preferDir
+            val dirName = preferDir?.removePrefix(ModRepo.DISABLED_PREFIX)
                 ?: prefs.getString("dir_$id", null)
+                    ?.removePrefix(ModRepo.DISABLED_PREFIX)
                 ?: withContext(Dispatchers.IO) {
                     runCatching {
                         repo.scan()
@@ -1547,7 +1564,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             ?.dir?.name
                     }.getOrNull()
                 }
-            val label = dirName ?: "工坊 $id"
+            val label = dirName?.removePrefix(ModRepo.DISABLED_PREFIX) ?: "工坊 $id"
             _state.update { it.copy(updateBusy = true, updateStatus = "准备 $label") }
             val result = runCatching {
                 performInstall(ctx, id, dirName) { text ->
@@ -1557,7 +1574,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(updateBusy = false, updateStatus = null) }
             result.onSuccess { res ->
                 DdLog.i(ctx, "upd", "install id=$id dir=$dirName ok=${res.ok} msg=${res.message}")
-                if (res.ok && dirName != null) _state.update { it.copy(updates = it.updates - dirName) }
+                if (res.ok && dirName != null) {
+                    val installedName = res.dirName ?: dirName
+                    _state.update {
+                        it.copy(updates = it.updates - dirName - installedName)
+                    }
+                }
                 note(if (res.ok) res.message else "安装失败：${res.message}")
                 refresh()
             }.onFailure { e ->
@@ -1621,7 +1643,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (res.ok) {
             prefs.edit()
                 .putLong(item.id.toString(), item.updated)
-                .putString("dir_${item.id}", res.dirName ?: preferDir)
+                .putString("dir_${item.id}", res.dirName ?: preferDir?.removePrefix(ModRepo.DISABLED_PREFIX))
                 .apply()
         }
         res
@@ -2822,6 +2844,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prep = withContext(Dispatchers.IO) {
             check(DataPack.isInstalled(ctx)) { "还没有导入数据包，请先导入游戏本体。" }
             repo.ensureDir()
+            // 早先禁用只改清单后缀；旧条目在拉起新 :nx 前隐藏。已显示的项目目录名不变。
+            val hidden = repo.hideLegacyDisabled()
+            if (hidden > 0) DdLog.i(ctx, "mods", "启用过滤：启动前隐藏 $hidden 个旧禁用目录")
             stage("数据包")
             val snap = groupStore.also { it.invalidate() }.snapshot()
             val slot = snap.activeSlot
@@ -2903,6 +2928,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // 未参与本次转换的目录也可能被外部改动。只有前后快照一致的旧结果
                     // 和本轮成功的目录才可复用。失败、缺少清单和标记的目录下次继续校验。
                     val completed = result.results.associate { it.id to it.ok }
+                    if (result.okCount > 0) {
+                        // 临时恢复原目录转换会留下原目录名的指纹；隐藏目录后续按逻辑名复用。
+                        result.results.filter { it.ok }.forEach { r ->
+                            current.enabled.filter { it.id == r.id }.forEach { mod ->
+                                if (ModRepo.hiddenByLauncher(mod.dir)) {
+                                    val mark = File(Game.switchMarks(), mod.dir.name)
+                                    val logical = File(Game.switchMarks(), mod.id)
+                                    if (mark.isFile && !logical.exists()) runCatching { mark.copyTo(logical) }
+                                }
+                            }
+                        }
+                    }
                     ModPreconvert.remember(ctx, current.analysis.stamps.filter { (id, stamp) ->
                         completed[id] ?: (initialStamps[id] == stamp)
                     })
@@ -2917,6 +2954,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 转换后的 DDS 大小才是实际的读取需求。两项共用 exefs/main，必须一起校验、
             // 还原并写入；失败时不得把镜像或不匹配的布局交给游戏进程。
             WideScreen.prepare(ctx, textures.limit) { gamePids().isEmpty() }
+            // 画面切换会临时卸下功能补丁；不需要改动引擎时 prepare 会早返回，所以每次启动都在这里补装。
+            if (FeaturePatch.apply(DataPack.dir(ctx))) {
+                DdLog.i(ctx, "feature", "已启用小镇角色面板连续切换")
+            }
             textures.record(ctx)
             stage("画面")
             val ordered = current.ordered
@@ -2935,7 +2976,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (prep.sync != null) {
             // 没建档就记下这份顺序，等这次进游戏建完档、回到启动器时自动补写
             if (prep.sync.noSaveYet) {
-                setPendingOrder(prep.slot, prep.ordered.filter { it.enabled }.map { it.dir.name })
+                setPendingOrder(prep.slot, prep.ordered.filter { it.enabled }.map { it.id })
                 DdLog.i(ctx, "modorder", "存档 ${prep.slot + 1} 还没建，顺序已暂存（${prep.ordered.count { it.enabled }} 个）")
             } else if (prep.sync.saves > 0 && prep.sync.skipped.isEmpty() &&
                 pendingSlotOrder.containsKey(prep.slot)

@@ -1,6 +1,7 @@
 package moe.ddlauncher;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -13,6 +14,7 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -172,9 +174,77 @@ final class WidePatch {
         return hex.toString();
     }
 
+    private static final java.util.Map<String, byte[]> patchAssets = new java.util.concurrent.ConcurrentHashMap<>();
+    static byte[] patchSnapshot(InputStream input) throws IOException {
+        byte[] data = input.readAllBytes();
+        String sum = hash(data);
+        byte[] cached = patchAssets.get(sum);
+        if (cached != null && Arrays.equals(cached, data)) return cached;
+        patchAssets.put(sum, data);
+        return data;
+    }
+    static InputStream patchStream(byte[] bytes) { return new ByteArrayInputStream(bytes); }
+
     static Set<String> apply(File root, InputStream patch, WideGeometry desired,
                              int textureMiB, boolean wasWide, Set<String> known, boolean sameProfile,
                              Consumer<Set<String>> beforeCommit) throws IOException {
+        byte[] originalTable = patch.readAllBytes();
+        if (root != null && desired != null && sameProfile && textureMiB == TextureReadLimit.STOCK) {
+            String gp = geometryName(desired);
+            if (reuseVerified(root, originalTable, desired, known, gp, gp)) return known;
+        }
+        try (InputStream copy = new ByteArrayInputStream(originalTable)) {
+            Set<String> next = applyOld(root, copy, desired, textureMiB, wasWide, known, sameProfile, beforeCommit);
+            if (desired != null && textureMiB == TextureReadLimit.STOCK) {
+                String g = geometryName(desired);
+                PictureSnapshot.INSTANCE.writeFinished(root, desired, textureMiB, g, g, next, originalTable);
+            }
+            return next;
+        }
+    }
+
+    private static String geometryName(WideGeometry g) {
+        return "v13:" + GeometryKey.INSTANCE.geometry(g.displayW, g.displayH, TextureReadLimit.STOCK) + ":" + g.layerW + "x" + g.layerH;
+    }
+
+    /** Check each actual file after this process completed and verified the same image. */
+    static boolean reuseVerified(File root, byte[] patch, WideGeometry geometry, Set<String> known,
+                                 String profile, String layer) throws IOException {
+        if (!PictureSnapshot.INSTANCE.matches(root, patch, geometry, known, TextureReadLimit.STOCK, profile, layer)) return false;
+        List<Target> targets = readTargets(patch);
+        if (targets.size() != 23 || !targets.get(0).binary) return false;
+        Set<String> baseline = new HashSet<>();
+        for (Target t : targets) {
+            File file = new File(root, t.name);
+            if (!file.isFile() || file.length() > 20 * 1024 * 1024) return false;
+            byte[] disk = Files.readAllBytes(file.toPath());
+            String key = t.name + ":" + hash(disk);
+            if (!known.contains(key) && !key.equals(t.name + ":" + t.original)) return false;
+            if (!t.binary) baseline.add(t.name + ":" + t.original);
+        }
+        if (baseline.size() != 22 || !known.containsAll(baseline)) return false;
+        // Keep only the exact feature-enabled engine, without detaching it for a read check.
+        File engine = new File(root, "exefs/main");
+        return engine.isFile() && FeaturePatch.isMarked(Files.readAllBytes(engine.toPath()));
+    }
+
+    private static List<Target> readTargets(byte[] patch) throws IOException {
+        List<Target> out = new ArrayList<>();
+        try (var r = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(patch), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                if (line.startsWith("@")) out.add(new Target(line));
+                else if (out.isEmpty()) throw new IOException("宽屏补丁缺少文件头");
+                else out.get(out.size()-1).changes.add(new Edit(line, out.get(out.size()-1).binary));
+            }
+        }
+        return out;
+    }
+
+    private static Set<String> applyOld(File root, InputStream patch, WideGeometry desired,
+                                       int textureMiB, boolean wasWide, Set<String> known, boolean sameProfile,
+                                       Consumer<Set<String>> beforeCommit) throws IOException {
         List<Target> files = new ArrayList<>();
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(patch, StandardCharsets.UTF_8))) {
@@ -183,19 +253,22 @@ final class WidePatch {
                 if (line.isEmpty() || line.startsWith("#")) continue;
                 if (line.startsWith("@")) files.add(new Target(line));
                 else {
+                    if (files.isEmpty()) throw new IOException("宽屏补丁缺少文件头");
                     Target target = files.get(files.size() - 1);
                     target.changes.add(new Edit(line, target.binary));
                 }
             }
         }
         // 1 个引擎和 22 个布局是一套，包括平台优先读取的 overlay 小镇面板。
-        if (files.size() != 23 || !files.get(0).binary) throw new IOException("画面补丁不完整");
+        if (files.size() != 23 || !files.get(0).binary) {
+            throw new IOException("宽屏补丁不完整");
+        }
         List<Path> staged = new ArrayList<>();
         List<Path> destinations = new ArrayList<>();
         Set<String> current = new HashSet<>();
         Set<String> next = new HashSet<>();
         try {
-            for (Target target : files) {
+        for (Target target : files) {
                 // 普通模式只调整贴图读取容量时，不读取或覆盖玩家自定义的布局。
                 if (!target.binary && desired == null && !wasWide) continue;
                 boolean active = desired != null || (target.binary && textureMiB != TextureReadLimit.STOCK);
@@ -250,4 +323,5 @@ final class WidePatch {
             for (Path tmp : staged) Files.deleteIfExists(tmp);
         }
     }
+
 }

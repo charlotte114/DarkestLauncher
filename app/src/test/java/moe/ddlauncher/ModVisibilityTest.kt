@@ -1,0 +1,94 @@
+package moe.ddlauncher
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+
+class ModVisibilityTest {
+    private fun mod(root: File, name: String, enabled: Boolean = true): File {
+        val dir = File(root, name)
+        dir.mkdirs()
+        File(dir, if (enabled) "project.xml" else "project.xml.off")
+            .writeText("<project><Title>$name</Title></project>")
+        return dir
+    }
+
+    @Test
+    fun hiddenDisabledModKeepsLogicalNameAndRestores() {
+        val root = Files.createTempDirectory("dd-mods-test").toFile()
+        try {
+            Game.alternateModsDir = root
+            val active = mod(root, "Enabled")
+            val disabled = mod(root, "Disabled")
+            val repo = ModRepo()
+            assertTrue(repo.setEnabled(disabledInfo(disabled, true), false))
+            val hidden = File(root, ModRepo.DISABLED_PREFIX + "Disabled")
+            assertFalse(disabled.exists())
+            assertFalse(File(hidden, "project.xml").exists())
+            assertTrue(File(hidden, "project.xml.off").isFile)
+            assertTrue(active.isDirectory)
+
+            val info = repo.scan().single { it.id == "Disabled" }
+            assertEquals(hidden, info.dir)
+            assertEquals("Disabled", info.titleKey)
+            assertFalse(info.enabled)
+
+            assertTrue(repo.setEnabled(info, true))
+            assertTrue(File(disabled, "project.xml").isFile)
+            assertFalse(hidden.exists())
+            assertEquals("Disabled", repo.scan().single { it.id == "Disabled" }.id)
+            assertTrue(repo.setEnabled(disabledInfo(disabled, true), true))
+        } finally {
+            Game.alternateModsDir = null
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyOffOnlyIsHiddenBeforeLaunch() {
+        val root = Files.createTempDirectory("dd-mods-test").toFile()
+        try {
+            Game.alternateModsDir = root
+            val dir = mod(root, "Legacy", enabled = false)
+            assertEquals(1, ModRepo().hideLegacyDisabled())
+            assertFalse(dir.exists())
+            assertTrue(File(root, ModRepo.DISABLED_PREFIX + "Legacy/project.xml.off").isFile)
+            assertEquals(0, ModRepo().hideLegacyDisabled())
+            val oldMissing = mod(root, "OldMissing", enabled = false)
+            val info = ModRepo().scan().single { it.id == "OldMissing" }
+            // 旧式 off-only 禁用目录可在没有隐藏前缀时直接打开。
+            assertTrue(ModRepo().setEnabled(info, true))
+            assertTrue(File(oldMissing, "project.xml").isFile)
+            assertFalse(oldMissing.name.startsWith(ModRepo.DISABLED_PREFIX))
+        } finally {
+            Game.alternateModsDir = null
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun runtimeFilterSkipsLauncherHiddenDirectory() {
+        val root = Files.createTempDirectory("dd-mods-test").toFile()
+        try {
+            Game.alternateModsDir = root
+            val enabled = mod(root, "A")
+            val disabled = mod(root, "B", enabled = false)
+            ModRepo().setEnabled(disabledInfo(disabled, false), false)
+            mod(root, ".port-nx-original")
+            val visibleAsRuntime = root.listFiles().orEmpty().filter {
+                it.isDirectory && !it.name.startsWith(".")
+            }
+            assertEquals(listOf(enabled), visibleAsRuntime)
+            assertTrue(File(root, ModRepo.DISABLED_PREFIX + "B").isDirectory)
+        } finally {
+            Game.alternateModsDir = null
+            root.deleteRecursively()
+        }
+    }
+
+    private fun disabledInfo(dir: File, enabled: Boolean) =
+        ModInfo(dir, dir.name, "", "", "", emptyList(), "", null, enabled, false, 0, 0, 0, emptyList())
+}

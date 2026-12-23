@@ -24,6 +24,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import moe.ddlauncher.ui.DDLTheme
+import moe.ddlauncher.ui.FirstRunNoticeDialog
 import moe.ddlauncher.ui.GameSettingsScreen
 import moe.ddlauncher.ui.ModsApp
 import moe.ddlauncher.ui.SettingsScreen
@@ -47,6 +48,11 @@ class MainActivity : ComponentActivity() {
                 val ws by vm.ws.collectAsStateWithLifecycle()
                 val login by vm.login.collectAsStateWithLifecycle()
                 val opts by vm.opts.collectAsStateWithLifecycle()
+                val appCtx = LocalContext.current
+                // 首次安装（或卸载重装）后提醒一次：本软件免费，花钱买到的请退款
+                var showFirstRunNotice by remember {
+                    mutableStateOf(FirstRunNotice.shouldShow(appCtx))
+                }
                 var showWorkshop by remember { mutableStateOf(false) }
                 var showSettings by remember { mutableStateOf(false) }
                 var showGameSettings by remember { mutableStateOf(false) }
@@ -59,7 +65,6 @@ class MainActivity : ComponentActivity() {
                 // 启动时静默查一次启动器更新：有新版本才弹窗，忽略过的版本或没网都不打扰
                 LaunchedEffect(Unit) { vm.checkLauncherUpdate(prompt = true) }
 
-                val appCtx = LocalContext.current
                 // 返回键退出确认：常驻，游戏进程起来后自动把返回键接管掉
                 LaunchedEffect(Unit) {
                     ExitOverlay.start(appCtx)
@@ -253,16 +258,26 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                state.updatePrompt?.let { prompt ->
-                    UpdatePromptDialog(
-                        release = prompt,
-                        currentVersion = "启动器 ${AppViewModel.LAUNCHER_VERSION}",
-                        downloading = state.launcherUpdate.downloading,
-                        progress = state.launcherUpdate.progress,
-                        onUpdate = { vm.installUpdateFromPrompt() },
-                        onLater = { vm.dismissUpdatePrompt() },
-                        onSkipVersion = { vm.dismissUpdatePromptForever() },
+                if (showFirstRunNotice) {
+                    // 首次安装提醒优先于更新弹窗；确认后再显示可能存在的更新提示
+                    FirstRunNoticeDialog(
+                        onConfirm = {
+                            FirstRunNotice.markShown(appCtx)
+                            showFirstRunNotice = false
+                        },
                     )
+                } else {
+                    state.updatePrompt?.let { prompt ->
+                        UpdatePromptDialog(
+                            release = prompt,
+                            currentVersion = "启动器 ${AppViewModel.LAUNCHER_VERSION}",
+                            downloading = state.launcherUpdate.downloading,
+                            progress = state.launcherUpdate.progress,
+                            onUpdate = { vm.installUpdateFromPrompt() },
+                            onLater = { vm.dismissUpdatePrompt() },
+                            onSkipVersion = { vm.dismissUpdatePromptForever() },
+                        )
+                    }
                 }
             }
         }

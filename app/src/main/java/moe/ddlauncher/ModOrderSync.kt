@@ -161,7 +161,7 @@ object ModOrderSync {
         }
 
         for (mod in ordered) {
-            val name = mod.title.ifBlank { mod.dir.name }
+            val name = mod.title.ifBlank { mod.id }
             if (!used.add(name)) continue
             put(name, LOCAL_SOURCE)
         }
@@ -294,7 +294,7 @@ object ModOrderSync {
     /** 工坊 mod 在存档里可能记 folder 名，也可能记 PublishedFileId */
     private fun candidateNames(mod: ModInfo): List<String> = buildList {
         mod.title.trim().takeIf { it.isNotEmpty() }?.let(::add)
-        mod.dir.name.takeIf { it.isNotBlank() }?.let(::add)
+        mod.id.takeIf { it.isNotBlank() }?.let(::add)
         mod.workshopId.trim().takeIf { it.isNotEmpty() }?.let(::add)
     }
 }

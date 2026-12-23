@@ -8,14 +8,16 @@ import java.io.File
  * 实测出来的关键路径全部集中在这里。
  */
 object Game {
-    const val PKG = BuildConfig.APPLICATION_ID
+    const val PKG = "com.darkestdungeon.launcher"
     const val saveBackups = "DarkestSaves"
     const val modBackups = "DarkestMods"
     const val LAUNCH_ACTIVITY = "ru.darkest.port.NxActivity"
 
-    /** mod 目录：公开可写，第三方 App 拿到「所有文件访问」即可读写 */
-    fun modsDir(): File =
-        File(Environment.getExternalStorageDirectory(), "Android/media/$PKG/mods")
+    /** mod 目录：公开可写，第三方 App 拿到「所有文件访问」即可读写。测试时可指定临时目录。 */
+    @Volatile var alternateModsDir: File? = null
+
+    fun modsDir(): File = alternateModsDir
+        ?: File(Environment.getExternalStorageDirectory(), "Android/media/$PKG/mods")
 
     /** 移植层的转换指纹：每个已转换的 mod 在这里留一个文件 */
     fun switchMarks(): File = File(modsDir(), ".port-switch")
@@ -54,14 +56,16 @@ data class ModInfo(
     val modified: Long,
     val notes: List<String>,
     val customName: String = "",
+    /** 目录对运行时隐藏时保留用户原来的目录名；不含目录物理前缀。 */
+    val logicalName: String = dir.name,
 ) {
-    val id: String get() = dir.name
-    val originalName: String get() = title.trim().ifBlank { dir.name }
+    val id: String get() = logicalName
+    val originalName: String get() = title.trim().ifBlank { logicalName }
     val displayName: String get() = customName.trim().ifBlank { originalName }
     val hasCustomName: Boolean get() = customName.trim().isNotBlank() && customName.trim() != originalName
 
     /** 游戏按 project.xml 的 <Title> 登记 mod（见 ModOrderSync），缺 Title 时退回目录名。 */
-    val titleKey: String get() = title.trim().ifBlank { dir.name }
+    val titleKey: String get() = title.trim().ifBlank { logicalName }
 }
 
 data class GameInfo(

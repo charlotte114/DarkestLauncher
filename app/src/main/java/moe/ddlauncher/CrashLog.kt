@@ -113,7 +113,7 @@ object CrashLog {
                 ModSnapshot(
                     order = index + 1,
                     title = mod.title,
-                    dirName = mod.dir.name,
+                    dirName = mod.id,
                     workshopId = mod.workshopId,
                     version = mod.version,
                 )

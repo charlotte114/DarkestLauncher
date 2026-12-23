@@ -16,6 +16,7 @@ data class ModGroup(val id: String, val name: String)
  *  - 和 mod 放在一起，卸载重装启动器也不会丢（mods 目录在 Android/media 下）；
  *  - 点号开头 + 不是目录，ModRepo.scan() 和游戏都不会把它当 mod。
  * 写不进去（没给权限）时退回应用外部目录，读的时候两边都看。
+ * 隐藏 MOD 目录用 `.darkest-disabled-` 前缀；启动器仍以不带该前缀的逻辑名存储分组/顺序。
  */
 class ModGroups(context: Context) {
 
@@ -116,6 +117,9 @@ class ModGroups(context: Context) {
 
     fun snapshot(): Snapshot = cached ?: load().also { cached = it }
 
+    /** 禁用目录改名后，用原有逻辑名读取分组，不重写用户已保存的数据。 */
+    private fun logicalId(id: String): String = id.removePrefix(ModRepo.DISABLED_PREFIX)
+
     /** 磁盘上可能被外部改过（比如用户清了 mods），强制重读 */
     fun invalidate() {
         cached = null
@@ -138,14 +142,15 @@ class ModGroups(context: Context) {
             val assign = HashMap<String, String>()
             for (key in assignJson.keys()) {
                 val v = assignJson.optString(key)
-                if (v.isNotBlank() && groups.any { it.id == v }) assign[key] = v
+                val id = logicalId(key)
+                if (v.isNotBlank() && groups.any { it.id == v }) assign[id] = v
             }
             val orderJson = root.optJSONObject("order") ?: JSONObject()
             val order = HashMap<String, List<String>>()
             for (key in orderJson.keys()) {
                 val arr = orderJson.optJSONArray(key) ?: continue
                 val ids = ArrayList<String>()
-                for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let { ids.add(it) }
+                for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let { ids.add(logicalId(it)) }
                 order[key] = ids
             }
             // 存档槽位顺序：{"slotOrder": {"0": [...], "1": [...]}, "activeSlot": 0}
@@ -157,7 +162,7 @@ class ModGroups(context: Context) {
                     val slot = key.toIntOrNull() ?: continue
                     val arr = slotJson.optJSONArray(key) ?: continue
                     val ids = ArrayList<String>()
-                    for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let { ids.add(it) }
+                    for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let { ids.add(logicalId(it)) }
                     if (ids.isNotEmpty()) slotOrder[slot] = ids
                 }
             }
@@ -166,7 +171,7 @@ class ModGroups(context: Context) {
                 if (legacy != null) {
                     val ids = ArrayList<String>()
                     for (i in 0 until legacy.length()) {
-                        legacy.optString(i).takeIf { it.isNotBlank() }?.let { ids.add(it) }
+                        legacy.optString(i).takeIf { it.isNotBlank() }?.let { ids.add(logicalId(it)) }
                     }
                     if (ids.isNotEmpty()) slotOrder[0] = ids
                 }

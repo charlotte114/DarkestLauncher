@@ -6,10 +6,12 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
 /** 一次启动只计算一套尺寸，供 Android 绘制层、引擎投影和布局共用。 */
-final class WideGeometry {
+public final class WideGeometry {
     final int layerW, layerH;
+    final int displayW, displayH;
     final float canvas;
-    private final int width, extra, margin, loadY;
+    private final int width;
+    private final int extra, margin, loadY;
     private final double scale;
 
     static boolean supports(int w, int h) {
@@ -18,8 +20,10 @@ final class WideGeometry {
         return h > 0 && w * 9L > h * 16L && w * 5L <= h * 12L;
     }
 
-    WideGeometry(int w, int h) {
+    public WideGeometry(int w, int h) {
         if (!supports(w, h)) throw new IllegalArgumentException("不支持的宽高比");
+        displayW = w;
+        displayH = h;
         // 原运行时将宽高向下对齐到偶数，引擎又会把超过 1920 宽的目标退回 16:9。
         // 在 800 高附近找最接近屏幕比例的偶数对。误差相同优先靠近 800，避免
         // 高分屏无谓增加渲染开销。比较交叉乘积，不依赖浮点数是否恰好相等。
@@ -137,4 +141,5 @@ final class WideGeometry {
         }
         return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(word).array();
     }
+
 }

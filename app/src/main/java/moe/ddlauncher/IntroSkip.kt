@@ -94,8 +94,11 @@ object IntroSkip {
     private fun backupOf(file: File): File =
         File(file.parentFile, file.name + BACKUP_SUFFIX)
 
+    @Volatile private var placeholderCache: ByteArray? = null
+
     private fun placeholderBytes(ctx: Context): ByteArray? =
-        runCatching { ctx.assets.open(PLACEHOLDER).use { it.readBytes() } }.getOrNull()
+        placeholderCache ?: runCatching { ctx.assets.open(PLACEHOLDER).use { it.readBytes() } }
+            .getOrNull()?.also { placeholderCache = it }
 
     fun status(ctx: Context): Status {
         val timings = timingStates(ctx)
@@ -440,9 +443,19 @@ object IntroSkip {
      */
     fun applySavedPreference(ctx: Context): String? {
         if (!prefs(ctx).getBoolean(PREF_KEY, false)) return null
-        val now = status(ctx)
-        if (!now.available || now.enabled) return null
-        return setEnabled(ctx, true)
+        return runCatching {
+            // 只查恢复所需项；不读开屏贴图和视频内容来生成状态。
+            val timings = timingStates(ctx)
+            val ready = timings.any { it.available } && timings.filter { it.available }.all { it.patched }
+            val video = videoTargets.any { videoFile(ctx, it).isFile || backupOf(videoFile(ctx, it)).isFile }
+            val splashes = splashTargets.any { videoFile(ctx, it).isFile || backupOf(videoFile(ctx, it)).isFile }
+            // 流程时长已是目标值，视频和贴图没有备份残留即可。无需为了一个只读判断
+            // 重新解码视频大小或生成 DXT 贴图；残余副本仍走完整修复，恢复原版也仍走完整恢复。
+            if (ready && !video && !splashes) null else setEnabled(ctx, true)
+        }.getOrElse {
+            DdLog.e(ctx, "introskip", it)
+            "修改开屏设置失败：${it.message ?: it.javaClass.simpleName}"
+        }
     }
 
     /** 旧版本留下的视频替换残留已经不用了。 */
