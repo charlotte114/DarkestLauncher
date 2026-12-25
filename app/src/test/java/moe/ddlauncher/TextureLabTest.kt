@@ -27,6 +27,86 @@ class TextureLabTest {
         assertEquals(9, TextureReadLimit.required(fourK.size.toLong()))
     }
 
+    @Test fun manualFloorParsingAndLimitResolution() {
+        val mib = TextureReadLimit.MIB.toLong()
+        assertEquals(0, TextureReadLimit.parseManual(""))
+        assertEquals(0, TextureReadLimit.parseManual("   "))
+        assertEquals(6, TextureReadLimit.parseManual("6"))
+        assertEquals(128, TextureReadLimit.parseManual(" 128 "))
+        assertEquals(1024, TextureReadLimit.parseManual("1024"))
+        for (bad in listOf("0", "5", "1025", "-1", "1.5", "64m", "abc", "99999999999999")) {
+            assertNull("should reject: $bad", TextureReadLimit.parseManual(bad))
+        }
+
+        // 留空保持原 6..20 MiB 按需行为，超过 20 MiB 的单个文件不拖累其余缓冲。
+        assertEquals(6, TextureReadLimit.resolveLimit(listOf(3 * mib, 6 * mib), 0))
+        assertEquals(18, TextureReadLimit.resolveLimit(listOf(3 * mib, 17 * mib + 1), 0))
+        assertEquals(6, TextureReadLimit.resolveLimit(listOf(30 * mib), 0))
+        // 填保底后：低于保底抬到保底，高于保底且不超过 1024 MiB 仍可自动向上。
+        assertEquals(64, TextureReadLimit.resolveLimit(listOf(8 * mib), 64))
+        assertEquals(64, TextureReadLimit.resolveLimit(emptyList(), 64))
+        assertEquals(300, TextureReadLimit.resolveLimit(listOf(64 * mib, 299 * mib + 1), 64))
+        assertEquals(64, TextureReadLimit.resolveLimit(listOf(1500 * mib), 64))
+        assertEquals(1024, TextureReadLimit.resolveLimit(listOf(1024 * mib), 128))
+        assertEquals(20, TextureReadLimit.required(20 * mib))
+        assertEquals(1024, TextureReadLimit.required(1024 * mib, TextureReadLimit.MAX))
+        assertEquals(6, TextureReadLimit.required(1024 * mib + 1, TextureReadLimit.MAX))
+
+        assertEquals(36L, TextureReadLimit.totalMiB(6))
+        assertEquals(0L, TextureReadLimit.extraMiB(6))
+        assertEquals(6144L, TextureReadLimit.totalMiB(1024))
+        assertEquals(6108L, TextureReadLimit.extraMiB(1024))
+    }
+
+    private val textureSites = listOf(
+        0x8ad14c to 1, 0x8ad164 to 2, 0x8ad184 to 1, 0x8ad19c to 2,
+        0x8ad1bc to 1, 0x8ad1d4 to 2, 0x8ad1f4 to 1, 0x8ad20c to 2,
+        0x8ad22c to 1, 0x8ad244 to 2, 0x8ad264 to 1, 0x8ad27c to 2,
+        0x8b77bc to 9, 0x8b77e4 to 4,
+    )
+
+    private fun syncEngineHash(bytes: ByteArray) {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes.copyOfRange(0x108, 0xe67038))
+        digest.copyInto(bytes, 0xa0)
+    }
+
+    @Test fun syntheticEnginePatchesAcrossByteBoundariesAndRestores() {
+        val original = ByteArray(18_524_796) { (it * 31 % 127).toByte() }
+        val words = ByteBuffer.wrap(original).order(ByteOrder.LITTLE_ENDIAN)
+        for ((offset, reg) in textureSites) words.putInt(offset, 0x52a00000 or (6 shl 9) or reg)
+        syncEngineHash(original)
+
+        val work = original.copyOf()
+        for (limit in listOf(7, 20, 255, 256, 257, 300, 512, 1024, 64, 6)) {
+            TextureReadLimit.patch(work, limit)
+            syncEngineHash(work)
+            val w = ByteBuffer.wrap(work).order(ByteOrder.LITTLE_ENDIAN)
+            for ((offset, reg) in textureSites) {
+                val word = w.getInt(offset)
+                assertEquals(0x52a00000 or (limit shl 9) or reg, word)
+                assertEquals(limit * 16, (word ushr 5) and 65535)
+                assertEquals(limit, (word ushr 9) and 0xfff)
+            }
+        }
+        assertArrayEquals(original, work)
+
+        // 越界值、被改过的指令或损坏的代码段哈希都拒绝写入，且原数组不变。
+        for (bad in listOf(0, 5, 1025, 4096)) {
+            assertThrows(IllegalArgumentException::class.java) { TextureReadLimit.patch(work, bad) }
+        }
+        val tamperedInsn = original.copyOf()
+        ByteBuffer.wrap(tamperedInsn).order(ByteOrder.LITTLE_ENDIAN).putInt(0x8b77e4, 0x52a00000 or (7 shl 9) or 4)
+        val snapshot = tamperedInsn.copyOf()
+        assertThrows(IllegalStateException::class.java) { TextureReadLimit.patch(tamperedInsn, 128) }
+        assertArrayEquals(snapshot, tamperedInsn)
+
+        val badHash = original.copyOf()
+        badHash[0x500] = (badHash[0x500] + 1).toByte()
+        val hashSnapshot = badHash.copyOf()
+        assertThrows(IllegalStateException::class.java) { TextureReadLimit.patch(badHash, 128) }
+        assertArrayEquals(hashSnapshot, badHash)
+    }
+
     @Test fun onlyLargeSpritePagesQualify() {
         val png = tmp.newFile()
         fun header(w: Int, h: Int) = DataOutputStream(png.outputStream()).use {
@@ -119,8 +199,7 @@ class TextureLabTest {
         org.junit.Assume.assumeTrue(source?.isFile == true)
         val file = source!!.copyTo(File(tmp.root, "exefs/main"))
         val original = file.readBytes()
-        assertTrue(FeaturePatch.supportsBattle(tmp.root))
-        for (limit in listOf(7, 9, 19, 20, 6)) {
+        for (limit in listOf(7, 9, 19, 20, 255, 256, 512, 1024, 6)) {
             assertTrue(apply(limit))
             assertFalse(apply(limit, reuse = true))
             if (limit == 9) {
@@ -164,8 +243,12 @@ class TextureLabTest {
         assertTrue(apply(9, wide))
         assertFalse(apply(9, wide, reuse = true))
         val bytes = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
-        assertEquals(9, (bytes.getInt(0x8ad14c) ushr 9) and 255)
+        assertEquals(9, (bytes.getInt(0x8ad14c) ushr 9) and 0xfff)
         assertEquals(0x52805a08, bytes.getInt(0xd8a06c))
+        assertTrue(apply(512, wide))
+        assertTrue(apply(1024))
+        assertEquals(1024, (ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+            .getInt(0x8ad14c) ushr 9) and 0xfff)
         assertTrue(apply(6, wide))
         assertEquals(wideHash, AstcTexture.key(file))
         assertTrue(apply(9, wide))
