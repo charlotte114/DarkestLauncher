@@ -17,6 +17,10 @@ val keystoreProps = Properties().apply {
 android {
     namespace = "moe.ddlauncher"
     compileSdk = 36
+    ndkVersion = "27.2.12479018"
+    externalNativeBuild {
+        ndkBuild { path = file("src/main/jni/Android.mk") }
+    }
 
     defaultConfig {
         // 独立包名：可以和原版游戏共存；数据目录也跟着换成这个包名
@@ -25,6 +29,8 @@ android {
         targetSdk = 36
         versionCode = 202201
         versionName = "2.2.1"
+        // 游戏运行库和 NSO 均仅有 arm64 版本。
+        externalNativeBuild { ndkBuild { abiFilters += "arm64-v8a" } }
     }
 
     signingConfigs {

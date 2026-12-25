@@ -58,6 +58,7 @@ import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.FrameRate
 import moe.ddlauncher.GameFont
 import moe.ddlauncher.GameOptions
+import moe.ddlauncher.BattleSidebar
 import moe.ddlauncher.RenderOptions
 import moe.ddlauncher.TextureLab
 import moe.ddlauncher.TextureReadLimit
@@ -98,6 +99,7 @@ fun GameSettingsScreen(
     val frameSupport = remember(ctx, LocalConfiguration.current) { FrameRate.support(ctx) }
     var targetFps by remember(ctx) { mutableStateOf(FrameRate.selected(ctx)) }
     var wide by remember(ctx) { mutableStateOf(WideScreen.enabled(ctx)) }
+    var sidebar by remember(ctx) { mutableStateOf(BattleSidebar.enabled(ctx)) }
     var effects by remember(ctx) { mutableStateOf(RenderOptions.selected(ctx)) }
     val useWide = wide && unavailable == null
     val presets = remember(size) {
@@ -182,6 +184,25 @@ fun GameSettingsScreen(
                 WideScreenCard(useWide, unavailable) {
                     WideScreen.select(ctx, it)
                     wide = it
+                }
+            }
+            item {
+                Card(colors = glassCardColors(), border = glassCardBorder()) {
+                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("副本侧栏总开关（实验）", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (useWide) "请先关闭全屏适配，侧栏只使用普通画面的左右黑边。"
+                                else "探索可选人、换位和交互。战斗按住怪物头像查看属性，松手施放，滑出取消。扎营可用餐、施放技能和休息。右栏显示决心、抗性和美德概率，探索和战斗可减光。下次启动生效；开启虚拟手柄、黑边不足或引擎不匹配时不显示。",
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        CompactSwitch(checked = sidebar, enabled = !useWide || sidebar, onCheckedChange = {
+                            BattleSidebar.select(ctx, it)
+                            sidebar = it
+                        })
+                    }
                 }
             }
             item { TextureLabCard(useWide) }

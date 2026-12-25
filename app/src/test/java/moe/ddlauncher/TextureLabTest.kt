@@ -189,6 +189,7 @@ class TextureLabTest {
     @Test fun unknownEngineIsNotWritten() {
         val file = File(tmp.newFolder("exefs"), "main").apply { writeText("unknown") }
         assertThrows(IOException::class.java) { apply(9) }
+        assertFalse(FeaturePatch.supportsBattle(tmp.root))
         assertEquals("unknown", file.readText())
     }
 
@@ -201,6 +202,13 @@ class TextureLabTest {
         for (limit in listOf(7, 9, 19, 20, 255, 256, 512, 1024, 6)) {
             assertTrue(apply(limit))
             assertFalse(apply(limit, reuse = true))
+            if (limit == 9) {
+                assertTrue(FeaturePatch.apply(tmp.root))
+                val before = AstcTexture.key(file)
+                assertTrue(FeaturePatch.supportsBattle(tmp.root))
+                assertEquals(before, AstcTexture.key(file)) // 侧栏验证不撤销磁盘上的功能/贴图补丁
+                assertTrue(FeaturePatch.detach(tmp.root))
+            }
             val bytes = file.readBytes()
             val code = MessageDigest.getInstance("SHA-256")
             code.update(bytes, 0x108, 0xe67038 - 0x108)
@@ -214,6 +222,7 @@ class TextureLabTest {
         assertArrayEquals(original, file.readBytes())
         original[original.lastIndex] = original.last().inc()
         file.writeBytes(original)
+        assertFalse(FeaturePatch.supportsBattle(tmp.root))
         assertThrows(IOException::class.java) { apply(9) }
         assertArrayEquals(original, file.readBytes())
     }
@@ -230,6 +239,7 @@ class TextureLabTest {
         val wide = WideGeometry(2400, 1080)
         assertTrue(apply(6, wide))
         val wideHash = AstcTexture.key(file)
+        assertFalse(FeaturePatch.supportsBattle(tmp.root))
         assertTrue(apply(9, wide))
         assertFalse(apply(9, wide, reuse = true))
         val bytes = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
