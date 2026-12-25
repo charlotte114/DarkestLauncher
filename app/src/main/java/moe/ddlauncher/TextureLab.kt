@@ -20,6 +20,15 @@ internal object TextureLab {
     fun select(ctx: Context, mode: Mode) = prefs(ctx).edit().putString("mode", mode.name).apply()
     fun last(ctx: Context) = prefs(ctx).getString("result", null)
 
+    /** 手动保底容量（MiB）；0 表示未填写，恢复纯按需扩容。仅在非 STOCK 模式启动时生效。 */
+    fun manualFloor(ctx: Context): Int = prefs(ctx).getInt("manualMiB", 0)
+        .takeIf { it in TextureReadLimit.STOCK..TextureReadLimit.MAX } ?: 0
+
+    fun selectManualFloor(ctx: Context, mib: Int) {
+        require(mib == 0 || mib in TextureReadLimit.STOCK..TextureReadLimit.MAX)
+        prefs(ctx).edit().putInt("manualMiB", mib).apply()
+    }
+
     // GLES 3.2 和 Android Extension Pack 均要求 ASTC LDR；其余设备保守地只做读取扩容。
     fun supportsAstc(ctx: Context): Boolean {
         val paired = runCatching {
@@ -170,18 +179,26 @@ internal object TextureLab {
             report.warn("准备失败，回退原目录：$e")
             DdLog.e(ctx, TAG, e)
         }
-        var limit = TextureReadLimit.STOCK
+        val manual = manualFloor(ctx)
+        val entries = ArrayList<Triple<String, String, Long>>()
         var oversize = 0
         for (mod in mods) for ((name, original) in mod.images) {
             if (original > TextureReadLimit.STOCK * TextureReadLimit.MIB) oversize++
             val size = if (published) mod.cache[name]?.length() ?: original else original
-            if (size > TextureReadLimit.MAX * TextureReadLimit.MIB) {
-                report.warn("${mod.dir.name}/$name 超过 ${TextureReadLimit.MAX} MiB，仍可能截断")
+            entries.add(Triple(mod.dir.name, name, size))
+        }
+        val limit = TextureReadLimit.resolveLimit(entries.map { it.third }, manual)
+        val limitBytes = limit.toLong() * TextureReadLimit.MIB
+        for ((modName, name, size) in entries) {
+            if (size > limitBytes) {
+                val sizeMiB = (size + TextureReadLimit.MIB - 1) / TextureReadLimit.MIB
+                report.warn("$modName/$name 约 $sizeMiB MiB，超过每缓冲 $limit MiB，仍可能截断")
             }
-            limit = maxOf(limit, TextureReadLimit.required(size))
         }
         val result = buildString {
             append("${mode.label} · 每缓冲 $limit MiB")
+            if (manual > 0) append("（保底 $manual）")
+            append(" · 六缓冲 ${TextureReadLimit.totalMiB(limit)} MiB")
             append(" · ${mods.sumOf { it.images.size }} 张，超 6 MiB：$oversize")
             if (published) append(" · ASTC 新建 ${report.converted}，复用 ${report.reused}")
             if (report.issues > 0) append(" · ${report.issues} 条提示，详见日志")
