@@ -2,6 +2,7 @@ package moe.ddlauncher.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,6 +14,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -48,6 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import moe.ddlauncher.AntiAliasing
 import moe.ddlauncher.AppViewModel
@@ -56,6 +60,7 @@ import moe.ddlauncher.GameFont
 import moe.ddlauncher.GameOptions
 import moe.ddlauncher.RenderOptions
 import moe.ddlauncher.TextureLab
+import moe.ddlauncher.TextureReadLimit
 import moe.ddlauncher.UpscaleLimit
 import moe.ddlauncher.Upscaling
 import moe.ddlauncher.WideScreen
@@ -371,6 +376,17 @@ private fun TextureLabCard(wide: Boolean) {
     var mode by remember { mutableStateOf(TextureLab.mode(ctx)) }
     val astc = remember { TextureLab.supportsAstc(ctx) }
     val last = remember { TextureLab.last(ctx) }
+    var manualText by remember {
+        mutableStateOf(TextureLab.manualFloor(ctx).takeIf { it > 0 }?.toString().orEmpty())
+    }
+    val manualFloor = TextureReadLimit.parseManual(manualText)
+    val manualInvalid = manualFloor == null
+    val floor = manualFloor ?: 0
+    val updateManual: (String) -> Unit = { raw ->
+        val clean = raw.filter { it.isDigit() }.take(5)
+        manualText = clean
+        TextureReadLimit.parseManual(clean)?.let { TextureLab.selectManualFloor(ctx, it) }
+    }
     Card(colors = glassCardColors(), border = glassCardBorder()) {
         Column(Modifier.fillMaxWidth().padding(14.dp)) {
             Text("MOD 贴图增强", fontWeight = FontWeight.SemiBold)
@@ -383,7 +399,7 @@ private fun TextureLabCard(wide: Boolean) {
                 )
             }
             Text(
-                "下次启动生效。按需扩容可缓解大图读取不完整导致的白块。每个缓冲从 6 MiB 增至最多 20 MiB，合计最多额外占用 84 MiB。",
+                "下次启动生效。按需扩容可缓解大图读取不完整导致的白块。留空时每个缓冲按 6–20 MiB 自动调整；填写手动容量后保底不低于该值，遇到更大的贴图仍可继续向上加。",
                 style = MaterialTheme.typography.bodySmall,
             )
             for (option in TextureLab.Mode.entries) {
@@ -405,10 +421,86 @@ private fun TextureLabCard(wide: Boolean) {
                 else "设备或运行时未确认支持 ASTC，仅提供读取扩容。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (last != null) Text("上次：$last", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = manualText,
+                onValueChange = updateManual,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("手动保底容量（MiB，可选）") },
+                placeholder = { Text("留空自动（6–20 MiB），最高 1024") },
+                singleLine = true,
+                isError = manualInvalid,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(32, 64, 128, 256, 512, 1024).forEach { preset ->
+                    OutlinedButton(onClick = { updateManual(preset.toString()) }) {
+                        Text("$preset", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                if (manualText.isNotEmpty()) {
+                    TextButton(onClick = { updateManual("") }) { Text("清空") }
+                }
+            }
+
+            when {
+                manualInvalid -> Text(
+                    "请输入 ${TextureReadLimit.STOCK}–${TextureReadLimit.MAX} 之间的整数 MiB，当前无效输入未生效（仍为上次保存值）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                floor == 0 -> Text(
+                    if (mode == TextureLab.Mode.STOCK) "当前为「关闭」，贴图读取保持原版 6 MiB；开启扩容或 ASTC 模式后手动容量才会生效。"
+                    else "未填手动容量：按贴图大小在 6–20 MiB 自动调整（六个缓冲合计 36–120 MiB）。手动容量可与 ASTC 叠加。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                else -> {
+                    val total = TextureReadLimit.totalMiB(floor)
+                    val extra = TextureReadLimit.extraMiB(floor)
+                    Text(
+                        buildString {
+                            append("保底 $floor MiB/缓冲：六个缓冲至少占用 ${formatBufferMemory(total)}（较原版多 ${formatBufferMemory(extra)}）。")
+                            append("更大的贴图仍会自动向上加（最高 ${TextureReadLimit.MAX} MiB）。")
+                            if (mode == TextureLab.Mode.STOCK) append("当前为「关闭」模式，切换为扩容或 ASTC 后生效。")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    if (floor >= 64) {
+                        Text(
+                            if (floor >= 256) {
+                                "高危内存警告：六个读取缓冲将同时预占至少 ${formatBufferMemory(total)}，极易因内存不足（OOM）闪退或被系统杀掉，其他贴图缓存与显卡开销另算。请务必确认设备内存充足并先备份存档！"
+                            } else {
+                                "内存占用提醒：六个缓冲固定开销较高，中低端设备可能出现加载变慢、卡顿或内存不足闪退。出现异常请调低或清空此数值。"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+            }
+            if (last != null) Text(
+                "上次：$last",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(top = 6.dp),
+            )
         }
     }
 }
+
+private fun formatBufferMemory(miB: Long): String =
+    if (miB >= 1024) String.format(Locale.ROOT, "%.1f GiB（%d MiB）", miB / 1024.0, miB) else "$miB MiB"
 
 @Composable
 private fun WideScreenCard(enabled: Boolean, unavailable: String?, onToggle: (Boolean) -> Unit) {
