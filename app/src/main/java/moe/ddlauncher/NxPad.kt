@@ -181,6 +181,8 @@ class NxPadProvider : ContentProvider() {
                         GameSurface(layer, a, effects, staticInt("LAYER_W"), staticInt("LAYER_H")).install()
                     }.onFailure { DdLog.e(ctx, "render", it) }
                 }
+                gameActivity = a
+                updateSidebar()
                 // onCreate 已经执行完，此时注册能稳定盖住游戏自己的返回键回调。
                 ensureBackDialog(a)
             }
@@ -195,7 +197,12 @@ class NxPadProvider : ContentProvider() {
             }
             override fun onActivityCreated(a: android.app.Activity, state: android.os.Bundle?) = Unit
             override fun onActivityPaused(a: android.app.Activity) = Unit
-            override fun onActivityStopped(a: android.app.Activity) = Unit
+            override fun onActivityStopped(a: android.app.Activity) {
+                if (a === gameActivity) {
+                    gameActivity = null
+                    updateSidebar()
+                }
+            }
             override fun onActivitySaveInstanceState(a: android.app.Activity, state: android.os.Bundle) = Unit
         })
         lastCfg = GamePadOverlay.config(ctx)
@@ -255,12 +262,12 @@ class NxPadProvider : ContentProvider() {
                         alpha = extras?.getFloat("alpha") ?: 1f,
                     )
                     lastCfg = cfg
-                    postMain { attachPad(cfg) }
+                    postMain { updateSidebar(); attachPad(cfg) }
                 }
                 "padHide" -> {
                     attachRequested = false
                     mainHandler.removeCallbacks(attachWatch)
-                    postMain { detachPad() }
+                    postMain { detachPad(); updateSidebar() }
                 }
                 "rect" -> return Bundle().apply { putIntArray("r", gameRect()) }
                 "backDialog" -> {
@@ -288,6 +295,23 @@ class NxPadProvider : ContentProvider() {
 
     /** 游戏窗口里正在显示的手柄。 */
     private var padView: GamePadView? = null
+    private var gameActivity: android.app.Activity? = null
+    private var sidebar: BattleSidebar? = null
+
+    private fun updateSidebar() {
+        val activity = gameActivity?.takeIf {
+            !attachRequested && it.intent.getBooleanExtra(BattleSidebar.EXTRA, false)
+        }
+        if (sidebar?.activity === activity) return
+        sidebar?.close()
+        sidebar = null
+        if (activity == null) return
+        runCatching {
+            val layer = findLayerView(activity.window.decorView) ?: return
+            sidebar = BattleSidebar(activity, layer).also { it.attach() }
+        }.onFailure { DdLog.e(activity, "battle", it) }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /** 手柄总开关。进程启动时从偏好读一次；主进程调用 padShow / padHide 时同步改。 */
