@@ -42,7 +42,7 @@ fun SteamLoginDialog(
     var pass by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
 
-    GlassDialog(
+    AlertDialog(
         onDismissRequest = { if (!state.busy) onDismiss() },
         title = {
             Text(

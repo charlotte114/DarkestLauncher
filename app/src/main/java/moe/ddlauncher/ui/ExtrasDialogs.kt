@@ -75,7 +75,7 @@ fun SaveDialog(
     var pendingRestore by remember { mutableStateOf<SaveRepo.Snapshot?>(null) }
     var pendingWipe by remember { mutableStateOf(false) }
 
-    GlassDialog(
+    AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("存档备份", fontWeight = FontWeight.SemiBold) },
         text = {
@@ -191,7 +191,7 @@ fun SaveDialog(
     )
 
     pendingRestore?.let { snap ->
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = { pendingRestore = null },
             title = { Text("还原存档？") },
             text = {
@@ -212,7 +212,7 @@ fun SaveDialog(
     }
 
     if (pendingWipe) {
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = { pendingWipe = false },
             title = { Text("清空备份历史？") },
             text = {
@@ -312,7 +312,7 @@ fun ModsBackupDialog(
     var pendingRestore by remember { mutableStateOf<ModsBackup.Snapshot?>(null) }
     var pendingDelete by remember { mutableStateOf<ModsBackup.Snapshot?>(null) }
 
-    GlassDialog(
+    AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Mods 备份", fontWeight = FontWeight.SemiBold) },
         text = {
@@ -375,7 +375,7 @@ fun ModsBackupDialog(
     )
 
     pendingRestore?.let { snap ->
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = { pendingRestore = null },
             title = { Text("还原 mods？") },
             text = {
@@ -396,7 +396,7 @@ fun ModsBackupDialog(
     }
 
     pendingDelete?.let { snap ->
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("删除备份？") },
             text = {
@@ -470,7 +470,7 @@ fun LogDialog(
     val loaded = preview
     val content = loaded?.pages?.getOrNull(page)
     val busy = working || (loaded == null && error == null)
-    GlassDialog(
+    AlertDialog(
         onDismissRequest = { if (!working) onDismiss() },
         title = { Text("运行日志", fontWeight = FontWeight.SemiBold) },
         text = {
@@ -486,7 +486,7 @@ fun LogDialog(
                 }
                 Spacer(Modifier.height(8.dp))
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(min = 180.dp, max = 440.dp),
                 ) {
@@ -551,7 +551,7 @@ fun LogDialog(
             TextButton(enabled = !working, onClick = onDismiss) { Text("关闭") }
         },
     )
-    if (confirmClear) GlassDialog(
+    if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("清理${tab.title}？") },
         text = { Text(tab.clearHint) },
@@ -589,7 +589,7 @@ private fun LogTabButton(
     val container = if (selected) {
         MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
     } else {
-        MaterialTheme.colorScheme.surfaceVariant
+        MaterialTheme.colorScheme.surfaceContainerHighest
     }
     Surface(
         color = container,

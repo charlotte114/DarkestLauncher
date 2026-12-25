@@ -45,24 +45,23 @@ object GameOptions {
         val label: String,
         val group: String,
         val kind: Kind,
-        val hint: String = "",
         /** TEXT 的可选值；有它就变成下拉选择，不让用户手打 */
         val choices: List<String> = emptyList(),
         /** 可选值的中文名，键是原始值 */
         val choiceLabels: Map<String, String> = emptyMap(),
-        /** INT 的档位范围（步进器用） */
+        /** INT 的档位范围（滑块用） */
         val min: Int = 0,
         val max: Int = 0,
     )
 
     /** 声明顺序就是界面顺序 */
     private val META: Map<String, Meta> = linkedMapOf(
-        "resolution" to Meta("分辨率", "画面", Kind.RESOLUTION, "降一档更省电；改错进不去就在启动器里还原备份"),
-        "blur" to Meta("模糊效果", "画面", Kind.TOGGLE, "菜单背后的模糊，关掉省性能"),
-        "gamma" to Meta("亮度 Gamma", "画面", Kind.INT, "游戏里的亮度档，默认 3", min = 0, max = 6),
-        "framerate" to Meta("帧率档位", "画面", Kind.INT, "0 = 游戏默认档", min = 0, max = 2),
+        "resolution" to Meta("分辨率", "画面", Kind.RESOLUTION),
+        "blur" to Meta("模糊效果", "画面", Kind.TOGGLE),
+        "gamma" to Meta("亮度 Gamma", "画面", Kind.INT, min = 0, max = 6),
+        "framerate" to Meta("帧率档位", "画面", Kind.INT, min = 0, max = 2),
 
-        "mute" to Meta("静音", "声音", Kind.TOGGLE, "1 = 静音"),
+        "mute" to Meta("静音", "声音", Kind.TOGGLE),
         "master_volume" to Meta("主音量", "声音", Kind.VOLUME),
         "music_volume" to Meta("音乐音量", "声音", Kind.VOLUME),
         "sfx_volume" to Meta("音效音量", "声音", Kind.VOLUME),
@@ -87,15 +86,15 @@ object GameOptions {
             choiceLabels = mapOf("off" to "关闭", "low" to "屏幕下方", "high" to "屏幕上方"),
         ),
 
-        "tutorial" to Meta("新手提示", "玩法", Kind.TOGGLE, "1 = 显示"),
-        "hold_required_in_dungeon" to Meta("地牢内需按住", "玩法", Kind.TOGGLE, "1 = 需要按住"),
-        "left_stick_interact" to Meta("左摇杆交互", "玩法", Kind.TOGGLE, "1 = 开"),
-        "combat_pivot_camera" to Meta("战斗时镜头转向", "玩法", Kind.TOGGLE, "1 = 开"),
-        "extra_bark_time" to Meta("额外台词时间", "玩法", Kind.TOGGLE, "1 = 开"),
-        "bark_dismissal" to Meta("台词可手动关闭", "玩法", Kind.TOGGLE, "1 = 可以"),
-        "roster_sort_party_to_top" to Meta("队伍成员置顶", "玩法", Kind.TOGGLE, "1 = 开"),
-        "right_handed" to Meta("右手模式", "玩法", Kind.TOGGLE, "1 = 开"),
-        "map_follow_party" to Meta("地图跟随队伍", "玩法", Kind.TOGGLE, "1 = 开"),
+        "tutorial" to Meta("新手提示", "玩法", Kind.TOGGLE),
+        "hold_required_in_dungeon" to Meta("地牢内需按住", "玩法", Kind.TOGGLE),
+        "left_stick_interact" to Meta("左摇杆交互", "玩法", Kind.TOGGLE),
+        "combat_pivot_camera" to Meta("战斗时镜头转向", "玩法", Kind.TOGGLE),
+        "extra_bark_time" to Meta("额外台词时间", "玩法", Kind.TOGGLE),
+        "bark_dismissal" to Meta("台词可手动关闭", "玩法", Kind.TOGGLE),
+        "roster_sort_party_to_top" to Meta("队伍成员置顶", "玩法", Kind.TOGGLE),
+        "right_handed" to Meta("右手模式", "玩法", Kind.TOGGLE),
+        "map_follow_party" to Meta("地图跟随队伍", "玩法", Kind.TOGGLE),
     )
 
     data class Option(
@@ -104,7 +103,6 @@ object GameOptions {
         val text: String,
         val label: String,
         val group: String,
-        val hint: String = "",
         val choices: List<String> = emptyList(),
         val choiceLabels: Map<String, String> = emptyMap(),
         val min: Int = 0,
@@ -163,7 +161,6 @@ object GameOptions {
                 text = textOf(v, kind),
                 label = meta?.label ?: k,
                 group = meta?.group ?: "其他",
-                hint = meta?.hint.orEmpty(),
                 choices = meta?.choices.orEmpty(),
                 choiceLabels = meta?.choiceLabels.orEmpty(),
                 min = meta?.min ?: 0,

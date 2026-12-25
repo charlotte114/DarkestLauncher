@@ -5,11 +5,9 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -29,7 +27,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -39,7 +36,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -47,37 +43,30 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShoppingCart
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -87,12 +76,18 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -106,13 +101,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -121,6 +114,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.layout.ContentScale
@@ -139,17 +133,13 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.DataPack
-import moe.ddlauncher.Game
 import moe.ddlauncher.ModGroup
 import moe.ddlauncher.ModAliases
 import moe.ddlauncher.ModGroups
 import moe.ddlauncher.ModInfo
 import moe.ddlauncher.R
-import moe.ddlauncher.ModRepo
 import moe.ddlauncher.SaveSlots
 import java.io.File
 import java.text.SimpleDateFormat
@@ -216,7 +206,6 @@ fun ModsApp(
     var pendingDeleteIds by remember { mutableStateOf<List<String>?>(null) }
 
     // 游戏版本以导入的数据包为准（从包里的清单读出来的），不再用 APK 的 versionName 冒充
-    val launcherVer = state.versionName.ifBlank { "启动器" }
     val gameVer = when {
         !state.packInstalled -> "数据包未导入"
         state.gameVersion != null -> "游戏 ${state.gameVersion}"
@@ -276,38 +265,39 @@ fun ModsApp(
         pendingExportId = null
     }
 
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-                title = {
-                    if (searching) {
-                        // 搜索态：标题换成玻璃搜索条，返回箭头收起搜索
+            if (searching) {
+                // 搜索态：标题换成搜索条，返回箭头收起搜索
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                    ),
+                    title = {
                         ModsSearchField(
                             query = query,
                             onQueryChange = { query = it },
                             focusRequester = searchFocusRequester,
                             onClear = { query = "" },
                         )
-                    } else {
-                        Column {
-                            Text(
-                                "Darkest 启动器",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                launcherVer,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = {
+                            searching = false
+                            query = ""
+                        }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "收起搜索")
                         }
-                    }
-                },
-                actions = {
-                    if (!searching) {
+                    },
+                )
+            } else {
+                // 大标题独占一行，折叠后才和图标按钮并排 —— 系统字体放大也不会折行
+                DdLargeTopBar(
+                    title = { DdTopBarTitle("Darkest 启动器") },
+                    actions = {
                         IconButton(onClick = {
                             // 进搜索时把多选关掉，两套交互别叠在一起
                             selecting = false
@@ -322,12 +312,10 @@ fun ModsApp(
                         IconButton(onClick = onOpenSettings) {
                             Icon(Icons.Filled.Settings, contentDescription = "设置")
                         }
-                        IconButton(onClick = onRefresh) {
-                            Icon(Icons.Filled.Refresh, contentDescription = "刷新")
-                        }
-                    }
-                }
-            )
+                    },
+                    scrollBehavior = scrollBehavior,
+                )
+            }
         },
         bottomBar = {
             if (selecting) {
@@ -357,139 +345,69 @@ fun ModsApp(
             }
         },
     ) { inner ->
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.padding(inner),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-            // 块与块的留白由下面的 Spacer 控制，组内 mod 行要紧贴成一张卡
-            verticalArrangement = Arrangement.spacedBy(0.dp),
+        PullToRefreshBox(
+            isRefreshing = state.loading,
+            onRefresh = onRefresh,
+            modifier = Modifier.padding(inner).fillMaxSize(),
         ) {
-            if (!state.hasAccess || !state.packInstalled) {
-                item {
-                    SetupGuideCard(
-                        hasAccess = state.hasAccess,
-                        packInstalled = state.packInstalled,
-                        onGrant = onGrant,
-                        onPick = {
-                            packPicker.launch(
-                                arrayOf("application/vnd.android.package-archive", "application/zip", "application/octet-stream", "*/*")
-                            )
-                        },
-                        onCheck = onCheckPack,
-                    )
-                }
-                item { Spacer(Modifier.height(18.dp)) }
-            }
-
-            if (!searching) {
-                item {
-                    GameCard(
-                        packInstalled = state.packInstalled,
-                        packSize = state.packSize,
-                        version = gameVer,
-                        onLaunch = onLaunch,
-                    )
-                }
-
-                item { Spacer(Modifier.height(16.dp)) }
-
-                item {
-                    SlotPickerRow(
-                        slots = state.saveSlots,
-                        active = state.activeSlot,
-                        pending = state.pendingSlotOrder,
-                        onSelect = onSelectSlot,
-                    )
-                }
-
-                item { Spacer(Modifier.height(14.dp)) }
-
-                item {
-                    SummaryRow(
-                        mods = state.mods,
-                        onToggleAll = onToggleAllMods,
-                        onForceSync = onForceSync,
-                        syncRunning = state.syncRunning,
-                        onStartSelecting = {
-                            selected.clear()
-                            selecting = true
-                        },
-                        canImport = state.hasAccess,
-                        onImport = {
-                            picker.launch(
-                                arrayOf(
-                                    "application/zip",
-                                    "application/x-zip-compressed",
-                                    "application/octet-stream",
-                                    "*/*",
-                                )
-                            )
-                        },
-                    )
-                }
-
-                if (state.dataOverrides.isNotEmpty()) {
-                    item("override-summary") {
-                        TextButton(onClick = { showOverrides = true }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                "${state.dataOverrides.size} 个数据文件按加载顺序生效",
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text("查看详情")
-                        }
-                    }
-                }
-                if (state.overlaps.assets > 0 || state.overlaps.merged > 0 || state.duplicateTitles.isNotEmpty()) {
-                    item("overlap-summary") {
-                        Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-                            if (state.overlaps.assets > 0) {
-                                Text(
-                                    "${state.overlaps.assets} 个资源文件按加载顺序生效",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (state.overlaps.merged > 0) {
-                                Text(
-                                    "${state.overlaps.merged} 个汉化 / 布局文件由移植层合并",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (state.duplicateTitles.isNotEmpty()) {
-                                Text(
-                                    "有 ${state.duplicateTitles.size} 组 MOD 的存档登记名相同，可能只能启用其中一个。请检查 project.xml 中的 Title。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.tertiary,
-                                )
-                            }
-                        }
-                    }
-                }
-                item { Spacer(Modifier.height(12.dp)) }
-
-                item {
-                    ToolsRow(
-                        onGame = onOpenGameSettings,
-                        onSaves = {
-                            onLoadSnapshots()
-                            showSaves = true
-                        },
-                        onModsBackup = {
-                            onLoadModsSnapshots()
-                            showModsBackup = true
-                        },
-                        onGroups = { showGroups = true },
-                    )
-                }
-
-                item { Spacer(Modifier.height(10.dp)) }
-
-                if (state.hasAccess && state.mods.isEmpty() && !state.loading) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                // 块与块的留白由下面的 Spacer 控制，组内 mod 行要紧贴成一张卡
+                verticalArrangement = Arrangement.spacedBy(0.dp),
+            ) {
+                if (!state.hasAccess || !state.packInstalled) {
                     item {
-                        EmptyHint(
+                        SetupGuideCard(
+                            hasAccess = state.hasAccess,
+                            packInstalled = state.packInstalled,
+                            onGrant = onGrant,
+                            onPick = {
+                                packPicker.launch(
+                                    arrayOf("application/vnd.android.package-archive", "application/zip", "application/octet-stream", "*/*")
+                                )
+                            },
+                            onCheck = onCheckPack,
+                        )
+                    }
+                    item { Spacer(Modifier.height(18.dp)) }
+                }
+
+                if (!searching) {
+                    item {
+                        GameCard(
+                            packInstalled = state.packInstalled,
+                            packSize = state.packSize,
+                            version = gameVer,
+                            onLaunch = onLaunch,
+                        )
+                    }
+
+                    item { Spacer(Modifier.height(16.dp)) }
+
+                    item {
+                        SlotPickerRow(
+                            slots = state.saveSlots,
+                            active = state.activeSlot,
+                            pending = state.pendingSlotOrder,
+                            onSelect = onSelectSlot,
+                        )
+                    }
+
+                    item { Spacer(Modifier.height(14.dp)) }
+
+                    item {
+                        SummaryRow(
+                            mods = state.mods,
+                            onToggleAll = onToggleAllMods,
+                            onForceSync = onForceSync,
+                            syncRunning = state.syncRunning,
+                            onStartSelecting = {
+                                selected.clear()
+                                selecting = true
+                            },
+                            canImport = state.hasAccess,
                             onImport = {
                                 picker.launch(
                                     arrayOf(
@@ -502,132 +420,208 @@ fun ModsApp(
                             },
                         )
                     }
-                }
 
-            }
+                    if (state.dataOverrides.isNotEmpty()) {
+                        item("override-summary") {
+                            TextButton(onClick = { showOverrides = true }, modifier = Modifier.fillMaxWidth()) {
+                                Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "${state.dataOverrides.size} 个数据文件按加载顺序生效",
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text("查看详情")
+                            }
+                        }
+                    }
+                    if (state.overlaps.assets > 0 || state.overlaps.merged > 0 || state.duplicateTitles.isNotEmpty()) {
+                        item("overlap-summary") {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+                                if (state.overlaps.assets > 0) {
+                                    Text(
+                                        "${state.overlaps.assets} 个资源文件按加载顺序生效",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (state.overlaps.merged > 0) {
+                                    Text(
+                                        "${state.overlaps.merged} 个汉化 / 布局文件由移植层合并",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (state.duplicateTitles.isNotEmpty()) {
+                                    Text(
+                                        "有 ${state.duplicateTitles.size} 组 MOD 的存档登记名相同，可能只能启用其中一个。请检查 project.xml 中的 Title。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    item { Spacer(Modifier.height(12.dp)) }
 
-            // 搜索：只按名称过滤，过滤后重新分段（空组自动不显示）
-            val keyword = query.trim()
-            val hit = if (keyword.isEmpty()) emptyList() else
-                state.mods.filter { it.displayName.contains(keyword, ignoreCase = true) }
-            val sections = if (keyword.isEmpty()) {
-                state.sections
-            } else {
-                state.groups.arrangeForSlot(hit, state.groups.activeSlot)
-            }
-            if (keyword.isNotEmpty() && hit.isNotEmpty()) {
-                item {
-                    Text(
-                        "找到 ${hit.size} 个 mod",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(start = 4.dp, top = 2.dp, bottom = 6.dp),
-                    )
-                }
-            }
-            if (keyword.isNotEmpty() && hit.isEmpty() && state.mods.isNotEmpty()) {
-                item {
-                    Column(
-                        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 40.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Box(
-                            Modifier
-                                .size(52.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(glassSurface()),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Filled.Search,
-                                contentDescription = null,
-                                modifier = Modifier.size(22.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    item {
+                        ToolsRow(
+                            onGame = onOpenGameSettings,
+                            onSaves = {
+                                onLoadSnapshots()
+                                showSaves = true
+                            },
+                            onModsBackup = {
+                                onLoadModsSnapshots()
+                                showModsBackup = true
+                            },
+                            onGroups = { showGroups = true },
+                        )
+                    }
+
+                    item { Spacer(Modifier.height(10.dp)) }
+
+                    if (state.hasAccess && state.mods.isEmpty() && !state.loading) {
+                        item {
+                            EmptyHint(
+                                onImport = {
+                                    picker.launch(
+                                        arrayOf(
+                                            "application/zip",
+                                            "application/x-zip-compressed",
+                                            "application/octet-stream",
+                                            "*/*",
+                                        )
+                                    )
+                                },
                             )
                         }
-                        Spacer(Modifier.height(14.dp))
+                    }
+
+                }
+
+                // 搜索：只按名称过滤，过滤后重新分段（空组自动不显示）
+                val keyword = query.trim()
+                val hit = if (keyword.isEmpty()) emptyList() else
+                    state.mods.filter { it.displayName.contains(keyword, ignoreCase = true) }
+                val sections = if (keyword.isEmpty()) {
+                    state.sections
+                } else {
+                    state.groups.arrangeForSlot(hit, state.groups.activeSlot)
+                }
+                if (keyword.isNotEmpty() && hit.isNotEmpty()) {
+                    item {
                         Text(
-                            "没有找到「$keyword」",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "只搜索已安装 mod 的名称",
+                            "找到 ${hit.size} 个 mod",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(start = 4.dp, top = 2.dp, bottom = 6.dp),
                         )
                     }
                 }
-            }
-            // 有自定义分组时默认全部折叠，只看组名和条数，点开才展开；
-            // 一个分组都没建的时候（只有「未分组」一段）没什么可折叠的，保持展开。
-            // 搜索时强制展开，否则搜到了还得一个个点开。
-            val defaultOpen = state.groups.groups.isEmpty()
-            if (state.mods.isNotEmpty()) sections.forEach { section ->
-                val key = section.group?.id.orEmpty()
-                val isOpen = if (keyword.isNotEmpty()) true else expanded[key] ?: defaultOpen
-                stickyHeader(key = "hdr:$key") {
-                    GroupHeader(
-                        title = section.group?.name ?: ModGroups.UNGROUPED,
-                        count = section.mods.size,
-                        expanded = isOpen,
-                        ungrouped = section.group == null,
-                        groups = state.groups.groups,
-                        // 搜索时分组头不可折叠，避免点了没有反应
-                        onToggle = { if (keyword.isEmpty()) expanded[key] = !isOpen },
-                        onMoveAll = { target -> latestMove.value(section.mods.map { it.id }, target) },
-                        onToggleMods = if (keyword.isNotEmpty()) null else {
-                            {
-                                onToggleGroupMods(
-                                    section.group?.name ?: ModGroups.UNGROUPED,
-                                    section.mods.map { it.id },
+                if (keyword.isNotEmpty() && hit.isEmpty() && state.mods.isNotEmpty()) {
+                    item {
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 40.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(52.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Filled.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(22.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                        },
-                        enabledCount = section.mods.count { it.enabled },
-                    )
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                "没有找到「$keyword」",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "只搜索已安装 mod 的名称",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
-                if (isOpen) {
-                    itemsIndexed(section.mods, key = { _, m -> "mod:${m.id}" }) { index, mod ->
-                        ModRow(
-                            mod = mod,
-                            hasUpdate = state.updates.containsKey(mod.id),
-                            busy = state.updateBusy,
-                            dragging = draggingId == mod.id,
-                            selectionMode = selecting,
-                            selected = selected.containsKey(mod.id),
-                            first = index == 0,
-                            last = index == section.mods.lastIndex,
-                            modifier = Modifier.animateItem(
-                                fadeInSpec = tween(180),
-                                placementSpec = tween(220),
-                                fadeOutSpec = tween(120),
-                            ).then(
-                                if (selecting) {
-                                    Modifier
-                                } else {
-                                    Modifier.modDragToSort(
-                                        modId = mod.id,
-                                        listState = listState,
-                                        scope = dragScope,
-                                        sections = { latestSections.value },
-                                        onReorder = { group, ids -> latestReorder.value(group, ids) },
-                                        onDragState = { on -> draggingId = if (on) mod.id else null },
+                // 有自定义分组时默认全部折叠，只看组名和条数，点开才展开；
+                // 一个分组都没建的时候（只有「未分组」一段）没什么可折叠的，保持展开。
+                // 搜索时强制展开，否则搜到了还得一个个点开。
+                val defaultOpen = state.groups.groups.isEmpty()
+                if (state.mods.isNotEmpty()) sections.forEach { section ->
+                    val key = section.group?.id.orEmpty()
+                    val isOpen = if (keyword.isNotEmpty()) true else expanded[key] ?: defaultOpen
+                    stickyHeader(key = "hdr:$key") {
+                        GroupHeader(
+                            title = section.group?.name ?: ModGroups.UNGROUPED,
+                            count = section.mods.size,
+                            expanded = isOpen,
+                            ungrouped = section.group == null,
+                            groups = state.groups.groups,
+                            // 搜索时分组头不可折叠，避免点了没有反应
+                            onToggle = { if (keyword.isEmpty()) expanded[key] = !isOpen },
+                            onMoveAll = { target -> latestMove.value(section.mods.map { it.id }, target) },
+                            onToggleMods = if (keyword.isNotEmpty()) null else {
+                                {
+                                    onToggleGroupMods(
+                                        section.group?.name ?: ModGroups.UNGROUPED,
+                                        section.mods.map { it.id },
                                     )
-                                },
-                            ),
-                            onToggle = { onToggle(mod, it) },
-                            onClick = {
-                                if (selecting) {
-                                    if (selected.containsKey(mod.id)) selected.remove(mod.id)
-                                    else selected[mod.id] = true
-                                } else {
-                                    detailId = mod.id
                                 }
                             },
-                            onUpdate = { onUpdateMod(mod.id) },
+                            enabledCount = section.mods.count { it.enabled },
                         )
+                    }
+                    if (isOpen) {
+                        itemsIndexed(section.mods, key = { _, m -> "mod:${m.id}" }) { index, mod ->
+                            ModRow(
+                                mod = mod,
+                                hasUpdate = state.updates.containsKey(mod.id),
+                                busy = state.updateBusy,
+                                dragging = draggingId == mod.id,
+                                selectionMode = selecting,
+                                selected = selected.containsKey(mod.id),
+                                first = index == 0,
+                                last = index == section.mods.lastIndex,
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = tween(180),
+                                    placementSpec = tween(220),
+                                    fadeOutSpec = tween(120),
+                                ).then(
+                                    if (selecting) {
+                                        Modifier
+                                    } else {
+                                        Modifier.modDragToSort(
+                                            modId = mod.id,
+                                            listState = listState,
+                                            scope = dragScope,
+                                            sections = { latestSections.value },
+                                            onReorder = { group, ids -> latestReorder.value(group, ids) },
+                                            onDragState = { on -> draggingId = if (on) mod.id else null },
+                                        )
+                                    },
+                                ),
+                                onToggle = { onToggle(mod, it) },
+                                onClick = {
+                                    if (selecting) {
+                                        if (selected.containsKey(mod.id)) selected.remove(mod.id)
+                                        else selected[mod.id] = true
+                                    } else {
+                                        detailId = mod.id
+                                    }
+                                },
+                                onUpdate = { onUpdateMod(mod.id) },
+                            )
+                        }
                     }
                 }
             }
@@ -701,7 +695,7 @@ fun ModsApp(
 
     pendingDeleteIds?.let { ids ->
         val targets = state.mods.filter { ids.contains(it.id) }
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = { pendingDeleteIds = null },
             title = { Text("删除 ${targets.size} 个 mod？") },
             text = {
@@ -725,7 +719,7 @@ fun ModsApp(
     }
 
     state.packProgress?.let { progress ->
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = {},
             confirmButton = {},
             icon = { CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) },
@@ -742,7 +736,7 @@ fun ModsApp(
 
     state.busy?.let { BusyDialog(it) }
     state.launchError?.let { message ->
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = onDismissLaunchError,
             title = { Text("无法启动游戏") },
             text = { Text(message) },
@@ -755,7 +749,7 @@ fun ModsApp(
         val dataOverrides = state.dataOverrides
         val slot = state.activeSlot
         val dismiss = { showOverrides = false }
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = dismiss,
             title = { Text("存档 ${slot + 1} · ${dataOverrides.size} 个数据文件的覆盖顺序") },
             text = {
@@ -797,7 +791,7 @@ fun ModsApp(
                 itemRegex.find(line)?.let { line.substring(it.value.length) }
             }
         }
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = onDismissSyncReport,
             title = { Text("Mod 同步结果") },
             text = {
@@ -855,17 +849,16 @@ private fun SetupGuideCard(
     onPick: () -> Unit,
     onCheck: () -> Unit,
 ) {
-    Card(
-        colors = glassCardColors(),
-        border = glassCardBorder(),
-        shape = RoundedCornerShape(20.dp),
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(16.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Text(
                 "准备工作",
-                style = MaterialTheme.typography.labelSmall,
-                letterSpacing = 1.4.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(bottom = 6.dp),
             )
             SetupStep(
@@ -884,9 +877,9 @@ private fun SetupGuideCard(
             )
             TextButton(
                 onClick = onCheck,
-                contentPadding = PaddingValues(horizontal = 0.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
             ) {
-                Text("已有数据包？检查一次", style = MaterialTheme.typography.labelSmall)
+                Text("已有数据包？检查一次")
             }
         }
     }
@@ -910,7 +903,7 @@ private fun SetupStep(
                 .clip(RoundedCornerShape(50))
                 .background(
                     if (done) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.surfaceVariant
+                    else MaterialTheme.colorScheme.surfaceContainerHighest
                 ),
             contentAlignment = Alignment.Center,
         ) {
@@ -932,7 +925,7 @@ private fun SetupStep(
         Spacer(Modifier.width(10.dp))
         Text(
             title,
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodyLarge,
             color = if (done) MaterialTheme.colorScheme.onSurfaceVariant
             else MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f),
@@ -940,20 +933,24 @@ private fun SetupStep(
         if (done) {
             Text(
                 "已完成",
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
             )
         } else {
-            TextButton(
+            FilledTonalButton(
                 onClick = onAction,
-                contentPadding = PaddingValues(horizontal = 10.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp),
             ) {
-                Text(action, style = MaterialTheme.typography.labelLarge)
+                Text(action)
             }
         }
     }
 }
 
+/**
+ * 首页主卡：整页色调最重的一块（primaryContainer），启动按钮用实心主色。
+ * 数据包没导入时按钮置灰，卡片本身不跟着变淡。
+ */
 @Composable
 private fun GameCard(
     packInstalled: Boolean,
@@ -961,116 +958,85 @@ private fun GameCard(
     version: String,
     onLaunch: () -> Unit,
 ) {
-    val dark = isSystemInDarkTheme()
-    val shape = RoundedCornerShape(20.dp)
-    // 磨砂玻璃：一块纯色半透明底，不做渐变
-    val glassColor = glassSurface()
-    val borderColor = glassBorderColor()
-    val titleColor = if (dark) MaterialTheme.colorScheme.onSurface else Color(0xFF0A2E2C)
-    val subColor = if (dark) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF2F6662)
-    val pillBg = if (dark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.62f)
-
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(glassColor)
-            .border(1.dp, borderColor, shape)
-            .padding(18.dp),
+    Surface(
+        shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Image(
-                painter = painterResource(R.mipmap.ic_launcher),
-                contentDescription = null,
-                modifier = Modifier
-                    .size(58.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .border(
-                        1.dp,
-                        if (dark) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.8f),
-                        RoundedCornerShape(14.dp),
-                    ),
-                contentScale = ContentScale.Crop,
-            )
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    "Darkest Dungeon",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = titleColor,
+        Column(Modifier.padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Image(
+                    painter = painterResource(R.mipmap.ic_launcher),
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(MaterialTheme.shapes.medium),
+                    contentScale = ContentScale.Crop,
                 )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    when {
-                        !packInstalled -> "数据包未导入"
-                        packSize <= 0L -> "数据包已就绪"
-                        else -> "${DataPack.gb(packSize)} · $version"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = subColor,
-                )
-            }
-            if (packInstalled) {
-                Row(
-                    Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(pillBg)
-                        .border(
-                            1.dp,
-                            if (dark) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.7f),
-                            RoundedCornerShape(50),
-                        )
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        Modifier
-                            .size(6.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(if (dark) Miku else Color(0xFF12A79C)),
-                    )
-                    Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
                     Text(
-                        "就绪",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = subColor,
+                        "Darkest Dungeon",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        when {
+                            !packInstalled -> "数据包未导入"
+                            packSize <= 0L -> "数据包已就绪"
+                            else -> "${DataPack.gb(packSize)} · $version"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
                     )
                 }
+                if (packInstalled) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(6.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(MaterialTheme.colorScheme.primary),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "就绪",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
-        }
 
-        Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(18.dp))
 
-        Button(
-            onClick = onLaunch,
-            enabled = packInstalled,
-            shape = RoundedCornerShape(50),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (dark) Color(0xFF7BEDE3) else Color(0xFF6FE6DA),
-                contentColor = Color(0xFF0A423D),
-                disabledContainerColor = Color(0xFF6FE6DA).copy(alpha = 0.35f),
-                disabledContentColor = Color(0xFF0A423D).copy(alpha = 0.45f),
-            ),
-            contentPadding = PaddingValues(vertical = 13.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Icon(Icons.Filled.PlayArrow, null, Modifier.size(20.dp))
-            Spacer(Modifier.width(7.dp))
-            Text(
-                "启动游戏",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-            )
+            Button(
+                onClick = onLaunch,
+                enabled = packInstalled,
+                contentPadding = PaddingValues(vertical = 14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Filled.PlayArrow, null, Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("启动游戏", style = MaterialTheme.typography.titleMedium)
+            }
         }
     }
 }
-
 /**
  * 存档位选择器。
  *
  * 游戏里每个存档各有一份 mod 启用列表和加载顺序（`profile_N/persist.game.json` 的
  * `applied_ugcs_1_0`），所以要先选「正在给哪个存档排」。
- * 展示成一条等宽分段：三段铺满整行，右侧不留空，也不额外加卡片。
+ * 用 Material 3 的分段按钮：几段等宽铺满，选中的那段带色调，圆点表示这个位有没有存档。
  */
 @Composable
 private fun SlotPickerRow(
@@ -1084,58 +1050,38 @@ private fun SlotPickerRow(
     val queued = pending[active]
     val primary = MaterialTheme.colorScheme.primary
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val track = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
 
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "存档",
-                style = MaterialTheme.typography.labelSmall,
-                letterSpacing = 1.2.sp,
-                color = muted,
+                style = MaterialTheme.typography.titleSmall,
+                color = primary,
             )
-            Spacer(Modifier.width(10.dp))
-            Row(
-                Modifier
-                    .weight(1f)
-                    .height(32.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(track)
-                    .padding(3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            Spacer(Modifier.width(12.dp))
+            SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
                 slots.forEachIndexed { i, slot ->
                     val selected = slot.index == active
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .padding(end = if (i != slots.lastIndex) 2.dp else 0.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) primary.copy(alpha = 0.16f) else Color.Transparent)
-                            .clickable { onSelect(slot.index) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "%02d".format(slot.index + 1),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (selected) primary
-                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Box(
-                                Modifier
-                                    .size(4.dp)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(
-                                        if (!slot.hasSave) MaterialTheme.colorScheme.outlineVariant
-                                        else primary.copy(alpha = if (selected) 1f else 0.6f)
-                                    ),
-                            )
-                        }
-                    }
+                    SegmentedButton(
+                        selected = selected,
+                        onClick = { onSelect(slot.index) },
+                        shape = SegmentedButtonDefaults.itemShape(index = i, count = slots.size),
+                        label = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("%02d".format(slot.index + 1))
+                                Spacer(Modifier.width(6.dp))
+                                Box(
+                                    Modifier
+                                        .size(4.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(
+                                            if (!slot.hasSave) MaterialTheme.colorScheme.outlineVariant
+                                            else primary.copy(alpha = if (selected) 1f else 0.6f)
+                                        ),
+                                )
+                            }
+                        },
+                    )
                 }
             }
         }
@@ -1160,18 +1106,16 @@ private fun SlotPickerRow(
         if (note != null) {
             Text(
                 note,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.bodySmall,
                 color = if (!current!!.hasSave && !queued.isNullOrEmpty())
                     MaterialTheme.colorScheme.tertiary
-                else muted.copy(alpha = 0.75f),
-                maxLines = 1,
+                else muted,
                 modifier = Modifier.padding(top = 6.dp, start = 4.dp),
             )
         }
     }
 }
-
-/** 顶栏搜索条：玻璃胶囊样式，和创意工坊页的搜索条保持一致 */
+/** 顶栏搜索条：Material You 的胶囊搜索框，和创意工坊页的搜索条保持一致 */
 @Composable
 private fun ModsSearchField(
     query: String,
@@ -1181,30 +1125,30 @@ private fun ModsSearchField(
 ) {
     val focus = LocalFocusManager.current
     Surface(
-        color = glassSurface(),
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, glassBorderColor()),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(50),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 44.dp)
-                .padding(start = 13.dp, end = 4.dp),
+                .heightIn(min = 48.dp)
+                .padding(start = 16.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 Icons.Filled.Search,
                 contentDescription = null,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(20.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.width(9.dp))
+            Spacer(Modifier.width(12.dp))
             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 if (query.isEmpty()) {
                     Text(
                         "搜索已安装的 mod",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1225,11 +1169,11 @@ private fun ModsSearchField(
                 )
             }
             if (query.isNotEmpty()) {
-                IconButton(onClick = onClear, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onClear) {
                     Icon(
                         Icons.Filled.Clear,
                         contentDescription = "清空",
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(18.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -1237,7 +1181,11 @@ private fun ModsSearchField(
         }
     }
 }
-
+/**
+ * MOD 列表的表头：标题 + 操作胶囊一行（放不下自动换行），统计 + 「全部」开关一行。
+ * 胶囊和统计都不限一行，系统字体放大时往下长，不会互相挤。
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SummaryRow(
     mods: List<ModInfo>,
@@ -1256,117 +1204,59 @@ private fun SummaryRow(
     val total = mods.sumOf { if (it.sizeBytes > 0) it.sizeBytes else 0L }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Column(Modifier.fillMaxWidth()) {
-        // 第一行：分组标题 + 导入入口 + 全部开关
-        Row(
-            Modifier.fillMaxWidth().padding(start = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
         ) {
             Text(
                 "MOD 列表",
-                style = MaterialTheme.typography.labelSmall,
-                letterSpacing = 1.4.sp,
-                color = muted,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
             )
             if (canImport && mods.isNotEmpty()) {
-                Spacer(Modifier.width(10.dp))
-                GlassActionChip("＋ 导入", onClick = onImport, small = true)
-            }
-            Spacer(Modifier.weight(1f))
-            Text(
-                "全部",
-                style = MaterialTheme.typography.labelSmall,
-                color = muted,
-            )
-            Spacer(Modifier.width(2.dp))
-            CompactSwitch(checked = allOn, onCheckedChange = onToggleAll)
-        }
-        Spacer(Modifier.height(4.dp))
-        // 第二行：统计 + 多选 / 强制同步
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Row(
-                Modifier.weight(1f).padding(start = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "$enabled",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    " / ${mods.size} 启用",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = muted,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    Modifier
-                        .size(3.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(MaterialTheme.colorScheme.outlineVariant),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (pending) "统计中…" else humanSize(total),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = muted,
-                    maxLines = 1,
-                )
-                if (toConvert > 0) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "$toConvert 待转换",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.tertiary,
-                        maxLines = 1,
-                    )
-                }
+                ActionChip("导入", onClick = onImport)
             }
             if (mods.isNotEmpty()) {
-                GlassActionChip("多选", onClick = onStartSelecting)
-                Spacer(Modifier.width(6.dp))
-                GlassActionChip(
+                ActionChip("多选", onClick = onStartSelecting)
+                ActionChip(
                     if (syncRunning) "同步中" else "强制同步",
                     onClick = onForceSync,
                     enabled = !syncRunning,
                 )
             }
         }
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                buildAnnotatedString {
+                    withStyle(
+                        SpanStyle(
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    ) { append("$enabled") }
+                    append(" / ${mods.size} 启用")
+                    append(" · ")
+                    append(if (pending) "统计中…" else humanSize(total))
+                    if (toConvert > 0) {
+                        append(" · ")
+                        withStyle(SpanStyle(color = MaterialTheme.colorScheme.tertiary)) {
+                            append("$toConvert 待转换")
+                        }
+                    }
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = muted,
+                modifier = Modifier.weight(1f).padding(start = 4.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("全部", style = MaterialTheme.typography.labelLarge, color = muted)
+            Switch(checked = allOn, onCheckedChange = onToggleAll)
+        }
     }
 }
-
-/** 首页的小玻璃胶囊按钮：多选 / 强制同步 / 导入共用一套尺寸 */
-@Composable
-private fun GlassActionChip(
-    text: String,
-    onClick: () -> Unit,
-    enabled: Boolean = true,
-    small: Boolean = false,
-) {
-    val accent = MaterialTheme.colorScheme.primary
-    val shape = RoundedCornerShape(50)
-    Box(
-        Modifier
-            .clip(shape)
-            .background(accent.copy(alpha = if (enabled) 0.12f else 0.05f))
-            .border(1.dp, accent.copy(alpha = if (enabled) 0.30f else 0.12f), shape)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(
-                horizontal = if (small) 9.dp else 12.dp,
-                vertical = if (small) 3.dp else 7.dp,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text,
-            style = if (small) MaterialTheme.typography.labelSmall
-            else MaterialTheme.typography.labelMedium,
-            color = if (enabled) accent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-            maxLines = 1,
-        )
-    }
-}
-
+/** 四个工具入口：等宽四格，图标 + 文字。文字最多两行，整条跟着文字长高 */
 @Composable
 private fun ToolsRow(
     onGame: () -> Unit,
@@ -1374,52 +1264,52 @@ private fun ToolsRow(
     onModsBackup: () -> Unit,
     onGroups: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(20.dp)
     val entries = listOf(
         Triple(ToolGlyph.Sliders, "游戏设置", onGame),
         Triple(ToolGlyph.Calendar, "存档备份", onSaves),
         Triple(ToolGlyph.Archive, "MOD 备份", onModsBackup),
         Triple(ToolGlyph.Folder, "分组管理", onGroups),
     )
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .height(62.dp)
-            .clip(shape)
-            .background(glassSurface())
-            .border(1.dp, glassBorderColor(), shape),
-        verticalAlignment = Alignment.CenterVertically,
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        entries.forEachIndexed { i, (glyph, label, action) ->
-            Column(
-                Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .clickable { action() },
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                ToolGlyphIcon(glyph, MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.height(5.dp))
-                Text(
-                    label,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (i != entries.lastIndex) {
-                Box(
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 72.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            entries.forEachIndexed { i, (glyph, label, action) ->
+                Column(
                     Modifier
-                        .width(1.dp)
-                        .height(24.dp)
-                        .background(glassBorderColor()),
-                )
+                        .weight(1f)
+                        .clickable { action() }
+                        .padding(horizontal = 4.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    ToolGlyphIcon(glyph, MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelMedium,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (i != entries.lastIndex) {
+                    VerticalDivider(
+                        modifier = Modifier.height(28.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                }
             }
         }
     }
 }
-
 private enum class ToolGlyph { Sliders, Calendar, Archive, Folder }
 
 /** 手画的一套 24dp 线性图标，避免引入整套 material-icons-extended */
@@ -1493,38 +1383,50 @@ private fun ModRow(
     first: Boolean = false,
     last: Boolean = false,
 ) {
-    // 一组 mod 共用一张玻璃卡：行本身没有卡片，只在组的首尾切圆角，
-    // 行与行之间画一条发丝线。这样 40 多个 mod 也只有几张卡，不是 40 多个框。
-    Row(
+    // 一组 mod 共用一张色调卡：行本身没有卡片，只在组的首尾切圆角，
+    // 行与行之间画一条分隔线。这样 40 多个 mod 也只有几张卡，不是 40 多个框。
+    val shape = RoundedCornerShape(
+        topStart = if (first) 16.dp else 0.dp,
+        topEnd = if (first) 16.dp else 0.dp,
+        bottomStart = if (last) 16.dp else 0.dp,
+        bottomEnd = if (last) 16.dp else 0.dp,
+    )
+    val container = when {
+        selected -> MaterialTheme.colorScheme.secondaryContainer
+        mod.enabled -> MaterialTheme.colorScheme.surfaceContainer
+        else -> MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.5f)
+    }
+    Column(
         modifier
-            .glassPanelRow(
-                first = first,
-                last = last,
-                enabled = mod.enabled,
-                highlight = dragging || selected,
-                elevation = if (dragging) 10.dp else 0.dp,
+            .shadow(if (dragging) 10.dp else 0.dp, shape)
+            .clip(shape)
+            .background(container)
+            .then(
+                if (dragging) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape)
+                else Modifier
             )
-            .clickable(onClick = onClick)
-            .padding(
-                start = if (selectionMode) 4.dp else 12.dp,
-                end = 6.dp,
-                top = 11.dp,
-                bottom = 11.dp,
-            ),
-        verticalAlignment = Alignment.CenterVertically,
+            .clickable(onClick = onClick),
     ) {
-        if (selectionMode) {
-            Checkbox(
-                checked = selected,
-                onCheckedChange = { onClick() },
-                modifier = Modifier.size(40.dp),
-            )
-            Spacer(Modifier.width(2.dp))
-        }
+        if (!first) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Row(
-            modifier = Modifier.weight(1f),
+            Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = if (selectionMode) 4.dp else 14.dp,
+                    end = 6.dp,
+                    top = 10.dp,
+                    bottom = 10.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (selectionMode) {
+                Checkbox(
+                    checked = selected,
+                    onCheckedChange = { onClick() },
+                    modifier = Modifier.size(40.dp),
+                )
+                Spacer(Modifier.width(2.dp))
+            }
             ModIcon(mod.iconFile, mod.displayName, size = 46)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -1541,34 +1443,36 @@ private fun ModRow(
                     // 可更新：点这个徽标就是更新，行尾只留开关
                     if (hasUpdate && !selectionMode) {
                         Spacer(Modifier.width(6.dp))
-                        Row(
-                            Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
-                                .clickable(enabled = !busy, onClick = onUpdate)
-                                .padding(horizontal = 8.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        Surface(
+                            onClick = onUpdate,
+                            enabled = !busy,
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                         ) {
-                            if (busy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(11.dp),
-                                    strokeWidth = 1.5.dp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Filled.Refresh,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(12.dp),
-                                    tint = MaterialTheme.colorScheme.primary,
+                            Row(
+                                Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (busy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.5.dp,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Filled.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (busy) "更新中" else "更新",
+                                    style = MaterialTheme.typography.labelMedium,
                                 )
                             }
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                if (busy) "更新中" else "更新",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
                         }
                     }
                 }
@@ -1597,17 +1501,17 @@ private fun ModRow(
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
             if (!selectionMode) {
-                CompactSwitch(checked = mod.enabled, onCheckedChange = onToggle)
+                Spacer(Modifier.width(4.dp))
+                Switch(checked = mod.enabled, onCheckedChange = onToggle)
             }
         }
     }
 }
-
 /**
  * 只解码到需要的尺寸：先读图片头拿到宽高，算一个 2 的幂次采样率再真解码。
  * 直接用 decodeFile 读 1024×1024 的预览图，每张要占 4 MB，几十张一起就是几百 MB 的 GC 压力。
@@ -1654,7 +1558,7 @@ private fun ModIcon(file: File?, name: String, size: Int = 52) {
             Modifier
                 .size(size.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant),
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -1715,7 +1619,7 @@ private fun ModSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                CompactSwitch(checked = mod.enabled, onCheckedChange = onToggle)
+                Switch(checked = mod.enabled, onCheckedChange = onToggle)
             }
 
             Spacer(Modifier.height(10.dp))
@@ -1746,7 +1650,7 @@ private fun ModSheet(
             if (mod.description.isNotBlank()) {
                 Spacer(Modifier.height(14.dp))
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     shape = RoundedCornerShape(12.dp),
                 ) {
                     Text(
@@ -1808,7 +1712,7 @@ private fun ModSheet(
     }
 
     if (confirmDelete) {
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text("删除 ${mod.displayName}？") },
             text = {
@@ -1852,7 +1756,7 @@ private fun RenameModDialog(
         runCatching { focus.requestFocus() }
     }
 
-    GlassDialog(
+    AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("自定义 mod 名称") },
         text = {
@@ -1924,25 +1828,33 @@ private fun InfoLine(label: String, value: String) {
 
 @Composable
 private fun EmptyHint(onImport: () -> Unit) {
-    Card(
-        colors = glassCardColors(),
-        border = glassCardBorder(),
-        shape = RoundedCornerShape(20.dp),
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Icon(
-                Icons.Filled.Add,
-                contentDescription = null,
-                modifier = Modifier.size(34.dp),
-                tint = MaterialTheme.colorScheme.primary,
-            )
-            Spacer(Modifier.height(10.dp))
-            Text("还没有 mod", style = MaterialTheme.typography.titleSmall)
+            Box(
+                Modifier
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Filled.Add,
+                    contentDescription = null,
+                    modifier = Modifier.size(26.dp),
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
             Spacer(Modifier.height(14.dp))
-            Button(onClick = onImport, shape = RoundedCornerShape(50)) {
+            Text("还没有 mod", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(16.dp))
+            Button(onClick = onImport) {
                 Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("导入 zip")
@@ -1950,10 +1862,9 @@ private fun EmptyHint(onImport: () -> Unit) {
         }
     }
 }
-
 @Composable
 private fun BusyDialog(text: String) {
-    GlassDialog(
+    AlertDialog(
         onDismissRequest = {},
         confirmButton = {},
         title = { Text("处理中") },
@@ -1971,10 +1882,8 @@ private fun BusyDialog(text: String) {
 // ---------------- 分组 ----------------
 
 /**
- * 分组卡片的头部。
- *
- * 整组做成一张卡：头是卡片的顶（带圆角），下面的 mod 是卡片的行。
- * 所以这里要画出「上圆角、下直角」的形状，跟组内的行接得上。
+ * 分组段头：折叠箭头 + 组名 + 条数，右侧是「全部移入」和这一组的一键开关。
+ * 吸顶时用页面背景色挡住滚过来的列表内容。
  */
 @Composable
 private fun GroupHeader(
@@ -1987,11 +1896,8 @@ private fun GroupHeader(
     onMoveAll: (String?) -> Unit,
     /** 一键全开/全关这一组；null 表示不显示（搜索中） */
     onToggleMods: (() -> Unit)? = null,
-    /** 这一组里已启用几个，用来决定图标外观 */
+    /** 这一组里已启用几个，用来决定开关外观 */
     enabledCount: Int = 0,
-    /** 卡片形状：折叠时上下都圆角，展开时上圆角下直角 */
-    @Suppress("UNUSED_PARAMETER")
-    shape2: RoundedCornerShape = RoundedCornerShape(14.dp),
 ) {
     var menu by remember { mutableStateOf(false) }
     val allOn = count > 0 && enabledCount == count
@@ -2064,61 +1970,15 @@ private fun GroupHeader(
                     )
                 }
             }
-            // 分组一键开关：自己画的小开关，尺寸跟组名文字一样高，
-            // Material 的 Switch 默认太大了（0.8 缩放还是比文字高一倍）。
+            // 分组一键开关：和行尾的开关同一个组件，组头和行里看起来一致
             if (onToggleMods != null && count > 0) {
-                MiniSwitch(
+                Switch(
                     checked = allOn,
-                    onClick = onToggleMods,
+                    onCheckedChange = { onToggleMods() },
                     modifier = Modifier.padding(start = 8.dp),
                 )
             }
         }
-    }
-}
-
-/**
- * 小号开关：高度跟 `titleSmall` 的文字（约 14sp）齐平。
- *
- * Material3 的 `Switch` 默认 52x32dp，哪怕缩到 0.8 也比旁边的组名高一倍，
- * 在这种一行标题里很突兀。这个自己画：宽高按文字行高来，滑块是个小圆点。
- */
-@Composable
-private fun MiniSwitch(
-    checked: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val track = if (checked) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.outlineVariant
-    }
-    val knob = if (checked) {
-        MaterialTheme.colorScheme.onPrimary
-    } else {
-        MaterialTheme.colorScheme.surface
-    }
-    val height = 18.dp
-    val width = 32.dp
-    val knobSize = 14.dp
-    Row(
-        modifier = modifier
-            .height(height)
-            .width(width)
-            .clip(RoundedCornerShape(50))
-            .background(track)
-            .clickable { onClick() }
-            .padding(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = if (checked) Arrangement.End else Arrangement.Start,
-    ) {
-        Box(
-            Modifier
-                .size(knobSize)
-                .clip(RoundedCornerShape(50))
-                .background(knob),
-        )
     }
 }
 
@@ -2131,7 +1991,7 @@ private fun GroupMenu(
     onPick: (String?) -> Unit,
     showUngrouped: Boolean = true,
 ) {
-    GlassDropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         if (showUngrouped) {
             DropdownMenuItem(
                 text = { Text(ModGroups.UNGROUPED) },
@@ -2166,10 +2026,10 @@ private fun SelectionBar(
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Surface(
-            color = glassSurface(),
-            shape = RoundedCornerShape(20.dp),
-            border = BorderStroke(1.dp, glassBorderColor()),
-            shadowElevation = 10.dp,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = MaterialTheme.shapes.large,
+            shadowElevation = 8.dp,
+            modifier = Modifier.fillMaxWidth(),
         ) {
             Row(
                 Modifier
@@ -2179,24 +2039,11 @@ private fun SelectionBar(
             ) {
                 Text("已选 $count", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.weight(1f))
-                TextButton(
-                    onClick = onSelectAll,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Text(
-                        if (count == total && total > 0) "取消全选" else "全选",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
+                TextButton(onClick = onSelectAll) {
+                    Text(if (count == total && total > 0) "取消全选" else "全选")
                 }
                 Box {
-                    Button(
-                        onClick = { menu = true },
-                        enabled = count > 0,
-                        shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    ) {
-                        Text("移动", style = MaterialTheme.typography.labelMedium)
-                    }
+                    Button(onClick = { menu = true }, enabled = count > 0) { Text("移动") }
                     GroupMenu(
                         expanded = menu,
                         groups = groups,
@@ -2207,20 +2054,18 @@ private fun SelectionBar(
                         },
                     )
                 }
-                IconButton(onClick = onDelete, enabled = count > 0, modifier = Modifier.size(40.dp)) {
+                IconButton(onClick = onDelete, enabled = count > 0) {
                     Icon(
                         Icons.Filled.Delete,
                         contentDescription = "删除",
-                        modifier = Modifier.size(19.dp),
                         tint = if (count > 0) dangerColor()
-                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
                     )
                 }
-                IconButton(onClick = onCancel, modifier = Modifier.size(40.dp)) {
+                IconButton(onClick = onCancel) {
                     Icon(
                         Icons.Filled.Clear,
                         contentDescription = "取消",
-                        modifier = Modifier.size(18.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -2228,7 +2073,6 @@ private fun SelectionBar(
         }
     }
 }
-
 /** 单个 mod 换组（mod 详情面板里用） */
 @Composable
 private fun GroupPicker(current: String, groups: List<ModGroup>, onPick: (String?) -> Unit) {
@@ -2278,7 +2122,7 @@ private fun GroupManagerDialog(
     var deleteTarget by remember { mutableStateOf<ModGroup?>(null) }
     var moveMenu by remember { mutableStateOf(false) }
 
-    GlassDialog(
+    AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("分组管理") },
         text = {
@@ -2409,7 +2253,7 @@ private fun GroupManagerDialog(
     }
 
     deleteTarget?.let { g ->
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("删除分组「${g.name}」？") },
             text = { Text("组里的 mod 不会被删除，只会回到未分组。") },
@@ -2435,7 +2279,7 @@ private fun NameDialog(
 ) {
     var text by remember { mutableStateOf(initial) }
     var error by remember { mutableStateOf<String?>(null) }
-    GlassDialog(
+    AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
