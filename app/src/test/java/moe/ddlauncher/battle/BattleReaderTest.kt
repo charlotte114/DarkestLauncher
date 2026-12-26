@@ -20,7 +20,6 @@ class BattleReaderTest {
     private val area = 0x34000
     private val tiles = 0x35000
     private val controller = 0x36000
-    private val panel = 0x37000
     private val prop = 0x38000
     private val settings = 0x39000
     private val rules = 0x3a000
@@ -32,9 +31,8 @@ class BattleReaderTest {
     private val globals = mapOf(
         0xb1a7d4c8L to virtueRules, 0xb1a7d968L to difficultyTable, 0xb1a8bd80L to flags,
         0xb1a539f0L to 0x3c400, 0xb18585a4L to 0x3c410, 0xb1a1c230L to 0x3c420,
-        0xb19fdc48L to 0x40000, 0xb1a7d368L to 0x40010, 0xb1a23478L to 0x40020,
-        0xb1a22a30L to 0x40030, 0xb1a6cb38L to 0x40040, 0xb1963588L to 0x40050,
-        0xb1a7d61cL to 0x40060, 0xb1a06abcL to 0x40070, 0xb1a23534L to 0x40080,
+        0xb19fdc48L to 0x40000, 0xb1a7d368L to 0x40010, 0xb1a6cb38L to 0x40040,
+        0xb1963588L to 0x40050, 0xb1a7d61cL to 0x40060,
     )
     private var appState = 8
     private var pendingState = 8
@@ -79,7 +77,7 @@ class BattleReaderTest {
     }
 
     init {
-        mem.putInt(battle + 0x4ac0, 29).putInt(battle + 0x48f8, 2)
+        mem.putInt(battle + 0x4ac0, 29).putInt(battle + 0x48f8, 2).putInt(battle + 0x4f68, -1)
         mem.putInt(battle + 0x48fc, 0x6df30000) // 紧邻高亮覆盖标志的字节并不为 0
         vector(battle + 0x10, 0x15000, 16)
         ptr(0x15000, hero)
@@ -168,30 +166,28 @@ class BattleReaderTest {
         mem.putFloat(prop + 0xe0, 960f).putFloat(prop + 0xfc, 900f).putFloat(prop + 0x100, 1020f)
         mem.putFloat(prop + 0x104, 110f).putFloat(prop + 0x108, 210f)
         ptr(prop + 0xd0, 0x3a000)
-        ptr(display + 0x2d90, panel)
-        mem.putLong(panel, base + 0x1183848).putFloat(panel + 0x7f4, 1920f).putFloat(panel + 0x7f8, 720f)
-        mem.putFloat(panel + 0x220, 1f / 960).putFloat(panel + 0x234, 1f / 360)
-        mem.putFloat(panel + 0x250, -1f).putFloat(panel + 0x254, -1f).putFloat(panel + 0x25c, 1f)
     }
 
     private fun exploring() = reader.raidState(5) as ExploreSnapshot
 
     @Test fun explorationUsesRealPartyAndMovementFlagsAndLocksDuringPopup() {
         corridor()
+        mem.putInt(hero + 0x11b0, 42)
         val walking = exploring()
+        assertEquals(42, walking.mode)
         assertEquals(listOf(hero, other), walking.party.map { it.guid })
         assertEquals(hero, walking.selected)
-        assertEquals(BattleTap(1087, 790), walking.tap(BattleAction.Move))
-        assertEquals(BattleTap(614, 530), walking.tap(BattleAction.Hero(other)))
-        assertNull(walking.tap(BattleAction.Pass))
+        assertTrue(walking.allows(BattleAction.Move))
+        assertTrue(walking.allows(BattleAction.Hero(other)))
+        assertFalse(walking.allows(BattleAction.Pass))
         mem.putInt(hero + 0x13a0, 7)
         ptr(hero + 0x8e0, heroClass + 0xbf0)
         assertTrue(exploring().moving)
-        assertNull(exploring().tap(BattleAction.Hero(other)))
+        assertFalse(exploring().allows(BattleAction.Hero(other)))
         mem.put(other + 0x115, 1)
-        assertEquals(BattleTap(614, 530), exploring().tap(BattleAction.Hero(other)))
+        assertTrue(exploring().allows(BattleAction.Hero(other)))
         mem.putInt(display + 0x3b90, 4)
-        assertNull(exploring().tap(BattleAction.Hero(other)))
+        assertFalse(exploring().allows(BattleAction.Hero(other)))
         assertFalse(exploring().canMove)
         assertFalse(exploring().torch!!.enabled)
         ptr(0x15000, other)
@@ -222,12 +218,13 @@ class BattleReaderTest {
             assertNull(camp.footerAction(true, 0f))
             assertNull(camp.footerAction(false, 0f))
             assertNull(camp.torch)
+            assertFalse(camp.allows(BattleAction.Torch))
             assertNull(camp.rowAction(true, 1.5f, 0f))
-            assertNull(camp.tap(BattleAction.Hero(other)))
-            assertNull(camp.tap(BattleAction.Interact))
-            assertNull(camp.tap(BattleAction.Move))
-            assertNull(camp.tap(BattleAction.Cancel))
-            assertNull(camp.tap(BattleAction.Skill(1)))
+            assertFalse(camp.allows(BattleAction.Hero(other)))
+            assertFalse(camp.allows(BattleAction.Interact))
+            assertFalse(camp.allows(BattleAction.Move))
+            assertFalse(camp.allows(BattleAction.Cancel))
+            assertFalse(camp.allows(BattleAction.Skill(1)))
         }
         mem.putInt(battle + 0x5098, 0).putFloat(battle + 0x5e94, 100f)
         val resumed = exploring()
@@ -241,15 +238,12 @@ class BattleReaderTest {
         mem.putInt(battle + 0x5098, phase).putInt(battle + 0x509c, 12)
         mem.putInt(display + 0x1ce4, phase).putFloat(display + 0x1d00, 1f).put(display + 0x1d04, 1)
         mem.putFloat(hero + 0x1274, 36f).putFloat(other + 0x1274, 45f)
-        mem.putFloat(0x40030, 154f)
-        for (h in listOf(hero, other)) {
-            mem.putInt(h + 0x13a4, -1).putFloat(h + 0x48, mem.getFloat(h + 0x60)).putFloat(h + 0x4c, 100f)
-        }
+        for (h in listOf(hero, other)) mem.putInt(h + 0x13a4, -1)
     }
 
-    @Test fun mealUsesLiveAppetiteStockAndLayoutAndKeepsTheFourthRowSeparateFromInteract() {
+    @Test fun mealUsesLiveAppetiteAndStockAndKeepsTheFourthRowSeparateFromInteract() {
         camp(3)
-        mem.putInt(0x40000, 987).putLong(0x40018, 4L).putFloat(0x40020, 148f).putFloat(0x40024, 74f)
+        mem.putInt(0x40000, 987).putLong(0x40018, 4L)
         vector(battle + 0x228, 0x41000, 3 * 0x580)
         mem.putInt(0x41000, 2).putInt(0x41044, 987).putInt(0x41580, 9).putInt(0x415c4, 988)
         mem.putInt(0x41b00, 3).putInt(0x41b44, 987)
@@ -263,23 +257,23 @@ class BattleReaderTest {
         val meal = exploring()
         assertEquals(5, meal.camp!!.food)
         assertEquals(listOf(0, 2, 3, 6), meal.camp.meals.map { it.amount })
-        assertEquals(BattleTap(997, 218), meal.tap(BattleAction.Meal(2)))
+        assertTrue(meal.allows(BattleAction.Meal(2)))
         assertNull(meal.rowAction(false, 3.5f, 0f))
-        assertNull(meal.tap(BattleAction.Hero(other)))
-        assertNull(meal.tap(BattleAction.Rest))
+        assertFalse(meal.allows(BattleAction.Hero(other)))
+        assertFalse(meal.allows(BattleAction.Rest))
         mem.putInt(0x41b00, 4)
         val dinner = exploring()
         assertNull(meal.confirmed(dinner))
         val action = dinner.rowAction(false, 3.5f, 0f)!!
         assertEquals(BattleAction.Meal(3), action)
-        assertEquals(BattleTap(1071, 218), dinner.tap(action))
+        assertTrue(dinner.allows(action))
         assertFalse(dinner.requiresHold(action))
-        assertNull(dinner.tap(BattleAction.Interact))
+        assertFalse(dinner.allows(BattleAction.Interact))
         mem.putFloat(display + 0x1cf8, -1f)
-        assertNull(exploring().tap(action))
-        mem.putFloat(display + 0x1cf8, 0f).putFloat(0x40024, 80f)
-        assertNull(exploring().tap(action))
-        mem.putFloat(0x40024, 74f).putLong(0x40208, 0)
+        assertFalse(exploring().allows(action))
+        mem.putFloat(display + 0x1cf8, 0f).putLong(0x40018, 3L)
+        assertFalse(exploring().allows(action))
+        mem.putLong(0x40018, 4L).putLong(0x40208, 0)
         assertFalse(exploring().camp!!.ready)
     }
 
@@ -287,8 +281,6 @@ class BattleReaderTest {
         camp(6)
         ptr(0x40040, 0x40100)
         mem.putInt(0x40050, 321).putInt(0x40060, 6).putInt(0x40064, 1)
-        mem.putFloat(0x40070, 280f).putFloat(0x40074, 35f).putFloat(0x40078, 76f)
-        mem.putFloat(0x40080, 732f).putFloat(0x40084, 60f).putFloat(0x400a4, 35f)
         vector(0x40100, 0x40300, 48)
         vector(heroClass + 0x1120, 0x40400, 8)
         vector(hero + 0x1310, 0x40500, 8)
@@ -309,27 +301,29 @@ class BattleReaderTest {
         respite()
         val s = exploring()
         assertEquals(listOf(36, 45), s.camp!!.stress)
-        assertEquals(listOf(CampSkill("pep_talk", 2, true, true), CampSkill("meditation", 3, false, true)), s.camp.skills)
+        assertEquals(listOf(CampSkill("pep_talk", 2, true, true, 124), CampSkill("meditation", 3, false, true, 123)),
+            s.camp.skills)
         val one = s.rowAction(false, .5f, 0f)!!
         assertEquals(BattleAction.CampSkill(0), one)
         assertFalse(s.requiresHold(one))
-        assertEquals(BattleTap(555, 790), s.tap(one))
+        assertTrue(s.allows(one))
         assertTrue(s.requiresHold(s.rowAction(false, 1.5f, 0f)!!))
-        assertNull(s.tap(BattleAction.Skill(0)))
-        assertNull(s.tap(BattleAction.CampCancel))
-        assertNull(s.tap(BattleAction.Hero(hero)))
+        assertFalse(s.allows(BattleAction.Skill(0)))
+        assertFalse(s.allows(BattleAction.CampCancel))
+        assertFalse(s.allows(BattleAction.Hero(hero)))
         assertEquals(BattleAction.Hero(other), s.rowAction(true, 1.5f, 0f))
-        assertEquals(614, s.tap(BattleAction.Hero(other))!!.x)
+        assertTrue(s.allows(BattleAction.Hero(other)))
         mem.putInt(hero + 0x13a4, 0).putInt(hero + 0x13a8, 0)
-        assertNull(exploring().tap(BattleAction.Hero(other))) // 原版尚未提交队友高亮
+        assertFalse(exploring().allows(BattleAction.Hero(other))) // 原版尚未提交队友高亮
         mem.put(other + 0xf5, 1)
         val selected = exploring()
         assertNull(s.confirmed(selected))
-        assertNotNull(selected.tap(BattleAction.Hero(other)))
+        assertTrue(selected.allows(BattleAction.Hero(other)))
         assertEquals(BattleAction.CampCancel, selected.footerAction(false, 0f))
-        assertEquals(selected.tap(one), selected.tap(BattleAction.CampCancel))
-        assertNull(selected.tap(BattleAction.Cancel))
-        assertNull(selected.tap(BattleAction.Rest))
+        assertTrue(selected.allows(one))
+        assertTrue(selected.allows(BattleAction.CampCancel))
+        assertFalse(selected.allows(BattleAction.Cancel))
+        assertFalse(selected.allows(BattleAction.Rest))
         mem.putInt(hero + 0x13a4, -1)
         assertEquals(-1, exploring().camp!!.selected)
         mem.putInt(hero + 0x13a4, 1) // 非单体不会停留在目标选择
@@ -338,14 +332,14 @@ class BattleReaderTest {
 
     @Test fun campClockAndPerHeroUseLimitsMatchNativeRestVisibility() {
         respite()
-        assertNull(exploring().tap(BattleAction.Rest))
+        assertFalse(exploring().allows(BattleAction.Rest))
         mem.putInt(battle + 0x509c, 6)
         val rest = exploring()
         assertEquals(BattleAction.Rest, rest.footerAction(false, 0f))
         assertTrue(rest.requiresHold(BattleAction.Rest))
-        assertEquals(BattleTap(895, 90), rest.tap(BattleAction.Rest))
+        assertTrue(rest.allows(BattleAction.Rest))
         mem.putInt(battle + 0x509c, 2)
-        assertNull(exploring().tap(BattleAction.CampSkill(1)))
+        assertFalse(exploring().allows(BattleAction.CampSkill(1)))
         mem.putInt(battle + 0x509c, 9)
         ptr(battle + 0x50a8, 0x43000)
         mem.putInt(0x4301c, other).putInt(0x43020, 124).putInt(0x43028, 1)
@@ -357,24 +351,29 @@ class BattleReaderTest {
         vector(other + 0x1310, 0x40500, 4)
         vector(other + 0x1328, 0x40600, 8)
         assertFalse(exploring().camp!!.canRest)
-        mem.putInt(battle + 0x509c, 0).putFloat(0x40080, 777f)
-        assertNull(exploring().tap(BattleAction.Rest))
+        mem.putInt(battle + 0x509c, 0)
+        assertTrue(exploring().allows(BattleAction.Rest))
     }
 
-    @Test fun campRejectsStaleHeroProjectionAnimationsBadSkillAndFadingOverlay() {
+    @Test fun campIgnoresHeroProjectionButRejectsAnimationsBadSkillAndFadingOverlay() {
         respite()
         val before = exploring()
         mem.putFloat(display + 0x1d00, .95f)
         assertNull(exploring().rowAction(false, 0f, 0f))
         mem.putFloat(display + 0x1d00, 1f).putLong(display + 0x2e10, 1)
         assertFalse(exploring().camp!!.ready)
-        mem.putLong(display + 0x2e10, 0).putFloat(other + 0x48, 700f)
-        assertNull(exploring().tap(BattleAction.Hero(other)))
-        mem.putFloat(other + 0x48, 614f).putInt(battle + 0x509c, 10)
+        mem.putLong(display + 0x2e10, 0).putFloat(other + 0x60, Float.NaN)
+        val fresh = exploring()
+        assertSame(fresh, before.confirmed(fresh))
+        assertTrue(fresh.allows(BattleAction.Hero(other)))
+        mem.putInt(battle + 0x509c, 10)
         assertNull(before.confirmed(exploring()))
+        vector(hero + 0x1310, 0x40500, 5 * 4)
+        assertFalse(exploring().camp!!.ready)
+        vector(hero + 0x1310, 0x40500, 8)
         mem.putInt(0x40500, 1000)
         assertFalse(exploring().camp!!.ready)
-        assertNull(exploring().tap(BattleAction.Move))
+        assertFalse(exploring().allows(BattleAction.Move))
         assertNull(exploring().footerAction(false, 50f))
     }
 
@@ -406,7 +405,7 @@ class BattleReaderTest {
         mem.putInt(battle + 0x4ac0, 29).putFloat(battle + 0x5e94, 0f)
         panels.show(reader.raidState(8))
         assertTrue(panels.showingDetails)
-        assertEquals(BattleTap(555, 790), panels.input!!.tap(BattleAction.Skill(0)))
+        assertTrue(panels.input!!.allows(BattleAction.Skill(0)))
         assertNull(panels.input!!.footerAction(false, 55f))
         select(0)
         panels.show(reader.raidState(9))
@@ -533,7 +532,7 @@ class BattleReaderTest {
         ptr(battle + 0x5250, 0)
         assertNull(detail().virtueChance)
         assertEquals(67, detail().resistances.last())
-        assertEquals(BattleTap(555, 790), reader.snapshot(2)!!.tap(BattleAction.Skill(0)))
+        assertTrue(reader.snapshot(2)!!.allows(BattleAction.Skill(0)))
         ptr(battle + 0x5250, quest)
         mem.putFloat(virtueRules + 0x20, 1.2f)
         assertNull(detail().virtueChance)
@@ -603,7 +602,7 @@ class BattleReaderTest {
         mem.put(hero + 0x127e, 0).putInt(0x3b104, 0)
         val partial = reader.snapshot(4)!!
         assertNull(partial.details)
-        assertEquals(BattleTap(555, 790), partial.tap(BattleAction.Skill(0)))
+        assertTrue(partial.allows(BattleAction.Skill(0)))
     }
 
     @Test fun cancelRequiresNativeSelectionAndMayLeaveStateThirtyWaitingForAnotherSkill() {
@@ -614,12 +613,12 @@ class BattleReaderTest {
         val first = reader.raidState(1) as BattleSnapshot
         assertNull(first.details)
         assertTrue(first.canCancel)
-        assertEquals(BattleTap(631, 790), first.tap(BattleAction.Cancel))
+        assertTrue(first.allows(BattleAction.Cancel))
         mem.putInt(display + 0x3590, 1)
         assertFalse((reader.raidState(2) as BattleSnapshot).canCancel)
         mem.putInt(display + 0x3590, 0).putFloat(battle + 0x5e94, 0f)
         select(7, heroClass + 0xbf0)
-        assertEquals(BattleTap(1087, 790), (reader.raidState(3) as BattleSnapshot).tap(BattleAction.Cancel))
+        assertTrue((reader.raidState(3) as BattleSnapshot).allows(BattleAction.Cancel))
         mem.putInt(hero + 0x13a0, -1)
         assertThrows(IllegalStateException::class.java) { reader.snapshot(4) }
         ptr(hero + 0x8e0, 0)
@@ -630,22 +629,18 @@ class BattleReaderTest {
         assertTrue(cleared.targets.isEmpty())
         assertNotNull(cleared.details)
         assertFalse(cleared.canCancel)
-        assertNull(cleared.tap(BattleAction.Cancel))
-        assertEquals(BattleTap(555, 790), cleared.tap(BattleAction.Skill(0)))
+        assertFalse(cleared.allows(BattleAction.Cancel))
+        assertTrue(cleared.allows(BattleAction.Skill(0)))
     }
 
-    @Test fun interactionRequiresFirstEligiblePropAndStableNativeProjection() {
+    @Test fun interactionRequiresAnEligiblePropInReachAndReadyControls() {
         corridor()
         assertNull(exploring().interaction)
         mem.put(prop + 0x121, 1)
         val near = exploring()
-        assertEquals(PropKind.CURIO, near.interaction!!.kind)
-        assertEquals(BattleTap(960, 560), near.tap(BattleAction.Interact))
-        mem.putFloat(panel + 0x250, -.75f)
-        assertNull(near.confirmed(exploring()))
-        mem.putFloat(panel + 0x25c, Float.NaN)
-        assertNull(exploring().interaction)
-        mem.putFloat(panel + 0x25c, 1f).putFloat(prop + 0xe0, 1071f)
+        assertEquals(RaidInteraction(prop.toLong(), PropKind.CURIO), near.interaction)
+        assertTrue(near.allows(BattleAction.Interact))
+        mem.putFloat(prop + 0xe0, 1071f)
         assertNull(exploring().interaction)
         mem.putFloat(prop + 0xe0, 960f).put(prop + 0x123, 0)
         assertNull(exploring().interaction)
@@ -674,13 +669,14 @@ class BattleReaderTest {
         assertNull(exploring().interaction)
     }
 
-    @Test fun obstacleIsOnlyOfferedOnApproachToItsOwnBlockedTile() {
+    @Test fun obstacleNeverOffersInteractionEvenOnApproachToItsBlockedTile() {
         corridor()
-        mem.putInt(prop + 0xc, 3).putFloat(prop + 0xe0, 1515f)
+        mem.putInt(prop + 0xc, 3).putFloat(prop + 0xe0, 1515f).put(prop + 0x121, 1)
         mem.putFloat(hero + 0xa64, 1234f).putFloat(battle + 0x294, 1054f)
         assertNull(exploring().interaction)
         mem.putInt(tiles + 0xc8 * 2 + 0xa0, 4)
-        assertEquals(PropKind.OBSTACLE, exploring().interaction?.kind)
+        assertNull(exploring().interaction)
+        assertFalse(exploring().allows(BattleAction.Interact))
         mem.putFloat(battle + 0x294, 1090f)
         assertNull(exploring().interaction)
         mem.putFloat(battle + 0x294, 1000f)
@@ -691,8 +687,13 @@ class BattleReaderTest {
         select(6)
         val full = reader.snapshot(10)!!
         assertEquals(7, full.skills.size)
-        assertEquals(BattleTap(1011, 790), full.tap(BattleAction.Skill(6)))
-        assertFalse(full.passEnabled)
+        assertTrue(full.allows(BattleAction.Skill(6)))
+        assertTrue(full.allows(BattleAction.Pass))
+        assertEquals(listOf(hero, other), full.party)
+        assertEquals(61, full.skills[full.selected].key)
+        mem.putInt(battle + 0x4f68, 2)
+        assertFalse(reader.snapshot(10)!!.allows(BattleAction.Pass))
+        mem.putInt(battle + 0x4f68, -1)
         // 模式键在无符号树的右子节点。隐藏第 2 个按钮，第 3 个没有学习。
         mem.putInt(hero + 0x11b0, -1)
         ptr(skill + 0x3c0, 0x30000)
@@ -705,19 +706,71 @@ class BattleReaderTest {
         val reduced = reader.snapshot(11)!!
         assertEquals(listOf("skill_0", "skill_3", "skill_4", "skill_5", "skill_6"), reduced.skills.map { it.id })
         assertEquals("icon_1", reduced.skills[reduced.selected].icon)
-        assertEquals(BattleTap(859, 790), reduced.tap(BattleAction.Skill(4)))
+        assertTrue(reduced.allows(BattleAction.Skill(4)))
+        assertTrue(reduced.allows(BattleAction.Pass))
+        assertEquals(-1, reduced.mode)
+        assertEquals(61, reduced.skills[reduced.selected].key)
+    }
+
+    @Test fun skillsMoveAndPassUseTheVectorLimitEvenWithMoreThanSevenSlots() {
+        for (count in listOf(10, 64)) {
+            vector(hero + 0x1340, 0x22000, count * 4)
+            repeat(count) { mem.putInt(0x22000 + 4 * it, it % 7) }
+            select(count - 1, skill + (count - 1) % 7 * 0x530)
+            val full = reader.snapshot(1)!!
+            assertEquals(count, full.skills.size)
+            assertTrue(full.allows(BattleAction.Skill(count - 1)))
+            assertTrue(full.allows(BattleAction.Move))
+            assertTrue(full.allows(BattleAction.Pass))
+            corridor()
+            ptr(hero + 0x8e0, 0)
+            assertTrue(exploring().allows(BattleAction.Move))
+        }
+        vector(hero + 0x1340, 0x22000, 65 * 4)
+        select(0)
+        assertThrows(IllegalArgumentException::class.java) { reader.snapshot(2) }
+    }
+
+    @Test fun friendlySkillsCanTargetCasterAndHighlightedAlliesAccordingToTheCurrentMask() {
+        for (address in listOf(skill, skill + 0x530)) {
+            mem.put(address + 0x90, 1).put(address + 0x3af, 1)
+        }
+        mem.putInt(skill + 0x3a8, 3).putInt(skill + 0x530 + 0x3a8, 2).put(other + 0xf5, 1)
+        select(0)
+        val both = reader.snapshot(1)!!
+        assertTrue(both.allows(BattleAction.Target(hero)))
+        assertTrue(both.allows(BattleAction.Target(other)))
+        assertEquals(listOf(hero, other), both.party)
+        select(1)
+        assertEquals(other, reader.snapshot(2)!!.targets.single { it.enabled }.guid)
+        select(0)
+        mem.putInt(skill + 0x3a8, 0x10f).put(hero + 0xf5, 1).put(skill + 0x3af, 0)
+        assertEquals(other, reader.snapshot(3)!!.targets.single { it.enabled }.guid)
+        mem.put(hero + 0xf5, 0).put(skill + 0x3af, 1)
+        val group = reader.snapshot(4)!!
+        assertTrue(group.area && group.targets.all { it.enabled })
+        mem.putInt(skill + 0x3a8, 1)
+        assertEquals(hero, reader.snapshot(5)!!.targets.single { it.enabled }.guid)
+        mem.putInt(skill + 0x3a8, 15).putInt(skill + 0x98, 1)
+        ptr(hero + 0x1190, 0x30100)
+        mem.putInt(0x3011c, 55).putInt(0x30120, 1)
+        assertFalse(reader.snapshot(6)!!.targets.any { it.enabled })
+        select(-1, 0)
+        assertTrue(reader.snapshot(7)!!.targets.isEmpty())
     }
 
     @Test fun selfHealAndMoveDoNotShareTheEnemyFlag() {
         select(0)
-        mem.put(skill + 0x90, 1).put(other + 0xd5, 1).put(other + 0x115, 1)
+        mem.put(skill + 0x90, 1).putInt(skill + 0x3a8, 15).put(other + 0xd5, 1).put(other + 0x115, 1)
         assertFalse(reader.snapshot(1)!!.targets.any { it.enabled })
         mem.put(other + 0xf5, 1)
         assertEquals(other, reader.snapshot(2)!!.targets.single { it.enabled }.guid)
-        mem.put(skill + 0x3ae, 1).put(skill + 0x3af, 1)
+        mem.putInt(skill + 0x3a8, 0).put(skill + 0x3ae, 1).put(skill + 0x3af, 1)
         val self = reader.snapshot(3)!!
         assertEquals(hero, self.targets.single { it.enabled }.guid)
-        assertEquals(BattleTap(776, 530), self.tap(BattleAction.Target(hero)))
+        assertTrue(self.allows(BattleAction.Target(hero)))
+        mem.put(skill + 0x3af, 0)
+        assertFalse(reader.snapshot(3)!!.targets.any { it.enabled })
         mem.put(other + 0xf5, 0)
         select(7, heroClass + 0xbf0)
         assertEquals(other, reader.snapshot(4)!!.targets.single { it.enabled }.guid)
@@ -746,6 +799,19 @@ class BattleReaderTest {
         assertTrue(ready.skills.first().enabled)
         mem.putFloat(hero + 0x1038, 10.01f)
         assertFalse(reader.snapshot(2)!!.skills.first().enabled)
+    }
+
+    @Test fun invalidMonsterProjectionOnlyDisablesPreview() {
+        select(0)
+        mem.put(enemy + 0xd5, 1)
+        val target = BattleAction.Target(12)
+        val initial = reader.snapshot(1)!!
+        assertEquals(1210, initial.previewX(target))
+        mem.putFloat(enemy + 0x60, Float.NaN)
+        val fresh = reader.snapshot(1)!!
+        assertSame(fresh, initial.confirmed(fresh))
+        assertTrue(fresh.allows(target))
+        assertNull(fresh.previewX(target))
     }
 
     @Test fun areaCorpseAndDisappearanceFollowEngineNotHp() {

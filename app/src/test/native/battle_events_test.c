@@ -1,5 +1,5 @@
 // Linux 离线验证：使用内存中的假回调，不加载游戏或安装 Hook。
-// cc -std=c11 -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" app/src/test/native/battle_events_test.c -ldl -pthread -o /tmp/battle_events_test
+// cc -std=c11 -Wall -Wextra -Werror -O2 -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" app/src/test/native/battle_events_test.c -ldl -pthread -o /tmp/battle_events_test
 #include "../../main/jni/battle_events.c"
 #include <assert.h>
 #include <pthread.h>
@@ -82,19 +82,20 @@ static void test_dim(void) {
     on_light(overlay, overlay, NULL, overlay);
     assert(renders == 1 && dim_inputs == 1 && !flags[0] && !flags[1] && !flags[2]);
     // 模拟取消时引擎线程已取得回调地址、超时、原版已有其它火把操作、对象/版本已变化。
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 7; ++i) {
         assert(JNI(dim)(NULL, NULL, version));
         if (i == 0) JNI(clearPending)(NULL, NULL);
         if (i == 1) atomic_store(&dim_request, (uint64_t)(uint32_t)version << 32 | (millis() - 200u));
         flags[1] = i == 2;
         flags[2] = i == 3;
-        if (i == 5) atomic_fetch_add(&serial, 1);
+        *(uint8_t *)(base + 0x257a710) = i == 5; // 原版释放和侧栏减光恰好同帧
+        if (i == 6) atomic_fetch_add(&serial, 1);
         void *display = i == 4 ? image : overlay;
         on_light(overlay, display, NULL, display);
         assert(!flags[0] && flags[1] == (i == 2) && flags[2] == (i == 3));
         assert(!atomic_load(&dim_request) && dim_inputs == 1);
     }
-    assert(renders == 7);
+    assert(renders == 8);
     *slot = 42; // 不能替换或还原第三方的回调。
     assert(!JNI(dim)(NULL, NULL, version + 1));
     JNI(clearPending)(NULL, NULL);
@@ -148,58 +149,126 @@ static void test_hover(void) {
     base = 0;
 }
 
-static int clicks, toggles;
-static _Alignas(8) unsigned char button[0x20];
-static void inspect_click(void *closure) {
-    unsigned char *p = closure;
-    ++clicks;
-    if (p == button) return;
-    ++toggles;
-    assert(p[0x18] == 0 && button[0x18] == 1);
-    for (int i = 0; i < 0x20; ++i) if (i != 0x18) assert(p[i] == button[i]);
+// 走真实的 dispatch_action 和营地选人校验，仅在调用游戏回调时截获闭包。
+static bool inspect_camp(uintptr_t b, unsigned vtable, unsigned call, void *closure);
+#define invoke inspect_camp
+#define HERO_VTABLE CAMP_HERO_VTABLE
+#include "../../main/jni/camp_action.c"
+#undef HERO_VTABLE
+#undef invoke
+#include "../../main/jni/raid_actions.c"
+
+static uintptr_t display, target;
+static int updates, choices;
+
+static void original_update(void *self, float dt) {
+    assert((uintptr_t)self == display && dt == (updates ? 0.25f : 0.125f));
+    assert(ptr(base, UPDATE_SLOT) != (uintptr_t)on_update);
+    ++updates;
 }
 
-static void test_cancel(void) {
-    const size_t size = 0xb1a24000;
+static void *compete(void *unused) {
+    (void)unused;
+    JNI(clearPending)(NULL, NULL);
+    assert(atomic_load(&pending_state) == CLAIMED);
+    assert(!offer(atomic_load(&serial), &pending.action));
+    on_update((void *)display, 0.125f); // 另一线程已取到旧入口，只透传
+    return NULL;
+}
+
+static bool inspect_camp(uintptr_t b, unsigned vtable, unsigned call, void *closure) {
+    uintptr_t *args = closure;
+    assert(b == base && vtable == 0x11816d0 && call == 0xcdc670);
+    assert(args[0] == b + vtable && args[1] == display + 0x1ce0 && args[2] == target);
+    assert(ptr(b, UPDATE_SLOT) == (uintptr_t)original_update && !updates && !choices);
+    ++choices;
+    pthread_t worker;
+    assert(!pthread_create(&worker, NULL, compete, NULL));
+    assert(!pthread_join(worker, NULL));
+    assert(atomic_load(&pending_state) == CLAIMED && updates == 1);
+    return true;
+}
+
+static void test_update(void) {
+    const size_t size = 0xb1a8d000;
     void *image = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     assert(image != MAP_FAILED);
     base = (uintptr_t)image;
-    select_skill = inspect_click;
-    _Alignas(8) unsigned char raid[0x50a0] = {0}, hero[0x13e8] = {0};
-    *(unsigned char **)(base + 0xb1a23990) = raid;
-    *(unsigned char **)(raid + 0x3e8) = hero;
-    *(uintptr_t *)hero = base + 0x11695c8;
+    // 两名队员，营地技能阶段，未选技能。切人不需要调用其它游戏函数。
+    display = base + 0x10000;
+    uintptr_t raid = base + 0x20000, controller = base + 0x30000, hero = base + 0x40000;
+    target = base + 0x50000;
+    uintptr_t party[] = {hero, target};
+    *(uintptr_t *)(base + 0xb1a1f668) = display;
+    *(uintptr_t *)(base + 0xb1a23990) = raid;
+    *(uintptr_t *)(base + 0xb1a21040) = controller;
+    *(int *)(base + 0xb1a8cde4) = *(int *)(base + 0xb1a8cde8) = 8;
+    *(uintptr_t *)display = base + 0x1186fe8;
+    *(uintptr_t *)controller = base + 0x114d1d8;
+    *(uint8_t *)(controller + 0x162) = 1;
+    *(int *)(controller + 0x178) = *(int *)(display + 0x3b90) = 2;
+    *(int *)(raid + 0x5098) = *(int *)(display + 0x1ce4) = SKILL_PHASE;
+    *(float *)(display + 0x1d00) = 1.f;
+    *(uint8_t *)(display + 0x1d04) = 1;
+    *(uintptr_t *)(raid + 0x5560) = base + 0x60000;
+    *(uintptr_t *)(raid + 0x3e8) = hero;
+    *(uintptr_t *)(raid + 0x10) = (uintptr_t)party;
+    *(uintptr_t *)(raid + 0x18) = *(uintptr_t *)(raid + 0x20) = (uintptr_t)(party + 2);
+    *(uintptr_t *)hero = *(uintptr_t *)target = base + HERO_VTABLE;
+    *(int *)(hero + 0x13a4) = -1;
     *(int *)(hero + 0x12f4) = 373;
-    memset(button, 0x53, sizeof(button));
-    jint version = JNI(version)(NULL, NULL);
-    assert(!JNI(armCancel)(NULL, NULL, version, 373, 0)); // 未订阅
-    *(uintptr_t *)(base + PANEL_SLOT) = (uintptr_t)on_select;
-    assert(!JNI(armCancel)(NULL, NULL, version - 1, 373, 0));
-    assert(!JNI(armCancel)(NULL, NULL, version, 373, -1));
-    assert(!JNI(armCancel)(NULL, NULL, version, 373, 8));
-    for (int i = 0; i < 13; ++i) {
-        version = JNI(version)(NULL, NULL);
-        int slot = i == 12 ? 7 : 1;
-        *(uintptr_t *)button = base + PANEL_VTABLE + (i == 9 ? 8 : 0);
-        button[0x18] = i != 10;
-        *(int *)(button + 0x14) = i == 6 ? 2 : slot;
-        *(int *)(hero + 0x13a0) = i == 5 ? -1 : slot;
-        *(uintptr_t *)(hero + 0x8e0) = i == 7 ? 0 : 0x20000;
-        *(unsigned char **)(raid + 0x4920) = i == 8 ? NULL : hero;
-        *(int *)(raid + 0x4ac0) = i == 4 ? 29 : 30;
-        assert(JNI(armCancel)(NULL, NULL, version, i == 3 ? 374 : 373, slot));
-        assert(!JNI(armCancel)(NULL, NULL, version, 374, 3));
-        assert(clicks == i * 2); // 预约本身不调用游戏
-        if (i == 0) JNI(clearPending)(NULL, NULL);
-        if (i == 1) atomic_fetch_add(&serial, 1);
-        if (i == 2) atomic_store(&cancel_request, (uint64_t)(uint32_t)version << 32 | (millis() - 200u));
-        on_select(button);
-        assert(!atomic_load(&cancel_request));
-        on_select(button); // 下一次真实点击必须不受影响
-        assert(toggles == (i < 11 ? 0 : i - 10));
-        assert(button[0x18] == (i != 10));
+    *(int *)(target + 0x12f4) = 374;
+    Request q = {.action = CAMP_HERO, .actor = 373, .selected = -1, .slot = -1, .rank = 2,
+                 .target = 374, .phase = SKILL_PHASE, .party = {373, 374}, .party_size = 2, .area = base + 0x60000};
+    uintptr_t *slot = (uintptr_t *)(base + UPDATE_SLOT), *panel = (uintptr_t *)(base + PANEL_SLOT);
+    update_raid = original_update;
+    *slot = (uintptr_t)update_raid;
+    uint32_t version = atomic_load(&serial);
+    assert(!offer(version, &q)); // 未订阅
+    *panel = (uintptr_t)on_select;
+    assert(!offer(version - 1, &q));
+    *slot = 42;
+    assert(!offer(version, &q) && *slot == 42 && atomic_load(&pending_state) == IDLE);
+    *slot = (uintptr_t)update_raid;
+    assert(offer(version, &q));
+    *slot = 42;
+    JNI(clearPending)(NULL, NULL);
+    assert(*slot == 42 && atomic_load(&pending_state) == IDLE);
+
+    enum { CLEARED, CHANGED, EXPIRED, UNSUBSCRIBED, FOREIGN, STALE_TARGET, STALE_PARTY,
+           TRANSITION, NATIVE_INPUT, DOWN, HELD, UP, VALID };
+    for (int test = CLEARED; test <= VALID; ++test) {
+        updates = 0;
+        *slot = (uintptr_t)update_raid;
+        *panel = (uintptr_t)on_select;
+        version = atomic_load(&serial);
+        q.target = test == STALE_TARGET ? 375 : 374;
+        assert(offer(version, &q) && *slot == (uintptr_t)on_update);
+        q.target = 0; // 请求必须已复制，第二次提交不得覆盖
+        assert(!offer(version, &q) && !choices && !updates);
+        if (test == CLEARED) JNI(clearPending)(NULL, NULL);
+        if (test == CHANGED) atomic_fetch_add(&serial, 1);
+        if (test == EXPIRED) pending.start -= 200;
+        if (test == UNSUBSCRIBED) *panel = 42;
+        if (test == FOREIGN) *slot = 42;
+        if (test == STALE_PARTY) *(int *)(hero + 0x12f4) = 375;
+        *(float *)(display + 0xc) = test == TRANSITION ? 0.1f : 0.f;
+        *(uint8_t *)(base + 0x27dc8f9) = test == NATIVE_INPUT ? 2 : 0;
+        *(uint8_t *)(base + 0x257a70e) = test == DOWN;
+        *(uint8_t *)(base + 0x257a70f) = test == HELD;
+        *(uint8_t *)(base + 0x257a710) = test == UP;
+        version = atomic_load(&serial);
+        on_update((void *)display, test == VALID ? 0.25f : 0.125f);
+        assert(atomic_load(&pending_state) == IDLE && choices == (test == VALID));
+        assert(*slot == (test == FOREIGN ? 42 : (uintptr_t)update_raid));
+        *(int *)(hero + 0x12f4) = 373;
+        on_update((void *)display, 0.25f); // 旧入口不可重放，也不再通知
+        assert(updates == 2 + (test == VALID) && choices == (test == VALID));
+        uint64_t count;
+        assert(atomic_load(&serial) == version + (test != CLEARED));
+        if (test == CLEARED) assert(eventfd_read(events, &count) == -1 && errno == EAGAIN);
+        else assert(eventfd_read(events, &count) == 0 && count == 1);
     }
-    assert(clicks == 26 && toggles == 2);
     assert(!munmap(image, size));
     base = 0;
 }
@@ -287,9 +356,9 @@ int main(void) {
     assert(eventfd_read(events, &count) == 0 && count == 4);
     test_slots();
     test_dim();
-    test_cancel();
+    test_update();
     test_hover();
     close(events);
-    puts("Raid lifetime, camp events, filtering, merging, concurrency, slot rollback, torch, cancel and monster hover: OK");
+    puts("Raid lifetime, camp events, filtering, merging, concurrency, slot rollback, torch, raid actions and monster hover: OK");
     return 0;
 }

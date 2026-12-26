@@ -8,10 +8,11 @@ import kotlin.math.roundToInt
 internal data class BattleUnit(
     val guid: Int, val id: String, val rank: Int, val size: Int,
     val hp: Int, val maxHp: Int, val enabled: Boolean, val corpse: Boolean,
-    val x: Int, // 游戏逻辑画布坐标，不是屏幕像素
+    val x: Int, // 仅供怪物预览使用，无法投影时为 0
+    val monsterClass: Long = 0, // 同一 GUID 可能在原地变为尸体，只用于比对
 )
 
-internal data class BattleSkill(val id: String, val icon: String, val enabled: Boolean)
+internal data class BattleSkill(val id: String, val icon: String, val enabled: Boolean, val key: Int = 0)
 
 /** 副本内只允许对当前已确认的 RaidInput 操作；加载、演出和读不到队伍时保留面板。 */
 internal sealed interface RaidState {
@@ -33,6 +34,7 @@ internal data class ExploreSnapshot(
     val moving: Boolean, val canMove: Boolean, val moveSlot: Int,
     val area: Long, val interaction: RaidInteraction?, override val torch: TorchState?, override val version: Int,
     val animationMs: Long? = null, override val details: HeroDetails? = null, val camp: CampState? = null,
+    val mode: Int = 0,
 ) : RaidInput
 
 internal data class BattleSnapshot(
@@ -40,7 +42,7 @@ internal data class BattleSnapshot(
     val targets: List<BattleUnit>, val moveEnabled: Boolean, val passEnabled: Boolean,
     val friendly: Boolean, val area: Boolean, val round: Int, val turn: Int, override val version: Int,
     override val torch: TorchState? = null, override val details: HeroDetails? = null,
-    val canCancel: Boolean = false,
+    val canCancel: Boolean = false, val mode: Int = 0, val party: List<Int> = emptyList(),
 ) : RaidInput
 
 internal sealed interface BattleAction {
@@ -76,7 +78,7 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
     }
     private val controls = RaidControls(base, ::block)
     private val details = HeroDetailsReader(base, ::block)
-    private val campReader = CampReader(base, ::block, controls)
+    private val campReader = CampReader(base, ::block)
 
     // 姿态集合和计数表都以无符号 ID 为键。只读查找，不能在事件线程调用引擎的分配器。
     private fun find(root: Long, key: Int): Long? {
@@ -92,7 +94,8 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
     }
 
     private data class Slot(
-        val address: Long, val skill: BattleSkill, val mask: Int, val friendly: Boolean, val selfOnly: Boolean,
+        val address: Long, val skill: BattleSkill, val mask: Int, val friendly: Boolean,
+        val selfOnly: Boolean, val allowsSelf: Boolean,
     )
 
     // 与原生面板 0xb0e8f0 使用同一份引擎记录。只有存在每回合次数限制时才读取历史，
@@ -119,7 +122,7 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
         val mode = hero.getInt(0x11b0)
         val levels = hero.vector(0x1358, 4, 256)
         val groups = block(hero.ptr(0x1298) + 0xbd8, 24).vector(0, 24, 256)
-        return hero.vector(0x1340, 4, 64).mapNotNull { index ->
+        return hero.vector(0x1340, 4, MAX_NATIVE_SKILLS).mapNotNull { index ->
             val idx = block(index, 4).getInt(0)
             val level = block(levels[idx], 4).getInt(0)
             if (level < 0) return@mapNotNull null
@@ -133,8 +136,8 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
                 (perTurn == 0 || (uses[key] ?: 0) < perTurn) && meetsLimits(hero, s, key)
             // +0x90 是当前技能选择友方的分支；+0x481 在炉光等群攻中也可能为 0。
             val friendly = s.get(0x90).toInt() == 1
-            val self = s.get(0x3ae).toInt() == 1 && s.get(0x3af).toInt() == 1
-            Slot(addr, BattleSkill(s.string(8), s.string(0x4d0), usable), s.getInt(0x3a8), friendly, self)
+            Slot(addr, BattleSkill(s.string(8), s.string(0x4d0), usable, key), s.getInt(0x3a8), friendly,
+                selfOnly = s.get(0x3ae).toInt() and 1 != 0, allowsSelf = s.get(0x3af).toInt() and 1 != 0)
         }
     }
 
@@ -171,7 +174,8 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
 
     private fun unit(data: ByteBuffer, hero: Boolean, rank: Int, moving: Boolean = false): BattleUnit {
         check(data.ptr(0) == base + if (hero) 0x11695c8 else 0x116b2c0)
-        val cls = block(data.ptr(if (hero) 0x1298 else 0x13e0), 0xe0)
+        val classAddress = data.ptr(if (hero) 0x1298 else 0x13e0)
+        val cls = block(classAddress, 0xe0)
         check(cls.ptr(0) == base + if (hero) 0x11597c0 else 0x1159ca0)
         val guid = data.getInt(if (hero) 0x12f4 else 0x1294)
         val id = cls.string(8)
@@ -180,12 +184,12 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
         require(size in 1..4 && rank + size <= 5)
         val hp = data.getFloat(0x1038)
         val x = data.getFloat(0x60)
-        require(hp.isFinite() && x.isFinite())
+        require(hp.isFinite())
         // Actor+0x70 是高亮类别。引擎在每次绘制前清空，+0xb5 + 0x20*i 才是已提交的显示标记。
         val flag = when { !hero -> 0xd5; moving -> 0x115; else -> 0xf5 }
         return BattleUnit(guid, if (corpse) living[guid] ?: id else id, rank, size,
             ceil(hp).toInt().coerceAtLeast(0), maxHp(data).roundToInt(), data.get(flag).toInt() == 1, corpse,
-            x.roundToInt())
+            if (x.isFinite()) x.roundToInt() else 0, if (hero) 0 else classAddress)
     }
 
     // 0x8efd98 提交应用状态；0x11488f0 的第 8 项是 as_raid_update。Battle 对象在探索中
@@ -221,13 +225,13 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
         val phase = header.getInt(0)
         val party = actors.mapIndexed { i, h -> unit(h, true, i + 1, moving = phase == 0) }
         check(party.distinctBy { it.guid }.size == party.size)
-        // 两种面板的第一个原生按钮位置相同，但技能表、选择和目标完全独立。
+        // 探索时移动槽跟在战斗技能之后，营地有独立的技能表和选择。
         val slot = if (phase == 0) skills(actor, party[index], b).size else 0
         val moving = phase == 0 && actor.ptr(0x8e0) == actor.ptr(0x1298) + 0xbf0
         val validSelection = actor.getInt(0x13a0) == (if (moving) slot else -1)
         val status = if (phase == 0) controls.explore(raid, area, b.getFloat(0x294), actors.first(), moving)
             else controls.camp(phase)
-        val camp = if (phase == 0) null else campReader.read(header, b, actors, index, status)
+        val camp = if (phase == 0) null else campReader.read(header, b, actors, index, status.ready)
         val ready = camp == null && validSelection && status.ready
         val members = party.map { unit ->
             val enabled = if (camp == null) ready && (!moving || unit.enabled)
@@ -244,7 +248,8 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
             block(raid + 0x5098, 8).getLong(0) != header.getLong(0) ||
             block(heroes[index] + 0x13a0, 8).getLong(0) != actor.getLong(0x13a0)) return null
         return ExploreSnapshot(members, party[index].guid, moving, canMove, slot, area,
-            status.interaction.takeIf { ready }, status.torch, version, status.animationMs, sheet, camp)
+            status.interaction.takeIf { ready }, status.torch, version, status.animationMs, sheet, camp,
+            mode = actor.getInt(0x11b0))
     }
 
     private fun reset(state: RaidState): RaidState {
@@ -291,14 +296,25 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
         val targets = when {
             selected < 0 -> emptyList() // 仍记录存活怪物以识别后续尸体，不暴露旧的目标热区。
             !friendly -> enemies
-            // 0x9cf8f0 的仅限自身分支要求施法者与目标相等。0xd5c0b8 跳过自身高亮，
-            // 因而不能依赖 +0xf5，也不能仅凭 target 掩码为 0 猜测为自身技能（移动也是 0）。
+            // 0xd5c0b8 跳过施法者高亮。0x9cf8f0 单独判断仅限自身，普通友方技能还要匹配站位。
             else -> heroes.mapIndexed { i, addr ->
                 val target = unit(if (addr == active) hero else block(addr, 0x13e8), true, i + 1, move)
-                if (skill?.selfOnly == true) target.copy(enabled = addr == active && skill.skill.enabled) else target
+                val enabled = when {
+                    skill == null -> target.enabled // 移动使用 +0x115
+                    !skill.skill.enabled -> false
+                    skill.selfOnly -> addr == active && skill.allowsSelf
+                    skill.mask and (1 shl i) == 0 -> false
+                    addr == active -> skill.allowsSelf
+                    else -> target.enabled
+                }
+                target.copy(enabled = enabled)
             }
         }
         check(targets.distinctBy { it.guid }.size == targets.size)
+        val party = if (friendly) targets.map { it.guid } else heroes.map {
+            if (it == active) actor.guid else block(it + 0x12f4, 4).getInt(0)
+        }
+        check(party.distinct().size == party.size)
         // 事件处理与引擎并行，读完再核对根、回合与选择；正在销毁/换位的快照不可点击。
         if (block(base + 0xb1a23990L, 8).ptr(0) != battle || block(battle + 0x4ac0, 4).getInt(0) != state ||
             block(battle + 0x48f0, 4).getInt(0) != turn || block(entry, 8).ptr(0) != active ||
@@ -308,12 +324,9 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
         lastRound = round
         living.keys.retainAll(enemies.map { it.guid }.toSet())
         for (enemy in enemies) if (!enemy.corpse) living[enemy.guid] = enemy.id
-        // 超出普通面板可触达的按钮仍显示，禁止向背包区域发送触摸。
-        val buttons = slots.mapIndexed { i, slot ->
-            if (i < MAX_NATIVE_SKILLS) slot.skill else slot.skill.copy(enabled = false)
-        }
-        return BattleSnapshot(actor, buttons, selected, targets,
-            moveEnabled = heroes.size > 1 && slots.size <= MAX_NATIVE_SKILLS, passEnabled = slots.size <= MAX_WITH_PASS,
-            friendly, ((skill?.mask ?: 0) and 0x100) != 0, round, turn, version, details = sheet)
+        return BattleSnapshot(actor, slots.map { it.skill }, selected, targets,
+            moveEnabled = heroes.size > 1, passEnabled = block(battle + 0x4f68, 4).getInt(0) == -1,
+            friendly, ((skill?.mask ?: 0) and 0x100) != 0, round, turn, version, details = sheet,
+            mode = hero.getInt(0x11b0), party = party)
     }
 }

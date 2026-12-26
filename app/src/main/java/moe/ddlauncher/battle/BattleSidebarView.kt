@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.RectF
 import android.os.Build
+import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -19,6 +20,7 @@ internal class BattleSidebarView(
     context: Context,
     private val action: (RaidInput, BattleAction) -> Unit,
     private val preview: (BattleSnapshot, BattleAction.Target) -> (() -> Unit)?,
+    private val available: (RaidInput) -> Boolean,
 ) : View(context) {
     private val art = BattleArt(context) { invalidate() }
     private val painter = BattleSidebarPainter(art)
@@ -46,7 +48,7 @@ internal class BattleSidebarView(
             canvas.clipRect(bounds)
             canvas.translate(bounds.centerX(), bounds.top)
             canvas.scale(scale, scale)
-            painter.draw(canvas, panels, left, bounds.width() / scale, scroll, pressed, monster)
+            painter.draw(canvas, panels, left, bounds.width() / scale, scroll, pressed, monster, passReady)
             canvas.restoreToCount(save)
         }
 
@@ -68,7 +70,10 @@ internal class BattleSidebarView(
                 s is ExploreSnapshot -> 62f
                 else -> 108f
             }
-            return if (abs(py - FOOTER_Y) <= HIT_HALF_HEIGHT && abs(dx) <= halfWidth) s.footerAction(left, dx) else null
+            if (abs(py - FOOTER_Y) > HIT_HALF_HEIGHT || abs(dx) > halfWidth) return null
+            // 瞄准时合并两键和中缝，仅作本次手势的取消提示，不触发原生取消或减光。
+            if (!left && monster?.aiming == true) return BattleAction.Cancel
+            return s.footerAction(left, dx)
         }
     }
 
@@ -150,32 +155,42 @@ internal class BattleSidebarView(
     }
 
     private val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val meal = MealConfirmation(ViewConfiguration.getDoubleTapTimeout().toLong())
     private var tracking: Side? = null
     private var pressed: BattleAction? = null
     private var monster: MonsterPress? = null
     val trackingMonster get() = monster != null
     private val inspect = Runnable {
         val aim = monster ?: return@Runnable
-        val s = panels.input as? BattleSnapshot ?: return@Runnable
-        aim.preview { if (hasWindowFocus()) preview(s, aim.target) else null }
-        if (aim.cancelled) pressed = null
+        if (!hasWindowFocus()) return@Runnable cancelGesture()
+        aim.hold()
+        pressed = aim.target
         invalidate()
     }
+    private var aimDeadline = 0L
     private var downX = 0f
     private var downY = 0f
     private var downScroll = 0f
     private var canScroll = false
     private var dragging = false
+    private var passReady = false
     private val held = Runnable {
-        if (pressed != null && hasWindowFocus()) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        if (pressed == null || !hasWindowFocus()) return@Runnable
+        if (pressed == BattleAction.Pass) {
+            passReady = true
+            invalidate()
+        }
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
     }
 
-    fun cancelGesture() {
+    fun cancelGesture(keepMeal: Boolean = false) {
+        if (!keepMeal) meal.clear()
         if (tracking == null) return
         removeCallbacks(inspect)
         monster?.cancel()
         monster = null
         removeCallbacks(held)
+        passReady = false
         tracking = null
         pressed = null
         if (dragging) scroll = scroll.roundToInt().toFloat()
@@ -187,8 +202,11 @@ internal class BattleSidebarView(
     private fun move(s: RaidInput, x: Float, y: Float) {
         val dx = abs(x - downX)
         val dy = abs(y - downY)
-        if (!dragging && maxOf(dx, dy) > slop) {
+        // 即使只越过移动和跳过的分界线几像素，滑回也不能补确认。
+        val leftPass = pressed == BattleAction.Pass && tracking?.hit(s, x, y) != BattleAction.Pass
+        if (!dragging && (leftPass || maxOf(dx, dy) > slop)) {
             removeCallbacks(held)
+            passReady = false
             pressed = null
             dragging = canScroll && dy > dx
             invalidate()
@@ -213,14 +231,18 @@ internal class BattleSidebarView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val s = panels.input
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            cancelGesture()
+            cancelGesture(keepMeal = tracking == null)
             if (!panels.visible) return false
             val side = when {
                 skills.bounds.contains(event.x, event.y) -> skills
                 targets.bounds.contains(event.x, event.y) -> targets
                 else -> return false
             }
-            if (s == null) return true // 常驻的非交互面板吞掉侧边触摸，不透传给游戏。
+            // 中央已有触摸时，分指派发的侧栏 DOWN 也不能算作双击用餐的第一下。
+            if (s == null || !available(s)) {
+                cancelGesture()
+                return true
+            }
             tracking = side
             parent?.requestDisallowInterceptTouchEvent(true)
             downX = event.x
@@ -231,11 +253,17 @@ internal class BattleSidebarView(
             dragging = canScroll && settle.isStarted
             if (dragging) settle.cancel()
             pressed = if (dragging) null else side.hit(s, downX, downY)
+            if (pressed !is BattleAction.Meal) meal.clear()
             val target = pressed as? BattleAction.Target
-            if (target != null && s is BattleSnapshot && !s.friendly && s.selected in s.skills.indices) {
-                monster = MonsterPress(target, event.getPointerId(0))
-                postDelayed(inspect, PREVIEW_MS)
-            } else if (pressed?.let { s.requiresHold(it) } == true) postDelayed(held, HOLD_MS)
+            if (target != null && s is BattleSnapshot) {
+                val aim = MonsterPress(s, target, event.getPointerId(0), preview)
+                monster = aim
+                pressed = aim.target
+                aimDeadline = event.eventTime + PREVIEW_MS
+                if (!aim.cancelled) postDelayed(inspect, (aimDeadline - SystemClock.uptimeMillis()).coerceAtLeast(0L))
+            } else if (pressed?.let { s.requiresHold(it) } == true) {
+                postDelayed(held, (event.downTime + HOLD_MS - SystemClock.uptimeMillis()).coerceAtLeast(0L))
+            }
             invalidate()
             return true
         }
@@ -249,16 +277,20 @@ internal class BattleSidebarView(
         if (aim != null) {
             if (aim.cancelled && event.actionMasked == MotionEvent.ACTION_MOVE) return true
             val id = event.getPointerId(0)
-            // Android 会把移出、滑回合并进同一批 MOVE，不能只检查最后一点。
+            fun sample(x: Float, y: Float, time: Long) {
+                val hit = side.hit(s, x, y)
+                aim.sample(id, hit, side.bounds.contains(x, y), maxOf(abs(x - downX), abs(y - downY)) > slop,
+                    afterHold = time >= aimDeadline)
+                pressed = if (!aim.cancelled && hit == BattleAction.Cancel) hit else aim.target
+            }
+            // Android 会把移出侧栏、滑回合并进同一批 MOVE，任何越界都要终止瞄准。
+            val previous = pressed
             for (i in 0 until event.historySize) {
-                aim.sample(id, side.hit(s, event.getHistoricalX(i), event.getHistoricalY(i)))
+                sample(event.getHistoricalX(i), event.getHistoricalY(i), event.getHistoricalEventTime(i))
             }
-            aim.sample(id, side.hit(s, event.x, event.y))
-            if (aim.cancelled && pressed != null) {
-                removeCallbacks(inspect)
-                pressed = null
-                invalidate()
-            }
+            sample(event.x, event.y, event.eventTime)
+            if (aim.cancelled) removeCallbacks(inspect)
+            if (previous != pressed || aim.cancelled) invalidate()
         } else {
             for (i in 0 until event.historySize) move(s, event.getHistoricalX(i), event.getHistoricalY(i))
             move(s, event.x, event.y)
@@ -273,9 +305,14 @@ internal class BattleSidebarView(
                     settle.start()
                 }
             }
-            cancelGesture()
-            if (tap != null && tap == side.hit(s, event.x, event.y) &&
-                (!s.requiresHold(tap) || event.eventTime - event.downTime >= HOLD_MS)) action(s, tap)
+            val valid = tap != null && tap == side.hit(s, event.x, event.y)
+            cancelGesture(keepMeal = valid && tap is BattleAction.Meal)
+            if (!valid) return true
+            if (tap is BattleAction.Meal && s is ExploreSnapshot && !meal.confirm(s, tap, event.eventTime)) {
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                return true
+            }
+            if (s.canRelease(tap, event.eventTime - event.downTime)) action(s, tap)
         }
         return true
     }
@@ -285,10 +322,9 @@ internal class BattleSidebarView(
         const val ROW = 180f
         const val INTERACT_Y = 816f
         const val FOOTER_Y = 993f
-        // 探索时手形和火把保持宽热区；战斗时右下与左下相同，分左右两键。
+        // 探索时手形和火把保持宽热区。战斗瞄准时右下合并为取消区。
         private const val ACTION_HIT_HALF_WIDTH = 98f
         private const val HIT_HALF_HEIGHT = 72f
-        private const val HOLD_MS = 500L
         private const val PREVIEW_MS = 150L // 只为避免轻点时面板闪现，不延迟抬手操作。
     }
 }

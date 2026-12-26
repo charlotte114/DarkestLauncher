@@ -3,13 +3,19 @@ package moe.ddlauncher.battle
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** 只使用普通 16:9 逻辑画布。目标的横坐标是 Actor 在场上的投影，不按人数平均分屏。 */
-internal data class BattleTap(val x: Int, val y: Int)
-
-// 5～7 个技能时跳过键与装备面板重叠，不猜测其他布局的命中区域。
-internal const val MAX_NATIVE_SKILLS = 7
-internal const val MAX_WITH_PASS = 4
+internal const val MAX_NATIVE_SKILLS = 64
 internal const val ROWS = 4
+internal const val HOLD_MS = 500L
+
+// 跳过、休息和立即生效的营地技能都要主动长按确认。达到时长只提示，松手才提交。
+internal fun RaidInput.requiresHold(action: BattleAction): Boolean = when (action) {
+    BattleAction.Pass, BattleAction.Rest -> true
+    is BattleAction.CampSkill -> (this as? ExploreSnapshot)?.camp?.skills?.getOrNull(action.index)?.targeted != true
+    else -> false
+}
+
+internal fun RaidInput.canRelease(action: BattleAction, durationMs: Long) =
+    allows(action) && (!requiresHold(action) || durationMs >= HOLD_MS)
 
 /** 等待时保留上次的版面，但绘制用的副本不能再产生任何操作。探索和退出都会丢弃它。 */
 internal class RaidPanels {
@@ -42,9 +48,9 @@ internal val RaidInput.maxScroll get() = if (this is BattleSnapshot) (skills.siz
 
 /** 输入、绘制都按行滚动。换人回到顶部；原生底栏选中屏外的技能时只滚动必要的行数。 */
 internal fun BattleSnapshot.scrollAfter(old: BattleSnapshot?, offset: Float): Float {
-    val newActor = old?.actor?.guid != actor.guid
-    var top = if (newActor) 0 else offset.roundToInt()
-    if (selected in skills.indices && (newActor || old?.selected != selected)) {
+    val reset = old == null || old.actor.guid != actor.guid || old.mode != mode
+    var top = if (reset) 0 else offset.roundToInt()
+    if (selected in skills.indices && (reset || old.selected != selected)) {
         top = top.coerceIn(selected - ROWS + 1, selected)
     }
     return top.coerceIn(0, maxScroll).toFloat()
@@ -60,13 +66,13 @@ internal fun snapRow(start: Float, end: Float): Float {
 internal fun RaidInput.footerAction(left: Boolean, dx: Float): BattleAction? = when {
     this is ExploreSnapshot && camp != null -> when {
         left -> null
-        camp.selected >= 0 -> BattleAction.CampCancel.takeIf { tap(it) != null }
-        else -> BattleAction.Rest.takeIf { tap(it) != null }
+        camp.selected >= 0 -> BattleAction.CampCancel.takeIf { allows(it) }
+        else -> BattleAction.Rest.takeIf { allows(it) }
     }
     // 战斗右下分成两个独立热区。留出中缝，取消不可用时也不把左半边当作减光。
-    !left && this is BattleSnapshot && dx < -4f -> BattleAction.Cancel.takeIf { tap(it) != null }
+    !left && this is BattleSnapshot && dx < -4f -> BattleAction.Cancel.takeIf { allows(it) }
     !left && this is BattleSnapshot && dx <= 4f -> null
-    !left -> BattleAction.Torch.takeIf { torch?.enabled == true }
+    !left -> BattleAction.Torch.takeIf { allows(it) }
     this is ExploreSnapshot -> BattleAction.Move.takeIf { canMove }
     this is BattleSnapshot && dx < 0 && moveEnabled -> BattleAction.Move
     this is BattleSnapshot && dx >= 0 && passEnabled -> BattleAction.Pass
@@ -82,7 +88,7 @@ internal fun RaidInput.rowAction(left: Boolean, row: Float, scroll: Float): Batt
                 SKILL_PHASE -> BattleAction.CampSkill(row.toInt())
                 else -> return null
             }
-            return action.takeIf { tap(it) != null }
+            return action.takeIf { allows(it) }
         }
         return party.singleOrNull { it.rank == row.toInt() + 1 && it.enabled && it.guid != selected }
             ?.let { BattleAction.Hero(it.guid) }
@@ -98,97 +104,113 @@ internal fun RaidInput.rowAction(left: Boolean, row: Float, scroll: Float): Batt
         ?.let { BattleAction.Target(it.guid) }
 }
 
-/** 敌方卡片按 GUID 捕获一根手指。卡内允许自然晃动；任一采样离开即作废，滑回也不重新武装。 */
-internal class MonsterPress(val target: BattleAction.Target, private val pointer: Int) {
+/** 短点锁定按下的 GUID。长按后可在右栏内换目标，经过空位时仅撤销悬停。 */
+internal class MonsterPress(
+    private val snapshot: BattleSnapshot,
+    initial: BattleAction.Target,
+    private val pointer: Int,
+    private val preview: (BattleSnapshot, BattleAction.Target) -> (() -> Unit)?,
+) {
+    private val enemy = !snapshot.friendly && snapshot.selected in snapshot.skills.indices
     private var dismiss: (() -> Unit)? = null
-    val previewing get() = dismiss != null
-    var cancelled = false
+    var target: BattleAction.Target? = initial.takeIf { snapshot.allows(it) }
+        private set
+    var aiming = false
+        private set
+    var cancelled = target == null
         private set
 
-    fun preview(open: () -> (() -> Unit)?) {
-        if (cancelled || previewing) return
-        dismiss = open()
-        if (!previewing) cancel() // 无法安全预览时不能把一次长按退化成盲发。
+    fun hold() {
+        if (cancelled || aiming) return
+        aiming = true
+        openPreview()
     }
 
-    fun sample(id: Int, hit: BattleAction?) {
-        if (id != pointer || hit != target) cancel()
+    fun sample(id: Int, hit: BattleAction?, inside: Boolean, beyondSlop: Boolean, afterHold: Boolean = aiming) {
+        if (cancelled) return
+        if (id != pointer || !inside) return cancel()
+        // MOVE 可能晚于长按定时任务才送达，历史采样仍使用当时的短点规则。
+        if (!afterHold) {
+            // 敌方短点允许在同一张多格卡内晃动，友方和移动仍受系统触摸阈值限制。
+            if (hit != target || !enemy && beyondSlop) cancel()
+            return
+        }
+        if (!aiming) hold()
+        if (cancelled) return
+        val next = hit as? BattleAction.Target
+        if (next == target) return
+        closePreview()
+        target = next?.takeIf { snapshot.allows(it) }
+        openPreview()
+    }
+
+    private fun openPreview() {
+        val current = target ?: return
+        if (enemy) dismiss = preview(snapshot, current) ?: return cancel()
+    }
+
+    private fun closePreview() {
+        val close = dismiss
+        dismiss = null
+        close?.invoke()
     }
 
     fun cancel() {
         cancelled = true
-        dismiss?.invoke()
-        dismiss = null
+        target = null
+        closePreview()
     }
 
-    /** 只有 UP 能取得操作，先撤销悬停，再交给抬手时的原生许可复查。 */
+    /** 只有 UP 能取得目标，先撤销悬停，再交给抬手时的原生许可复查。 */
     fun release(): BattleAction.Target? {
-        if (cancelled) return null
+        val result = target
         cancel()
-        return target
+        return result
     }
 }
 
-/** 回合开始的相机回弹会改变行动者的血条位置。不拿它定位技能，其余数据包括目标坐标必须稳定。 */
-internal fun BattleSnapshot.matches(fresh: BattleSnapshot?): Boolean =
-    fresh != null && this == fresh.copy(actor = fresh.actor.copy(x = actor.x))
+/** 相机回弹只影响投影。保留队伍与目标顺序，逐项核对除横坐标外的全部信息。 */
+private fun List<BattleUnit>.withPositionsOf(fresh: List<BattleUnit>) =
+    mapIndexed { i, unit -> unit.copy(x = fresh[i].x) }
 
-/** 走廊滚动、换位回弹会改变投影。身份、顺序、姿态、可用性、区域或候选变更均拒绝；
- * 只有重新读取的队伍坐标可以用来点击，不能用画面上旧的横坐标。 */
+internal fun BattleSnapshot.matches(fresh: BattleSnapshot?): Boolean =
+    fresh != null && targets.size == fresh.targets.size &&
+        copy(actor = actor.copy(x = fresh.actor.x), targets = targets.withPositionsOf(fresh.targets)) == fresh
+
 internal fun RaidInput.confirmed(fresh: RaidState): RaidInput? = when {
     this is BattleSnapshot && fresh is BattleSnapshot && matches(fresh) -> fresh
-    this is ExploreSnapshot && fresh is ExploreSnapshot && sameContext(fresh) -> fresh
+    this is ExploreSnapshot && fresh is ExploreSnapshot && party.size == fresh.party.size &&
+        copy(party = party.withPositionsOf(fresh.party)) == fresh -> fresh
     else -> null
 }
 
-private fun ExploreSnapshot.sameContext(fresh: ExploreSnapshot): Boolean {
-    if (party.size != fresh.party.size) return false
-    val prop = interaction
-    val next = fresh.interaction
-    if (prop != null && next != null && (abs(prop.tap.x - next.tap.x) > 40 || abs(prop.tap.y - next.tap.y) > 16)) return false
-    return copy(party = party.mapIndexed { i, unit -> unit.copy(x = fresh.party[i].x) },
-        interaction = if (prop != null && next != null) prop.copy(tap = next.tap) else prop) == fresh
+internal fun RaidInput.allows(action: BattleAction): Boolean {
+    if (this is ExploreSnapshot && camp != null) return camp.allows(this, action)
+    if (action == BattleAction.Torch) return torch?.enabled == true
+    if (this is ExploreSnapshot) {
+        return when (action) {
+            BattleAction.Interact -> !moving && interaction != null
+            BattleAction.Move -> canMove && moveSlot in 1..MAX_NATIVE_SKILLS
+            is BattleAction.Hero -> action.guid != selected && party.any { it.guid == selected } &&
+                party.singleOrNull { it.guid == action.guid }?.enabled == true
+            else -> false
+        }
+    }
+    if (this !is BattleSnapshot || skills.size > MAX_NATIVE_SKILLS) return false
+    val selectedEnabled = if (selected == skills.size) moveEnabled else skills.getOrNull(selected)?.enabled == true
+    return when (action) {
+        is BattleAction.Skill -> skills.getOrNull(action.index)?.enabled == true
+        BattleAction.Move -> moveEnabled
+        BattleAction.Pass -> passEnabled
+        BattleAction.Cancel -> canCancel && selectedEnabled
+        is BattleAction.Target -> selectedEnabled && targets.singleOrNull { it.guid == action.guid }?.enabled == true
+        else -> false
+    }
 }
 
-internal fun RaidInput.tap(action: BattleAction): BattleTap? {
-    if (this is ExploreSnapshot) {
-        if (camp != null) return camp.tap(this, action)
-        return when (action) {
-            BattleAction.Interact -> interaction?.tap?.takeUnless { moving }
-            BattleAction.Move -> if (canMove && moveSlot in 1..MAX_NATIVE_SKILLS) BattleTap(555 + 76 * moveSlot, 790) else null
-            is BattleAction.Hero -> {
-                val target = party.singleOrNull { it.guid == action.guid } ?: return null
-                if (!target.enabled || target.guid == selected || party.none { it.guid == selected } ||
-                    party.any { it.x !in 40..1880 } || party.zipWithNext().any { (a, b) -> a.x - b.x < 64 }) return null
-                BattleTap(target.x, 530)
-            }
-            else -> null
-        }
-    }
-    if (this !is BattleSnapshot) return null
-    val n = skills.size
-    return when (action) {
-        is BattleAction.Skill -> if (skills.getOrNull(action.index)?.enabled == true && action.index < MAX_NATIVE_SKILLS)
-            BattleTap(555 + 76 * action.index, 790) else null
-        BattleAction.Move -> if (moveEnabled && n <= MAX_NATIVE_SKILLS) BattleTap(555 + 76 * n, 790) else null
-        BattleAction.Pass -> if (passEnabled && n <= MAX_WITH_PASS) BattleTap(606 + 76 * n, 790) else null
-        BattleAction.Cancel -> when {
-            !canCancel || selected < 0 -> null
-            selected == n && n > 0 -> tap(BattleAction.Move)
-            selected in skills.indices -> tap(BattleAction.Skill(selected))
-            else -> null
-        }
-        is BattleAction.Target -> {
-            if (selected !in 0..n || (selected == n && !moveEnabled) ||
-                (selected < n && !skills[selected].enabled)) return null
-            val unit = targets.singleOrNull { it.guid == action.guid && it.enabled } ?: return null
-            if (targets.any { it.x !in 40..1880 }) return null
-            if (targets.zipWithNext().any { (a, b) ->
-                if (friendly) a.x - b.x < 64 else b.x - a.x < 64
-            }) return null
-            BattleTap(unit.x, 530)
-        }
-        is BattleAction.Meal, is BattleAction.CampSkill, BattleAction.CampCancel, BattleAction.Rest,
-        is BattleAction.Hero, BattleAction.Interact, BattleAction.Torch -> null
-    }
+/** 只有怪物悬停预览需要画布坐标。原生动作按 GUID 和槽位执行。 */
+internal fun BattleSnapshot.previewX(target: BattleAction.Target): Int? {
+    if (friendly || selected !in skills.indices || !allows(target)) return null
+    if (targets.any { it.x !in 40..1880 } || targets.zipWithNext().any { (a, b) -> b.x - a.x < 64 }) return null
+    return targets.single { it.guid == target.guid }.x
 }
