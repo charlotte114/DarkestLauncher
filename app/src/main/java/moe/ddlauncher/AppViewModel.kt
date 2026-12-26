@@ -26,7 +26,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val LAUNCHER_VERSION = "1.8"
+        const val LAUNCHER_VERSION = BuildConfig.LAUNCHER_VERSION
 
         /** 用户点过「忽略这个版本」的那个版本号 */
         private const val KEY_SKIP_UPDATE = "skip_update_version"
@@ -266,7 +266,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 手动点设置里的「检查更新」走 prompt = false，只更新设置页那一块状态。
      */
     fun checkLauncherUpdate(prompt: Boolean) {
-        if (_state.value.launcherUpdate.busy) return
+        // 预览包使用独立包名，fork 标签包的签名也可能与上游不同。
+        if (!BuildConfig.UPSTREAM_UPDATES || _state.value.launcherUpdate.busy) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             // 启动时静默检查：别把「正在检查」的文案塞进设置页，用户还没打开它

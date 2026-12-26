@@ -1,0 +1,147 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main, 'ci/**']
+    tags: ['v[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.2.12479018'
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+
+      - name: Test and assemble launcher
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+            app/src/test/native/battle_events_test.c -ldl -pthread -o "$RUNNER_TEMP/native-test"
+          "$RUNNER_TEMP/native-test"
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            ./gradlew -PlauncherVersion=1.10.3 :app:testDebugUnitTest --tests moe.ddlauncher.BuildInfoTest
+          fi
+          ./gradlew -PgithubBuild :app:testDebugUnitTest :app:assembleRelease
+
+      - name: Merge verified 2.2.1 runtime and align APK
+        run: |
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+            https://github.com/charlotte114/DarkestLauncher/releases/download/v1.8/DarkestLauncher-1.8.apk \
+            -o "$RUNNER_TEMP/runtime.apk"
+          echo "187e305d715b0883b4320374f6b405f4b04751e51323d2404bcb6ecb4d3d3811  $RUNNER_TEMP/runtime.apk" | sha256sum -c -
+          python3 tools/pack.py --no-build --unsigned --require-enhancements \
+            --from "$RUNNER_TEMP/runtime.apk" --out "$RUNNER_TEMP/aligned.apk"
+          mkdir -p dist
+
+      - name: Sign isolated preview with a temporary key
+        if: github.ref_type != 'tag'
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/preview.jks" -storepass android -alias preview \
+            -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=Darkest CI'
+          name="DarkestLauncher-ci.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT-${GITHUB_SHA:0:10}"
+          apksigner sign --ks "$RUNNER_TEMP/preview.jks" --ks-pass pass:android \
+            --out "dist/$name.apk" "$RUNNER_TEMP/aligned.apk"
+          echo "APK_NAME=$name" >> "$GITHUB_ENV"
+
+      - name: Prepare tagged APK for signing
+        if: github.ref_type == 'tag'
+        run: |
+          name="DarkestLauncher-${GITHUB_REF_NAME#v}-unsigned"
+          mv "$RUNNER_TEMP/aligned.apk" "dist/$name.apk"
+          echo "APK_NAME=$name" >> "$GITHUB_ENV"
+
+      - name: Verify final APK and generate SHA-256
+        working-directory: dist
+        run: |
+          zipalign -c -p 4 "$APK_NAME.apk"
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            apksigner verify --verbose --print-certs "$APK_NAME.apk"
+          fi
+          sha256sum "$APK_NAME.apk" | tee "$APK_NAME.apk.sha256" >> "$GITHUB_STEP_SUMMARY"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.APK_NAME }}
+          path: |
+            dist/${{ env.APK_NAME }}.apk
+            dist/${{ env.APK_NAME }}.apk.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  # 独立 runner 不检出仓库，不运行项目脚本。正式密钥只放在受保护的 android-release 环境。
+  sign:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: android-release
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: unsigned
+      - name: Sign and verify release APK
+        id: sign
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$KEYSTORE_BASE64$STORE_PASSWORD$KEY_ALIAS$KEY_PASSWORD" ]]; then
+            echo '::warning::No release key configured. Use the aligned APK for offline signing.'
+            exit 0
+          fi
+          : "${KEYSTORE_BASE64:?}" "${STORE_PASSWORD:?}" "${KEY_ALIAS:?}" "${KEY_PASSWORD:?}"
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          export PATH="$ANDROID_HOME/build-tools/36.0.0:$PATH"
+          name="DarkestLauncher-${GITHUB_REF_NAME#v}"
+          apksigner sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out "$name.apk" "unsigned/$name-unsigned.apk"
+          zipalign -c -p 4 "$name.apk"
+          apksigner verify --verbose --print-certs "$name.apk" | tee "$RUNNER_TEMP/signature.txt"
+          if [[ "$GITHUB_REPOSITORY" == charlotte114/DarkestLauncher ]]; then
+            # 上游正式包必须能覆盖 v1.8，防止配置了错误的签名。
+            grep -Fx 'Signer #1 certificate SHA-256 digest: 4f7e267f9b27af9fb4103bce007c3efdef5323c2b93a077c864076d48cd68dcb' "$RUNNER_TEMP/signature.txt"
+          fi
+          sha256sum "$name.apk" | tee "$name.apk.sha256" >> "$GITHUB_STEP_SUMMARY"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.sign.outputs.name != ''
+        with:
+          name: ${{ steps.sign.outputs.name }}
+          path: |
+            ${{ steps.sign.outputs.name }}.apk
+            ${{ steps.sign.outputs.name }}.apk.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14

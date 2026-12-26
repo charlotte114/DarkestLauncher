@@ -52,6 +52,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import moe.ddlauncher.About
 import moe.ddlauncher.AppViewModel
+import moe.ddlauncher.BuildConfig
 import moe.ddlauncher.DdLog
 import moe.ddlauncher.LogSource
 import moe.ddlauncher.R
@@ -223,10 +224,14 @@ fun SettingsScreen(
                         title = "当前版本",
                         subtitle = state.versionName.ifBlank { "—" },
                         trailing = {
-                            OutlinedButton(
-                                onClick = onCheckLauncherUpdate,
-                                enabled = !update.busy,
-                            ) { Text(if (update.checking) "检查中…" else "检查更新") }
+                            if (!BuildConfig.UPSTREAM_UPDATES) {
+                                TextButton(onClick = { openLink(ctx, BuildConfig.BUILD_URL) }) { Text("查看构建") }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onCheckLauncherUpdate,
+                                    enabled = !update.busy,
+                                ) { Text(if (update.checking) "检查中…" else "检查更新") }
+                            }
                         },
                     )
                     update.release?.let { release ->
@@ -303,6 +308,21 @@ fun SettingsScreen(
                             else -> "游戏版本未知"
                         },
                         packInstalled = state.packInstalled,
+                    )
+                    SettingsDivider()
+                    val buildUrl = BuildConfig.BUILD_URL
+                    SettingsRow(
+                        title = if (BuildConfig.IS_PREVIEW) "构建信息 · 测试包" else "构建信息",
+                        subtitle = buildString {
+                            if (buildUrl.isNotEmpty()) {
+                                appendLine("GitHub Actions #${BuildConfig.BUILD_RUN} · ${BuildConfig.BUILD_COMMIT}")
+                                appendLine("${BuildConfig.BUILD_TIME_UTC} UTC")
+                            } else {
+                                appendLine("本地构建 · ${BuildConfig.BUILD_TYPE}")
+                            }
+                            append("运行时 ${BuildConfig.VERSION_NAME} · 版本码 ${BuildConfig.VERSION_CODE}")
+                        },
+                        onClick = if (buildUrl.isEmpty()) null else ({ openLink(ctx, buildUrl) }),
                     )
                     SettingsDivider()
                     if (About.AUTHOR.isNotBlank()) SettingsRow("作者", subtitle = About.AUTHOR)
