@@ -1,3 +1,6 @@
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Properties
 
 plugins {
@@ -5,6 +8,38 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// 只有打包工作流传入 -PgithubBuild。源码压缩包和本地 IDE 也可直接构建。
+val githubBuild = providers.gradleProperty("githubBuild").isPresent
+val ref = if (githubBuild) requireNotNull(System.getenv("GITHUB_REF")) else ""
+val releaseTag = ref.takeIf { it.startsWith("refs/tags/") }
+val preview = githubBuild && releaseTag == null
+val versionPattern = Regex("""([1-9]\d{0,3})\.(0|[1-9]\d{0,2})(?:\.(0|[1-9]\d{0,2}))?""")
+// fork 可能没有上游标签。只在预览构建中查找当前提交可达的正式版本。
+val latestTag = if (preview) {
+    providers.exec {
+        commandLine("git", "tag", "--merged", "HEAD", "--sort=-version:refname", "--list", "v[0-9]*")
+    }.standardOutput.asText.get().lineSequence().map { it.removePrefix("v") }.firstOrNull(versionPattern::matches)
+} else null
+val baseVersion = releaseTag?.removePrefix("refs/tags/v") ?: latestTag
+    ?: providers.gradleProperty("launcherVersion").orNull
+    ?: rootProject.file("CHANGELOG.md").useLines { lines ->
+        lines.filter { it.startsWith("## ") }.map { it.removePrefix("## ").trim() }.first(versionPattern::matches)
+    }
+val versionParts = requireNotNull(versionPattern.matchEntire(baseVersion)) { "版本号应为 X.Y 或 X.Y.Z" }.groupValues
+val releaseCode = versionParts[1].toInt() * 1_000_000L + versionParts[2].toInt() * 1_000 +
+    versionParts[3].ifEmpty { "0" }.toInt()
+require(releaseCode <= 2_100_000_000) { "版本号超出 Android 版本码上限" }
+val runNumber = if (githubBuild) System.getenv("GITHUB_RUN_NUMBER").toInt() else 0
+val run = if (githubBuild) "$runNumber.${System.getenv("GITHUB_RUN_ATTEMPT").toInt()}" else ""
+val launcherVersion = if (preview) "$baseVersion-ci.$run" else baseVersion
+val commit = if (githubBuild) System.getenv("GITHUB_SHA").take(10) else ""
+val runUrl = if (githubBuild) {
+    "https://github.com/${System.getenv("GITHUB_REPOSITORY")}/actions/runs/${System.getenv("GITHUB_RUN_ID").toLong()}"
+} else ""
+val buildTime = if (githubBuild) {
+    ZonedDateTime.now(ZoneOffset.UTC).format(DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm"))
+} else ""
 
 // 签名口令不写进仓库：放在 keystore.properties（.gitignore 里），没有这个文件就出未签名的包
 val keystorePropsFile = rootProject.file("keystore.properties")
@@ -24,11 +59,18 @@ android {
 
     defaultConfig {
         // 独立包名：可以和原版游戏共存；数据目录也跟着换成这个包名
-        applicationId = "com.darkestdungeon.launcher"
+        applicationId = if (preview) "com.darkestdungeon.launcher.ci" else "com.darkestdungeon.launcher"
+        manifestPlaceholders["appLabel"] = if (preview) "Darkest CI" else "@string/app_name"
         minSdk = 26
         targetSdk = 36
-        versionCode = 202201
-        versionName = "2.2.1"
+        versionCode = if (preview) runNumber else releaseCode.toInt()
+        versionName = "2.2.1" // 供第三方工具识别移植运行时，与启动器版本分开
+        buildConfigField("boolean", "IS_PREVIEW", preview.toString())
+        buildConfigField("String", "LAUNCHER_VERSION", "\"$launcherVersion\"")
+        buildConfigField("String", "BUILD_RUN", "\"$run\"")
+        buildConfigField("String", "BUILD_COMMIT", "\"$commit\"")
+        buildConfigField("String", "BUILD_TIME_UTC", "\"$buildTime\"")
+        buildConfigField("String", "BUILD_URL", "\"$runUrl\"")
         // 游戏运行库和 NSO 均仅有 arm64 版本。
         externalNativeBuild { ndkBuild { abiFilters += "arm64-v8a" } }
     }

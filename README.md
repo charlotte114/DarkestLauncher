@@ -37,14 +37,40 @@
 `versionName` 保持 `2.2.1`，与内置的游戏运行时一致，避免第三方工具误判版本。
 主界面上的「游戏 x.x.x」不是这个字段，而是**你导入的那份数据包的版本**（导入时读包里的
 `AndroidManifest.xml`，读不到就用文件名猜，再不行显示「版本未知」）。
-启动器自己的版本看设置页：**1.8**。
+启动器版本与构建来源见「设置 → 关于」。
 
 数据目录随包名走：`/sdcard/Android/data/com.darkestdungeon.launcher/`、`/sdcard/Android/media/com.darkestdungeon.launcher/mods/`，
 与原版游戏完全独立，第一次使用需要重新导入数据包和 mod。
 
-## 构建
+## 自动打包
 
-环境：JDK 17、Android SDK 36、Android NDK `27.2.12479018`（用 ndk-build 构建 arm64 战斗事件库）。
+[Android APK](.github/workflows/android.yml) 在 GitHub Actions 运行原生测试、JVM 测试和 Release 编译。随后校验上游 `v1.8` APK 的 SHA-256，用 `tools/pack.py` 只合入指定的 9 个运行时文件，并检查宽屏、帧率、ASTC 和侧栏库。游戏数据包仍需自行导入。升级运行时时请同步核对下载地址、摘要与 `tools/pack.py` 中的指纹。
+
+在仓库的 **Actions → Android APK** 打开一次成功的运行，从 **Artifacts** 下载 APK 和 `.apk.sha256`，保留 14 天。工作流不创建或发布 Release。
+
+| 触发方式 | 产物与版本 |
+| --- | --- |
+| 推送 `main`、`ci/**`，向 `main` 提交 PR，或在分支上手动运行 | 生成独立的 `Darkest CI` 测试包。取当前提交可达的最高正式版本标签，无标签时取更新日志中的首个版本。追加运行编号和尝试次数，例如 `1.8-ci.87.2`。版本码取运行编号。 |
+| 推送 `vX.Y` 或 `vX.Y.Z` 标签，或对该标签手动运行 | 正式包名，启动器版本取自标签，例如 `v1.10.3` 生成 `1.10.3`。版本码为 `主版本 × 1000000 + 次版本 × 1000 + 补丁号`，省略补丁号按 0 计算。 |
+
+测试包使用 `com.darkestdungeon.launcher.ci`，与正式版的存档和 MOD 目录分开，不检查正式版更新。每次运行使用新生成的临时签名。**更换测试包前请先备份测试存档和 MOD**，签名不同需要卸载旧测试包。测试版快照单独存放在 `Documents/DarkestSaves-CI` 和 `Documents/DarkestMods-CI`。请只安装你信任的代码构建的 APK。
+
+### 标签签名
+
+只有标签构建的签名步骤读取以下 Actions Secrets。请限制发布标签的创建权限，只给已审核的提交打标签。
+
+| Secret | 内容 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | 正式 keystore 文件的 Base64 编码 |
+| `ANDROID_STORE_PASSWORD` | 密钥库口令 |
+| `ANDROID_KEY_ALIAS` | 签名密钥别名 |
+| `ANDROID_KEY_PASSWORD` | 密钥口令 |
+
+四项都留空时生成已对齐的 `-unsigned.apk`，需用原签名离线签署后才能安装。只填部分或签名验证失败会终止构建。上游正式仓库还会核对签名证书与 `v1.8` 一致，保证可覆盖安装。
+
+## 本地构建
+
+需要 JDK 17、Android SDK 36、Android NDK `27.2.12479018`，打完整包还需 Python 3.10+。
 
 ```bash
 git clone https://github.com/charlotte114/DarkestLauncher.git
@@ -52,7 +78,13 @@ cd DarkestLauncher
 ./gradlew :app:assembleRelease
 ```
 
-产物在 `app/build/outputs/apk/release/`。签名口令从根目录的 `keystore.properties` 读：
+`app/build/outputs/apk/release/` 中的 APK 仅包含启动器。默认读取 `CHANGELOG.md` 中首个数字版本，也可用 `-PlauncherVersion=1.10.3` 指定。完整包可从已有的配套 APK 提取运行时，例如在上一步编译后执行以下命令。
+
+```bash
+python3 tools/pack.py --no-build --from /path/to/DarkestLauncher-1.8.apk --unsigned --require-enhancements
+```
+
+如需本地签名，在编译前配置根目录的 `keystore.properties`，打包时去掉 `--unsigned`。
 
 ```properties
 storeFile=keystore/ddlauncher.jks

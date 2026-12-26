@@ -8,9 +8,10 @@ import java.io.File
  * 实测出来的关键路径全部集中在这里。
  */
 object Game {
-    const val PKG = "com.darkestdungeon.launcher"
-    const val saveBackups = "DarkestSaves"
-    const val modBackups = "DarkestMods"
+    const val PKG = BuildConfig.APPLICATION_ID
+    // Documents 下的备份不会随包名分开。避免测试包的自动清理删除正式版快照。
+    val saveBackups = if (BuildConfig.IS_PREVIEW) "DarkestSaves-CI" else "DarkestSaves"
+    val modBackups = if (BuildConfig.IS_PREVIEW) "DarkestMods-CI" else "DarkestMods"
     const val LAUNCH_ACTIVITY = "ru.darkest.port.NxActivity"
 
     /** mod 目录：公开可写，第三方 App 拿到「所有文件访问」即可读写。测试时可指定临时目录。 */
