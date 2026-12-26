@@ -89,6 +89,36 @@ class ModVisibilityTest {
         }
     }
 
+    @Test
+    fun launchPreconvertUsesOnlyMissingSwitchMarks() {
+        val root = Files.createTempDirectory("dd-mods-test").toFile()
+        try {
+            Game.alternateModsDir = root
+            val converted = mod(root, "Converted")
+            val fresh = mod(root, "Fresh")
+            val disabled = mod(root, "Disabled")
+            val repo = ModRepo()
+            assertTrue(repo.setEnabled(repo.scan().single { it.id == "Disabled" }, false))
+
+            val marks = File(root, ".port-switch").also { it.mkdirs() }
+            File(marks, "Converted").writeText("done")
+
+            val scanned = repo.scan()
+            assertTrue(scanned.single { it.id == "Converted" }.prepared)
+            assertFalse(scanned.single { it.id == "Fresh" }.prepared)
+            assertFalse(scanned.single { it.id == "Disabled" }.prepared)
+            assertEquals(listOf(fresh), ModPreconvert.pendingDirs(scanned))
+            assertTrue(converted.isDirectory)
+            assertTrue(scanned.single { it.id == "Disabled" }.dir.isDirectory)
+
+            File(marks, "Fresh").writeText("done")
+            assertTrue(ModPreconvert.pendingDirs(repo.scan()).isEmpty())
+        } finally {
+            Game.alternateModsDir = null
+            root.deleteRecursively()
+        }
+    }
+
     private fun disabledInfo(dir: File, enabled: Boolean) =
         ModInfo(dir, dir.name, "", "", "", emptyList(), "", null, enabled, false, 0, 0, 0, emptyList())
 }

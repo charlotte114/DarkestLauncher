@@ -1,5 +1,6 @@
 package moe.ddlauncher.ui
 
+import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -54,6 +55,8 @@ import moe.ddlauncher.BattleSidebar
 import moe.ddlauncher.FrameRate
 import moe.ddlauncher.GameFont
 import moe.ddlauncher.GameOptions
+import moe.ddlauncher.GamePadOverlay
+import moe.ddlauncher.PadLayoutActivity
 import moe.ddlauncher.RenderOptions
 import moe.ddlauncher.TextureLab
 import moe.ddlauncher.TextureReadLimit
@@ -66,7 +69,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 游戏内设置。常规选项读写 persist.options.json；宽屏、贴图与画面增强、目标帧率和跳过片头
+ * 游戏内设置。常规选项读写 persist.options.json；宽屏、贴图与画面增强、目标帧率、跳过片头和虚拟手柄
  * 由启动器单独处理，排在「启动器增强」里。
  *
  * 版式跟其它设置页一致：小节标题 + 色调卡片 + 行。控件原则不变 —— 能选就不打字：
@@ -229,6 +232,8 @@ fun GameSettingsScreen(
                     )
                     SettingsDivider()
                     FontBlock(state = state, onSetFont = onSetFont)
+                    SettingsDivider()
+                    GamePadSettings()
                 }
             }
             item { TextureCard(useWide) }
@@ -278,6 +283,72 @@ fun GameSettingsScreen(
             },
         )
     }
+}
+
+/**
+ * 虚拟手柄开关：总开关 + 三个分组（方向键 / ABXY / 肩键）+ 震动。
+ * 手柄直接画在游戏窗口里，不需要悬浮窗权限。
+ */
+@Composable
+private fun GamePadSettings() {
+    val ctx = LocalContext.current
+    var on by remember { mutableStateOf(GamePadOverlay.isEnabled(ctx)) }
+    var stick by remember { mutableStateOf(GamePadOverlay.dpadOn(ctx)) }
+    var face by remember { mutableStateOf(GamePadOverlay.faceOn(ctx)) }
+    var shoulder by remember { mutableStateOf(GamePadOverlay.shoulderOn(ctx)) }
+    var haptics by remember { mutableStateOf(GamePadOverlay.hapticsOn(ctx)) }
+
+    SwitchRow(
+        title = "虚拟手柄",
+        checked = on,
+        onCheckedChange = {
+            on = it
+            GamePadOverlay.setEnabled(ctx, it)
+        },
+    )
+    if (!on) return
+    SettingsDivider()
+    SwitchRow(
+        title = "方向键",
+        checked = stick,
+        onCheckedChange = {
+            stick = it
+            GamePadOverlay.setDpad(ctx, it)
+        },
+    )
+    SwitchRow(
+        title = "ABXY",
+        checked = face,
+        onCheckedChange = {
+            face = it
+            GamePadOverlay.setFace(ctx, it)
+        },
+    )
+    SwitchRow(
+        title = "肩键",
+        checked = shoulder,
+        onCheckedChange = {
+            shoulder = it
+            GamePadOverlay.setShoulder(ctx, it)
+        },
+    )
+    SwitchRow(
+        title = "震动反馈",
+        checked = haptics,
+        onCheckedChange = {
+            haptics = it
+            GamePadOverlay.setHaptics(ctx, it)
+        },
+    )
+    SettingsDivider()
+    SettingsRow(
+        title = "布局与大小",
+        trailing = {
+            TextButton(onClick = {
+                ctx.startActivity(Intent(ctx, PadLayoutActivity::class.java))
+            }) { Text("调整") }
+        },
+    )
 }
 
 /** 有未保存改动时贴底的保存条：放弃在左、保存在右 */

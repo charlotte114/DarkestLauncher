@@ -53,14 +53,12 @@ import kotlinx.coroutines.withContext
 import moe.ddlauncher.About
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.DdLog
-import moe.ddlauncher.GamePadOverlay
 import moe.ddlauncher.LogSource
-import moe.ddlauncher.PadLayoutActivity
 import moe.ddlauncher.R
 import moe.ddlauncher.WattAccelerator
 
 /**
- * 设置页：Steam 账号、游戏与手柄、下载、日志、更新、关于。
+ * 设置页：Steam 账号、游戏、下载、日志、更新、关于。
  * 版式是 Material You 的设置列表 —— 大标题顶栏 + 主色小节标题 + 色调卡片，
  * 每行「标题 / 状态 / 尾部控件」，不堆说明文字。
  */
@@ -148,8 +146,6 @@ fun SettingsScreen(
                             ) { Text("删除") }
                         },
                     )
-                    SettingsDivider()
-                    GamePadSettings()
                 }
             }
 
@@ -480,70 +476,4 @@ private fun fmtBytes(n: Long): String = when {
     n < 1024 * 1024 -> "${n / 1024} KB"
     n < 1024L * 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f MB", n / 1048576.0)
     else -> String.format(java.util.Locale.US, "%.2f GB", n / 1073741824.0)
-}
-
-/**
- * 虚拟手柄开关：总开关 + 三个分组（方向键 / ABXY / 肩键）+ 震动。
- * 手柄直接画在游戏窗口里，不需要悬浮窗权限。
- */
-@Composable
-private fun GamePadSettings() {
-    val ctx = LocalContext.current
-    var on by remember { mutableStateOf(GamePadOverlay.isEnabled(ctx)) }
-    var stick by remember { mutableStateOf(GamePadOverlay.dpadOn(ctx)) }
-    var face by remember { mutableStateOf(GamePadOverlay.faceOn(ctx)) }
-    var shoulder by remember { mutableStateOf(GamePadOverlay.shoulderOn(ctx)) }
-    var haptics by remember { mutableStateOf(GamePadOverlay.hapticsOn(ctx)) }
-
-    SwitchRow(
-        title = "虚拟手柄",
-        checked = on,
-        onCheckedChange = {
-            on = it
-            GamePadOverlay.setEnabled(ctx, it)
-        },
-    )
-    if (!on) return
-    SettingsDivider()
-    SwitchRow(
-        title = "方向键",
-        checked = stick,
-        onCheckedChange = {
-            stick = it
-            GamePadOverlay.setDpad(ctx, it)
-        },
-    )
-    SwitchRow(
-        title = "ABXY",
-        checked = face,
-        onCheckedChange = {
-            face = it
-            GamePadOverlay.setFace(ctx, it)
-        },
-    )
-    SwitchRow(
-        title = "肩键",
-        checked = shoulder,
-        onCheckedChange = {
-            shoulder = it
-            GamePadOverlay.setShoulder(ctx, it)
-        },
-    )
-    SwitchRow(
-        title = "震动反馈",
-        checked = haptics,
-        onCheckedChange = {
-            haptics = it
-            GamePadOverlay.setHaptics(ctx, it)
-        },
-    )
-    SettingsDivider()
-    SettingsRow(
-        title = "布局与大小",
-        trailing = {
-            TextButton(onClick = {
-                ctx.startActivity(Intent(ctx, PadLayoutActivity::class.java))
-            }) { Text("调整") }
-        },
-    )
 }

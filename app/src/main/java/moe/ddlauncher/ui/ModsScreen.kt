@@ -66,6 +66,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -80,7 +81,6 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -95,8 +95,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -114,7 +114,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.layout.ContentScale
@@ -196,7 +195,6 @@ fun ModsApp(
     onDismissSyncReport: () -> Unit = {},
     onSelectSlot: (Int) -> Unit = {},
 ) {
-    var showOverrides by remember { mutableStateOf(false) }
     var detailId by remember { mutableStateOf<String?>(null) }
     var showGroups by remember { mutableStateOf(false) }
     var showSaves by remember { mutableStateOf(false) }
@@ -218,7 +216,7 @@ fun ModsApp(
     // 分组折叠状态：组 id → 是否展开。没有记录的组按默认值处理（有分组时默认折叠）
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
     var draggingId by remember { mutableStateOf<String?>(null) }
-    // 多选：点顶部“多选”进入，点条目勾选，底部条整体移动到某个组
+    // 多选：长按不动松手进入并选中该项；长按后上下拖仍是换位置。选中模式下点条目勾选
     var selecting by remember { mutableStateOf(false) }
     val selected = remember { mutableStateMapOf<String, Boolean>() }
     // 搜索：顶栏图标展开成输入框，只按已安装 mod 的名称过滤
@@ -247,6 +245,16 @@ fun ModsApp(
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris -> onImport(uris) }
+    val launchImport = {
+        picker.launch(
+            arrayOf(
+                "application/zip",
+                "application/x-zip-compressed",
+                "application/octet-stream",
+                "*/*",
+            )
+        )
+    }
 
     val packPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -264,10 +272,10 @@ fun ModsApp(
         pendingExportId?.let { onExportSave(it, uri) }
         pendingExportId = null
     }
+    // 导入回到右下角的悬浮胶囊；搜索和多选时不显示，免得挡操作条
+    val showImport = state.hasAccess && !searching && !selecting
 
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             if (searching) {
@@ -294,8 +302,11 @@ fun ModsApp(
                     },
                 )
             } else {
-                // 大标题独占一行，折叠后才和图标按钮并排 —— 系统字体放大也不会折行
-                DdLargeTopBar(
+                // 标题和搜索 / 创意工坊等图标同一排，单行省略；固定不动，不随滚动或下拉刷新上下移动
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                    ),
                     title = { DdTopBarTitle("Darkest 启动器") },
                     actions = {
                         IconButton(onClick = {
@@ -313,7 +324,6 @@ fun ModsApp(
                             Icon(Icons.Filled.Settings, contentDescription = "设置")
                         }
                     },
-                    scrollBehavior = scrollBehavior,
                 )
             }
         },
@@ -344,16 +354,31 @@ fun ModsApp(
                 )
             }
         },
+        floatingActionButton = {
+            if (showImport) {
+                ExtendedFloatingActionButton(
+                    onClick = launchImport,
+                    icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                    text = { Text("导入 zip") },
+                )
+            }
+        },
     ) { inner ->
         PullToRefreshBox(
-            isRefreshing = state.loading,
-            onRefresh = onRefresh,
+            isRefreshing = state.loading || state.syncRunning,
+            // 下拉不再只是刷新：直接走「强制同步」，顺带重扫 mod 并回写当前存档位的顺序
+            onRefresh = { if (state.hasAccess) onForceSync() else onRefresh() },
             modifier = Modifier.padding(inner).fillMaxSize(),
         ) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 8.dp,
+                    bottom = if (showImport) 96.dp else 24.dp,
+                ),
                 // 块与块的留白由下面的 Spacer 控制，组内 mod 行要紧贴成一张卡
                 verticalArrangement = Arrangement.spacedBy(0.dp),
             ) {
@@ -401,66 +426,13 @@ fun ModsApp(
                         SummaryRow(
                             mods = state.mods,
                             onToggleAll = onToggleAllMods,
-                            onForceSync = onForceSync,
-                            syncRunning = state.syncRunning,
                             onStartSelecting = {
                                 selected.clear()
                                 selecting = true
                             },
-                            canImport = state.hasAccess,
-                            onImport = {
-                                picker.launch(
-                                    arrayOf(
-                                        "application/zip",
-                                        "application/x-zip-compressed",
-                                        "application/octet-stream",
-                                        "*/*",
-                                    )
-                                )
-                            },
                         )
                     }
 
-                    if (state.dataOverrides.isNotEmpty()) {
-                        item("override-summary") {
-                            TextButton(onClick = { showOverrides = true }, modifier = Modifier.fillMaxWidth()) {
-                                Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    "${state.dataOverrides.size} 个数据文件按加载顺序生效",
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Text("查看详情")
-                            }
-                        }
-                    }
-                    if (state.overlaps.assets > 0 || state.overlaps.merged > 0 || state.duplicateTitles.isNotEmpty()) {
-                        item("overlap-summary") {
-                            Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-                                if (state.overlaps.assets > 0) {
-                                    Text(
-                                        "${state.overlaps.assets} 个资源文件按加载顺序生效",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                if (state.overlaps.merged > 0) {
-                                    Text(
-                                        "${state.overlaps.merged} 个汉化 / 布局文件由移植层合并",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                if (state.duplicateTitles.isNotEmpty()) {
-                                    Text(
-                                        "有 ${state.duplicateTitles.size} 组 MOD 的存档登记名相同，可能只能启用其中一个。请检查 project.xml 中的 Title。",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.tertiary,
-                                    )
-                                }
-                            }
-                        }
-                    }
                     item { Spacer(Modifier.height(12.dp)) }
 
                     item {
@@ -482,18 +454,7 @@ fun ModsApp(
 
                     if (state.hasAccess && state.mods.isEmpty() && !state.loading) {
                         item {
-                            EmptyHint(
-                                onImport = {
-                                    picker.launch(
-                                        arrayOf(
-                                            "application/zip",
-                                            "application/x-zip-compressed",
-                                            "application/octet-stream",
-                                            "*/*",
-                                        )
-                                    )
-                                },
-                            )
+                            EmptyHint()
                         }
                     }
 
@@ -607,6 +568,11 @@ fun ModsApp(
                                             sections = { latestSections.value },
                                             onReorder = { group, ids -> latestReorder.value(group, ids) },
                                             onDragState = { on -> draggingId = if (on) mod.id else null },
+                                            onLongSelect = {
+                                                selected.clear()
+                                                selected[mod.id] = true
+                                                selecting = true
+                                            },
                                         )
                                     },
                                 ),
@@ -741,44 +707,6 @@ fun ModsApp(
             title = { Text("无法启动游戏") },
             text = { Text(message) },
             confirmButton = { TextButton(onClick = onDismissLaunchError) { Text("知道了") } },
-        )
-    }
-
-    // 只从首页的文件覆盖条目打开；启动不再弹确认框。只渲染可见行，以免大型整合包产生数千个控件。
-    if (showOverrides) {
-        val dataOverrides = state.dataOverrides
-        val slot = state.activeSlot
-        val dismiss = { showOverrides = false }
-        AlertDialog(
-            onDismissRequest = dismiss,
-            title = { Text("存档 ${slot + 1} · ${dataOverrides.size} 个数据文件的覆盖顺序") },
-            text = {
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 410.dp)) {
-                    item {
-                        Text(
-                            "只列出路径相同、内容不同的 .json 和 .darkest 数据文件。排在前面的 MOD 优先生效。" +
-                                "补丁和整合包常用这种方式修改数据，仅凭覆盖记录无法判断 MOD 是否兼容。",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    items(dataOverrides, key = { it.path }) { entry ->
-                        HorizontalDivider(Modifier.padding(vertical = 10.dp))
-                        Text(
-                            entry.path,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            entry.mods.joinToString("  →  "),
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = dismiss) { Text("关闭") }
-            },
         )
     }
 
@@ -1182,19 +1110,14 @@ private fun ModsSearchField(
     }
 }
 /**
- * MOD 列表的表头：标题 + 操作胶囊一行（放不下自动换行），统计 + 「全部」开关一行。
- * 胶囊和统计都不限一行，系统字体放大时往下长，不会互相挤。
+ * MOD 列表的表头：统计 + 「全部」开关一行。
+ * 导入在右下角的悬浮胶囊里，多选靠长按列表项，强制同步并入下拉刷新。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SummaryRow(
     mods: List<ModInfo>,
     onToggleAll: (Boolean) -> Unit,
-    onForceSync: () -> Unit,
-    syncRunning: Boolean,
-    onStartSelecting: () -> Unit = {},
-    canImport: Boolean = false,
-    onImport: () -> Unit = {},
+    onStartSelecting: () -> Unit,
 ) {
     val enabled = mods.count { it.enabled }
     val allOn = mods.isNotEmpty() && enabled == mods.size
@@ -1204,29 +1127,6 @@ private fun SummaryRow(
     val total = mods.sumOf { if (it.sizeBytes > 0) it.sizeBytes else 0L }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Column(Modifier.fillMaxWidth()) {
-        FlowRow(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
-        ) {
-            Text(
-                "MOD 列表",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
-            if (canImport && mods.isNotEmpty()) {
-                ActionChip("导入", onClick = onImport)
-            }
-            if (mods.isNotEmpty()) {
-                ActionChip("多选", onClick = onStartSelecting)
-                ActionChip(
-                    if (syncRunning) "同步中" else "强制同步",
-                    onClick = onForceSync,
-                    enabled = !syncRunning,
-                )
-            }
-        }
-        Spacer(Modifier.height(4.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 buildAnnotatedString {
@@ -1250,12 +1150,22 @@ private fun SummaryRow(
                 color = muted,
                 modifier = Modifier.weight(1f).padding(start = 4.dp),
             )
-            Spacer(Modifier.width(8.dp))
+            if (mods.isNotEmpty()) {
+                Spacer(Modifier.width(4.dp))
+                TextButton(
+                    onClick = onStartSelecting,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text("多选", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+            Spacer(Modifier.width(4.dp))
             Text("全部", style = MaterialTheme.typography.labelLarge, color = muted)
-            Switch(checked = allOn, onCheckedChange = onToggleAll)
+            CompactSwitch(checked = allOn, onCheckedChange = onToggleAll)
         }
     }
 }
+
 /** 四个工具入口：等宽四格，图标 + 文字。文字最多两行，整条跟着文字长高 */
 @Composable
 private fun ToolsRow(
@@ -1507,7 +1417,7 @@ private fun ModRow(
             }
             if (!selectionMode) {
                 Spacer(Modifier.width(4.dp))
-                Switch(checked = mod.enabled, onCheckedChange = onToggle)
+                CompactSwitch(checked = mod.enabled, onCheckedChange = onToggle)
             }
         }
     }
@@ -1619,7 +1529,7 @@ private fun ModSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Switch(checked = mod.enabled, onCheckedChange = onToggle)
+                CompactSwitch(checked = mod.enabled, onCheckedChange = onToggle)
             }
 
             Spacer(Modifier.height(10.dp))
@@ -1827,7 +1737,7 @@ private fun InfoLine(label: String, value: String) {
 }
 
 @Composable
-private fun EmptyHint(onImport: () -> Unit) {
+private fun EmptyHint() {
     Surface(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -1853,12 +1763,13 @@ private fun EmptyHint(onImport: () -> Unit) {
             }
             Spacer(Modifier.height(14.dp))
             Text("还没有 mod", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(16.dp))
-            Button(onClick = onImport) {
-                Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("导入 zip")
-            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "点右下角的「导入 zip」添加",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
         }
     }
 }
@@ -1911,7 +1822,7 @@ private fun GroupHeader(
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(top = 16.dp, bottom = 4.dp),
+                .padding(top = 6.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
@@ -1919,7 +1830,7 @@ private fun GroupHeader(
                     .weight(1f)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable { onToggle() }
-                    .padding(vertical = 4.dp),
+                    .padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
@@ -1972,7 +1883,7 @@ private fun GroupHeader(
             }
             // 分组一键开关：和行尾的开关同一个组件，组头和行里看起来一致
             if (onToggleMods != null && count > 0) {
-                Switch(
+                CompactSwitch(
                     checked = allOn,
                     onCheckedChange = { onToggleMods() },
                     modifier = Modifier.padding(start = 8.dp),
@@ -2313,8 +2224,8 @@ private fun NameDialog(
 }
 
 /**
- * 本组内拖动排序。手指滑到哪一行，就把被拖的 mod 插到那一行的位置。
- * 长按整行进入拖动；多选由顶部“多选”按钮进入。
+ * 本组内拖动排序。长按后上下拖动会跟手换位置；长按不动直接松手则进入多选。
+ * 用系统 touchSlop 区分“拖动”和“长按选择”，轻微抖动不会误触发换位。
  */
 private fun Modifier.modDragToSort(
     modId: String,
@@ -2323,11 +2234,14 @@ private fun Modifier.modDragToSort(
     sections: () -> List<ModGroups.Section>,
     onReorder: (String?, List<String>) -> Unit,
     onDragState: (Boolean) -> Unit,
+    onLongSelect: () -> Unit,
 ): Modifier = this.pointerInput(modId) {
     var pointerY = 0f
     var moved = 0f
     var speed = 0f
+    var dragging = false
     var scrollJob: Job? = null
+    val slop = viewConfiguration.touchSlop
 
     // 手指停在上下边缘时持续滚动，速度随离边缘的距离加深
     fun updateEdgeSpeed() {
@@ -2371,11 +2285,11 @@ private fun Modifier.modDragToSort(
         pointerY = info?.let { it.offset + it.size / 2f } ?: offset.y
         moved = 0f
         speed = 0f
-        onDragState(true)
+        dragging = false
         scrollJob?.cancel()
         scrollJob = scope.launch {
             while (isActive) {
-                if (speed != 0f) {
+                if (dragging && speed != 0f) {
                     listState.scrollBy(speed)
                     // 滚动后手指下面的行变了，要重新判断插到哪
                     moveToHovered()
@@ -2389,18 +2303,29 @@ private fun Modifier.modDragToSort(
         moved += kotlin.math.abs(amount.x) + kotlin.math.abs(amount.y)
         pointerY += amount.y
         updateEdgeSpeed()
-        if (moved >= 8f) moveToHovered()
+        if (!dragging && moved >= slop) {
+            dragging = true
+            onDragState(true)
+        }
+        if (dragging) moveToHovered()
     }
     val end: () -> Unit = {
         speed = 0f
         scrollJob?.cancel()
         scrollJob = null
-        onDragState(false)
+        if (dragging) {
+            dragging = false
+            onDragState(false)
+        }
     }
 
     detectDragGesturesAfterLongPress(
         onDragStart = start,
-        onDragEnd = end,
+        onDragEnd = {
+            val wasDragged = dragging
+            end()
+            if (!wasDragged) onLongSelect()
+        },
         onDragCancel = end,
         onDrag = drag,
     )

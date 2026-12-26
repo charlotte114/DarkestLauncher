@@ -17,14 +17,14 @@ import java.util.concurrent.TimeUnit
 /**
  * 游戏崩溃诊断。
  *
- * 每次启动游戏前记录当时的 MOD 顺序和文件覆盖，游戏退出后只抓这次启动之后的
+ * 每次启动游戏前记录当时的 MOD 顺序，游戏退出后只抓这次启动之后的
  * logcat（main / system / crash 三个缓冲区），生成一份比原始 logcat 更容易看的报告。
  *
  * 原生引擎崩溃不一定会把 MOD 名字打进日志，所以报告同时保留：
  *  - FATAL EXCEPTION / Fatal signal / tombstone 等崩溃行；
  *  - 启动时启用的 MOD（按实际加载顺序）；
  *  - 日志里直接出现过的 MOD 名称、目录名、工坊 ID；
- *  - 最近覆盖列表和崩溃前后的原始日志。
+ *  - 崩溃前后的原始日志。
  */
 object CrashLog {
 
@@ -56,12 +56,6 @@ object CrashLog {
         val version: String,
     )
 
-    data class ConflictSnapshot(
-        val path: String,
-        val mods: List<String>,
-        val isData: Boolean,
-    )
-
     data class Session(
         val id: String,
         val startedAt: Long,
@@ -75,7 +69,6 @@ object CrashLog {
         val mods: List<ModSnapshot>,
         val disabledCount: Int,
         val nxOffset: Long = 0L,
-        val conflicts: List<ConflictSnapshot>,
     )
 
     data class Check(
@@ -94,7 +87,7 @@ object CrashLog {
     }
 
     @Synchronized
-    fun begin(ctx: Context, mods: List<ModInfo>, dataOverrides: List<DataOverride>) {
+    fun begin(ctx: Context, mods: List<ModInfo>) {
         val now = System.currentTimeMillis()
         Live.reset(ctx)
         val nxOffset = runCatching { nxReportFile(ctx).length() }.getOrDefault(0L)
@@ -120,19 +113,13 @@ object CrashLog {
             },
             disabledCount = mods.count { !it.enabled },
             nxOffset = nxOffset,
-            // 沿用旧会话的 JSON 字段，升级后仍能读取上次退出前的快照。
-            // 现在传入的只有数据覆盖记录，崩溃原因要另查这次运行的日志。
-            conflicts = dataOverrides.map {
-                ConflictSnapshot(it.path, it.mods, isData = true)
-            },
         )
         writeSession(ctx, session)
         // 完整快照在会话文件。按一次启动合并写入摘要，避免数百个 MOD 分别打开日志。
         DdLog.i(ctx, TAG, buildString {
             append("begin id=${session.id} mods=${enabled.size}/${mods.size} ")
-            append("dataOverrides=${dataOverrides.size} game=${session.gameVersion ?: "?"}")
+            append("game=${session.gameVersion ?: "?"}")
             session.mods.forEach { append("\n  ${it.order}. ${it.title.ifBlank { it.dirName }} [${it.dirName}]") }
-            dataOverrides.take(30).forEach { append("\n  dataOverride ${it.path}: ${it.mods.joinToString(" / ")}") }
         })
     }
 
@@ -368,7 +355,7 @@ object CrashLog {
             appendLine("== 日志中直接出现的 MOD ==")
             if (modHits.isEmpty()) {
                 appendLine("日志里没有直接出现 MOD 名称。原生崩溃可能只给地址和 so 堆栈，")
-                appendLine("请优先检查最近安装或更新的 MOD。仅凭文件覆盖记录无法判断崩溃原因。")
+                appendLine("请优先检查最近安装或更新的 MOD。仅凭日志无法判断崩溃原因。")
             } else {
                 modHits.forEach { (mod, lines) ->
                     appendLine("---- ${mod.title.ifBlank { mod.dirName }} [${mod.dirName}] ----")
@@ -377,23 +364,10 @@ object CrashLog {
             }
             appendLine()
 
-            appendLine("== 启动时的文件覆盖记录（按加载顺序排列） ==")
-            if (session.conflicts.isEmpty()) {
-                appendLine("（没有记录到）")
-            } else {
-                session.conflicts.take(100).forEach {
-                    appendLine("${it.path}: ${it.mods.joinToString(" / ")}")
-                }
-                if (session.conflicts.size > 100) {
-                    appendLine("……另有 ${session.conflicts.size - 100} 条")
-                }
-            }
-            appendLine()
-
             appendLine("== 本次启动后的日志 ==")
             appendLine(logTail)
             appendLine()
-            appendLine("提示：MOD 不兼容、贴图/数据缺文件、或者两个 MOD 改同一份文件时，")
+            appendLine("提示：MOD 不兼容、贴图/数据缺文件、或者多个 MOD 改同一份文件时，")
             appendLine("游戏可能在 native 层直接 SIGSEGV；报告会保留当时的加载顺序和原始堆栈。")
         }.let(DdLog::sanitize)
     }
@@ -607,15 +581,6 @@ object CrashLog {
     private fun writeSession(ctx: Context, session: Session) {
         val mods = JSONArray()
         session.mods.forEach { mods.put(modJson(it)) }
-        val conflicts = JSONArray()
-        session.conflicts.forEach {
-            conflicts.put(
-                JSONObject()
-                    .put("path", it.path)
-                    .put("mods", JSONArray(it.mods))
-                    .put("data", it.isData)
-            )
-        }
         val obj = JSONObject()
             .put("id", session.id)
             .put("startedAt", session.startedAt)
@@ -629,7 +594,6 @@ object CrashLog {
             .put("mods", mods)
             .put("disabled", session.disabledCount)
             .put("nxOffset", session.nxOffset)
-            .put("conflicts", conflicts)
         runCatching { sessionFile(ctx).writeText(obj.toString(), Charsets.UTF_8) }
             .onFailure { DdLog.e(ctx, TAG, it) }
     }
@@ -684,17 +648,6 @@ object CrashLog {
                 version = m.optString("version"),
             )
         }
-        val conflictsJson = o.optJSONArray("conflicts") ?: JSONArray()
-        val conflicts = ArrayList<ConflictSnapshot>()
-        for (i in 0 until conflictsJson.length()) {
-            val c = conflictsJson.optJSONObject(i) ?: continue
-            val ids = c.optJSONArray("mods") ?: JSONArray()
-            conflicts += ConflictSnapshot(
-                path = c.optString("path"),
-                mods = List(ids.length()) { ids.optString(it) },
-                isData = c.optBoolean("data"),
-            )
-        }
         Session(
             id = o.optString("id"),
             startedAt = o.optLong("startedAt"),
@@ -708,7 +661,6 @@ object CrashLog {
             mods = mods,
             disabledCount = o.optInt("disabled"),
             nxOffset = o.optLong("nxOffset"),
-            conflicts = conflicts,
         )
     }.getOrElse {
         if (strict) throw it

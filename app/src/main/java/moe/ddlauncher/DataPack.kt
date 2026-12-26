@@ -283,9 +283,6 @@ object DataPack {
         // 换入：只替换数据目录，不动 save/ 和 nx-report.txt
         val root = dir(context)
         if (!root.isDirectory && !root.mkdirs()) return Result(false, "无法创建数据目录")
-        // 即使覆盖导入的是同版本，字体、布局等转换输入也可能变化。换入前失效，
-        // 这样中途失败也不能让下一次启动复用旧包的转换结果。
-        ModPreconvert.invalidate(context)
         for (name in TOP_DIRS) {
             val from = File(staging, name)
             if (!from.exists()) continue

@@ -73,17 +73,6 @@ data class GameInfo(
     val version: String? = null,
 )
 
-/**
- * 只记录同一相对路径下内容不同的数据文件，供玩家查看当前存档的加载顺序。
- * 两个 MOD 可能有意修改同一份数据。仅凭文件名或字节差异无法推断两者能否一起运行。
- */
-data class DataOverride(
-    val path: String,
-    val mods: List<String>,
-    // 目录名才是唯一 ID。两个 MOD 同名、修改别名、切换存档位时都不能丢掉真实归属。
-    val ids: List<String>,
-)
-
 data class ImportProgress(
     val total: Int,
     val done: Int,

@@ -26,7 +26,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val LAUNCHER_VERSION = "1.7"
+        const val LAUNCHER_VERSION = "1.8"
 
         /** 用户点过「忽略这个版本」的那个版本号 */
         private const val KEY_SKIP_UPDATE = "skip_update_version"
@@ -41,11 +41,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     data class Ui(
         val loading: Boolean = true,
         val mods: List<ModInfo> = emptyList(),
-        val dataOverrides: List<DataOverride> = emptyList(),
-        /** 资源覆盖和布局、汉化合并数量，仅供查看。 */
-        val overlaps: ModRepo.OverlapCounts = ModRepo.OverlapCounts(),
-        /** 启用了多个 <Title> 相同的目录：游戏按 Title 登记 mod，存档里只会启用其中一个。 */
-        val duplicateTitles: List<String> = emptyList(),
         val launchError: String? = null,
         val busy: String? = null,
         val hasAccess: Boolean = false,
@@ -136,7 +131,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var refreshJob: kotlinx.coroutines.Job? = null
     fun refresh() {
         if (launchJob?.isActive == true) return
-        // 开关连点、切回前台时旧扫描可能更晚完成，取消旧协程，禁止它回填过期覆盖记录。
+        // 开关连点、切回前台时旧扫描可能更晚完成，取消旧协程，禁止它回填过期统计。
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             val ctx = getApplication<Application>()
@@ -145,8 +140,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (!access) {
                 _state.update {
                     it.copy(
-                        loading = false, mods = emptyList(), dataOverrides = emptyList(),
-                        overlaps = ModRepo.OverlapCounts(), duplicateTitles = emptyList(),
+                        loading = false, mods = emptyList(),
                         sections = emptyList(),
                     )
                 }
@@ -174,10 +168,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(
                     loading = false,
                     mods = fast.mods,
-                    // 后台分析完成前先清掉上一批 MOD 的统计，避免刚禁用或移除的项继续提示。
-                    dataOverrides = emptyList(),
-                    overlaps = ModRepo.OverlapCounts(),
-                    duplicateTitles = emptyList(),
                     packInstalled = fast.installed,
                     packSize = fast.size,
                     gameVersion = fast.version,
@@ -193,7 +183,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 "首屏 ${android.os.SystemClock.elapsedRealtime() - t0}ms mods=${fast.mods.size} " +
                     "pack=${fast.installed}"
             )
-            // 文件数、体积、跨 MOD 文件覆盖：要挨个 stat 几千个文件，放到界面出来之后再算。
+            // 文件数、体积：要挨个 stat 几千个文件，放到界面出来之后再算。
             // 算完按 id 贴回当前列表，中途用户切了开关也不会错位。
             if (fast.mods.isNotEmpty()) {
                 val analysis = withContext(Dispatchers.IO) {
@@ -207,18 +197,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         ui.copy(
                             mods = patched,
-                            dataOverrides = repo.orderedOverrides(analysis.dataOverrides, ui.groups.loadOrderOf(patched, ui.activeSlot)),
-                            overlaps = analysis.overlaps,
-                            duplicateTitles = analysis.duplicateTitles,
                             sections = ui.groups.arrangeForSlot(patched, ui.activeSlot),
                         )
                     }
-                    DdLog.i(
-                        ctx, "perf",
-                        "mod 统计 +${android.os.SystemClock.elapsedRealtime() - t0}ms " +
-                            "dataOverrides=${analysis.dataOverrides.size} overlaps=${analysis.overlaps.assets}/" +
-                            "${analysis.overlaps.merged} dupTitles=${analysis.duplicateTitles.size}"
-                    )
+                    DdLog.i(ctx, "perf", "mod 统计 +${android.os.SystemClock.elapsedRealtime() - t0}ms")
                 }
             }
 
@@ -467,9 +449,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun preconvertBeforeLaunch(
         ctx: android.content.Context,
         dirs: List<File>,
-    ): ModPreconvert.Summary {
+    ) {
         // 只有真的开始转（超过 1.5 秒）才显示进度，避免每次都闪一下；
-        // 正常情况下 45 个 mod 的指纹校验不到 1 秒，界面只显示「正在启动游戏…」
+        // 正常情况下只会处理缺标记的 MOD，界面只显示「正在启动游戏…」。
         val t0 = android.os.SystemClock.elapsedRealtime()
         var progressShown = false
         val summary = withContext(Dispatchers.IO) {
@@ -489,7 +471,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (summary.failCount > 0) {
             DdLog.i(ctx, "preconvert", "启动前有 ${summary.failCount} 个转换失败，交给游戏启动时兜底")
         }
-        return summary
     }
 
     /** 一键开启 / 关闭全部 mod（改 project.xml 后缀，启动游戏时同步进存档） */
@@ -684,7 +665,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             ui.copy(
                 mods = mods, sections = ui.groups.arrangeForSlot(mods, ui.activeSlot),
-                dataOverrides = repo.orderedOverrides(ui.dataOverrides, ui.groups.loadOrderOf(mods, ui.activeSlot)),
             )
         }
         note("自定义名称 ${mod.originalName} -> ${alias.ifBlank { mod.originalName }}", "mods")
@@ -702,7 +682,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 groups = snap,
                 activeSlot = snap.activeSlot,
                 sections = sections,
-                dataOverrides = repo.orderedOverrides(it.dataOverrides, sections.flatMap { section -> section.mods }),
             )
         }
         queueIfNoSave(snap.activeSlot, sections.flatMap { it.mods })
@@ -825,12 +804,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // 当前存档位下的列表顺序（段间按分组，段内按这个位子排过的顺序）
                     val ordered = snap.loadOrderOf(mods, slot)
                     val analysis = repo.analyze(ordered)
+                    val patched = mods.map { mod ->
+                        val stats = analysis.stats[mod.id] ?: return@map mod
+                        mod.copy(fileCount = stats.files, sizeBytes = stats.bytes)
+                    }
                     _state.update {
                         it.copy(
-                            mods = mods, groups = snap, activeSlot = slot, dataOverrides = analysis.dataOverrides,
-                            overlaps = analysis.overlaps, duplicateTitles = analysis.duplicateTitles,
+                            mods = patched, groups = snap, activeSlot = slot,
                             saveSlots = SaveSlots.list(),
-                            sections = snap.arrangeForSlot(mods, slot),
+                            sections = snap.arrangeForSlot(patched, slot),
                         )
                     }
                     if (ordered.isEmpty()) return@runCatching "没有 Mod 可以同步"
@@ -2761,7 +2743,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissLaunchError() = _state.update { it.copy(launchError = null) }
 
-    /** 启动入口：文件覆盖只在首页提示，不再先弹确认框。 */
+    /** 启动入口。 */
     fun launch() {
         startLaunch()
     }
@@ -2837,7 +2819,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             stages.append(" $label=${now - last}ms")
             last = now
         }
-        // 让待写的开关和顺序先落盘，取消首屏统计以免它回填过期覆盖记录。
+        // 让待写的开关和顺序先落盘，取消首屏统计以免它回填过期统计结果。
         toggleJob?.join()
         flushJob?.join()
         refreshJob?.cancel()
@@ -2857,8 +2839,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val mods = scanMods(strict = true)
                 val ordered = snap.loadOrderOf(mods)
                 val enabled = ordered.filter { it.enabled }
-                val analysis = repo.analyze(enabled, forLaunch = true, collectTextures = textureMode != TextureLab.Mode.STOCK)
-                val dataOverrides = analysis.dataOverrides
+                // 回到 1.5 的启动路径：普通模式启动前不遍历 MOD 文件树。只有显式开启贴图
+                // 增强时才需要文件清单和转换快照，为镜像计算容量、复用 ASTC 缓存。
+                val analysis = if (textureMode == TextureLab.Mode.STOCK) {
+                    ModRepo.Analysis(stats = emptyMap(), stamps = emptyMap())
+                } else {
+                    repo.analyze(enabled, forLaunch = true, collectTextures = true)
+                }
                 val current = _state.value.mods.associateBy { it.id }
                 val patched = mods.map { mod ->
                     val stats = analysis.stats[mod.id]
@@ -2871,24 +2858,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { ui ->
                     ui.copy(
                         mods = patched, groups = snap, activeSlot = slot, loading = false,
-                        sections = snap.arrangeForSlot(patched), dataOverrides = dataOverrides,
-                        overlaps = analysis.overlaps, duplicateTitles = analysis.duplicateTitles,
-                    )
-                }
-                // 盘点写进日志和崩溃诊断，不挡启动：引擎按加载顺序确定生效方，
-                // 同名文件的覆盖结果在游戏里是稳定的。
-                if (dataOverrides.isNotEmpty() || analysis.duplicateTitles.isNotEmpty()) {
-                    val names = dataOverrides.flatMap { it.mods }.distinct().joinToString(" / ")
-                    DdLog.i(
-                        ctx, "modfiles",
-                        "存档 ${slot + 1}，${dataOverrides.size} 个文件被多个 MOD 以不同内容提供（按顺序取前者）" +
-                            "，重复 Title ${analysis.duplicateTitles.size} 个，$names",
+                        sections = snap.arrangeForSlot(patched),
                     )
                 }
                 return LaunchMods(ordered, enabled, analysis)
             }
 
-            // 扫描只提供加载顺序信息，不凭文件覆盖推断兼容性或拦截启动。
+            // 扫描只提供加载顺序信息，不做额外的推断或拦截启动。
             var current = readMods() ?: return@withContext null
             crashCheckJob?.cancel()
             stage("目录及文件")
@@ -2915,34 +2891,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             stage("帧率和片头")
             val enabled = current.enabled
             if (enabled.isNotEmpty() && ModPreconvert.available()) {
-                val initialStamps = current.analysis.stamps
-                val dirs = ModPreconvert.pending(ctx, enabled, initialStamps)
-                DdLog.i(ctx, "preconvert", "检查 ${enabled.size}，需转换校验 ${dirs.size}，复用 ${enabled.size - dirs.size}")
+                // 和 1.5 一样只按 .port-switch 标记判断。已经转换过的 MOD 不再做全文件
+                // 快照扫描；外部改动的 MOD 由游戏自己的 prepareAll 完整校验并转换。
+                val dirs = ModPreconvert.pendingDirs(enabled)
+                DdLog.i(ctx, "preconvert", "启用 ${enabled.size}，待转换 ${dirs.size}，已转换 ${enabled.size - dirs.size}")
                 if (dirs.isNotEmpty()) {
-                    val result = preconvertBeforeLaunch(ctx, dirs)
+                    preconvertBeforeLaunch(ctx, dirs)
                     // 移植层可能重写清单、布局，甚至隔离损坏的 project.xml。
                     // 后续存档顺序和会话记录必须使用转换完成后的实际目录。
                     current = readMods()
                     DdLog.i(ctx, "preconvert", "转换后启用 ${current.enabled.size} 个 MOD")
-
-                    // 未参与本次转换的目录也可能被外部改动。只有前后快照一致的旧结果
-                    // 和本轮成功的目录才可复用。失败、缺少清单和标记的目录下次继续校验。
-                    val completed = result.results.associate { it.id to it.ok }
-                    if (result.okCount > 0) {
-                        // 临时恢复原目录转换会留下原目录名的指纹；隐藏目录后续按逻辑名复用。
-                        result.results.filter { it.ok }.forEach { r ->
-                            current.enabled.filter { it.id == r.id }.forEach { mod ->
-                                if (ModRepo.hiddenByLauncher(mod.dir)) {
-                                    val mark = File(Game.switchMarks(), mod.dir.name)
-                                    val logical = File(Game.switchMarks(), mod.id)
-                                    if (mark.isFile && !logical.exists()) runCatching { mark.copyTo(logical) }
-                                }
-                            }
-                        }
-                    }
-                    ModPreconvert.remember(ctx, current.analysis.stamps.filter { (id, stamp) ->
-                        completed[id] ?: (initialStamps[id] == stamp)
-                    })
                 }
             }
             stage("转换")
@@ -2961,7 +2919,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             textures.record(ctx)
             stage("画面")
             val ordered = current.ordered
-            val dataOverrides = current.analysis.dataOverrides
             val sync = if (ordered.isEmpty()) null else ModOrderSync.sync(ordered, slot)
             if (sync != null) {
                 DdLog.i(ctx, "modorder", sync.summary)
@@ -2969,7 +2926,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             stage("顺序")
             crashCheckJob?.join()
-            CrashLog.begin(ctx, ordered, dataOverrides)
+            CrashLog.begin(ctx, ordered)
             stage("会话")
             LaunchPrep(ordered, slot, sync, textures.mirror)
         } ?: return

@@ -65,12 +65,8 @@ enum class LogSource(val title: String, val empty: String, val clearHint: String
                 appendLine("MOD 列表尚未就绪或没有读取权限。")
             } else {
                 val mods = state.mods.filter { it.enabled }
-                appendLine("启用 MOD ${mods.size} 个，数据文件覆盖 ${state.dataOverrides.size} 处")
+                appendLine("启用 MOD ${mods.size} 个")
                 mods.forEach { appendLine("  ${it.originalName} [${it.id}] ${it.version}") }
-                state.dataOverrides.take(100).forEach {
-                    appendLine("  数据 ${it.path} · ${it.mods.joinToString(" / ")}")
-                }
-                if (state.dataOverrides.size > 100) appendLine("仅列出前 100 处覆盖。")
             }
             appendLine("== $title ==")
         }

@@ -5,7 +5,8 @@ import java.io.File
 
 /**
  * MOD 预转换：在启动器进程里先把 PC 格式 mod 转成手机（Switch 数据）格式，
- * 让点「启动游戏」时引擎不用再现场转。
+ * 转换本身仍是可重复的；游戏的 NxMods.prepareAll 每次启动都会继续校验全部 MOD，
+ * 因此启动器只负责给缺标记的 MOD 补第一次转换，不在启动前重复校验已转换的 MOD。
  *
  * 实现方式不是重写转换逻辑，而是**直接调移植层自己的代码**：
  *  - 打包时 tools/pack.py 把游戏的 classes.dex 合进来当 classes4.dex，本进程的 PathClassLoader
@@ -13,8 +14,8 @@ import java.io.File
  *  - libddastc.so 也在 APK 的 lib/ 里，Textures.astcEncode/Decode 这些 native 桥随用随绑。
  * 所以这里用反射调 `NxMods.prepare(Context, modsRoot, modDir)` —— 和游戏启动时
  * `NxMods.prepareAll()` 对每个 mod 调的是**同一个方法**：`.port-switch` 指纹、modfiles.txt /
- * filelist.csv、字体合并（NxFonts）、布局合并（LayoutMerge）、iOS 贴图解包。普通 PC PNG 的 ASTC 编码不在这条路径里，
- * 行为与游戏自己转完全一致（包括指纹格式），游戏启动时看到指纹存在就跳过。
+ * filelist.csv、字体合并（NxFonts）、布局合并（LayoutMerge）、iOS 贴图解包。
+ * 指纹只会在 prepare 末尾比较，不能替代游戏启动时的完整校验。
  *
  * 逐 mod 粒度（而不是调 prepareAll 整批跑）是刻意的：
  *  - prepareAll 是静态方法，内部对每个 mod 各自 try/catch 并把失败文案记进返回的列表，
@@ -89,8 +90,8 @@ object ModPreconvert {
      * 转换单个 mod。
      *
      * 指纹协议（与游戏一致）：
-     *  - `.port-switch/<mod目录名>` 存在且内容与本次算出的 stamp 一致 → prepare 内部会跳过重活；
-     *    所以重复调用是安全的（幂等），游戏启动时也会再校验一次。
+     *  - `.port-switch/<mod目录名>` 由 prepare 末尾按本次算出的 stamp 写入；
+     *    重复调用是安全的（幂等），游戏启动时仍会完整校验一次。
      *  - 失败时不写指纹，游戏下次启动会对这个 mod 重跑完整转换（兜底兜得住）。
      */
     fun prepareOne(ctx: Context, modDir: File, id: String = ModRepo.logicalId(modDir)): Result {
@@ -194,38 +195,12 @@ object ModPreconvert {
             .sortedBy { ModRepo.logicalId(it).lowercase(java.util.Locale.ROOT) }
     }
 
-    // 不能只比较 project.xml 和 .port-switch。原版 prepare 在读取标记之后仍会递归
-    // 遍历目录、合并布局、核对清单。复用冲突扫描的文件快照，只把变化的目录交给它。
-    private fun prefs(ctx: Context) =
-        ctx.getSharedPreferences("mod-preconvert", Context.MODE_PRIVATE)
-
-    fun invalidate(ctx: Context) {
-        // 数据包替换时连旧快照一并丢弃，避免拿新包里的原始文件与旧包的输入快照复用。
-        prefs(ctx).edit().clear().commit()
-    }
-
-    private fun runtime(ctx: Context): String {
-        val installed = ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime
-        // 生成结果对应的是各 MOD 的文件，不含画面比例。比例变化不应当让所有未变的 MOD
-        // 全部重新转换。APK 升级仍会触发一次校验，换数据包会清空已有快照。
-        return installed.toString()
-    }
-
-    fun pending(ctx: Context, mods: List<ModInfo>, stamps: Map<String, String>): List<File> {
-        val p = prefs(ctx)
-        val changed = p.getString("runtime", null) != runtime(ctx)
-        return mods.filter { mod ->
-            val stamp = stamps[mod.id]
-            changed || stamp == null || stamp != p.getString("mod:${mod.id}", null)
-        }.map { it.dir }
-    }
-
-    /** 缺标记、失败、被移除的目录不进缓存。记录的是转换完成后重新读取的文件树。 */
-    fun remember(ctx: Context, stamps: Map<String, String>) {
-        val edit = prefs(ctx).edit().clear().putString("runtime", runtime(ctx))
-        stamps.forEach { (id, stamp) -> edit.putString("mod:$id", stamp) }
-        if (!edit.commit()) DdLog.i(ctx, "preconvert", "快照写入失败，下次重新检查")
-    }
+    /**
+     * 启动前真正要转换的目录：只看 `.port-switch` 标记是否缺失，不做文件树遍历。
+     * 已转换但后来被外部改动的 MOD 交给游戏的 prepareAll 自己重新校验。
+     */
+    fun pendingDirs(mods: List<ModInfo>): List<File> =
+        mods.filter { it.enabled && !it.prepared }.map { it.dir }
 
     /** 汇总日志（一次 DdLog 调用写全，别一行行刷） */
     fun logSummary(ctx: Context, tag: String, s: Summary) {

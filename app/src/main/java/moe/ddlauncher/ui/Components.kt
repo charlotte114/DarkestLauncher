@@ -376,34 +376,6 @@ fun StatusPill(
     )
 }
 
-/**
- * 列表上方的小号操作胶囊（导入 / 多选 / 同步）。
- * 用色调而不是描边表示可点，高度跟着文字走；和筛选胶囊（FilterChip）区分开。
- */
-@Composable
-fun ActionChip(
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-) {
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(50),
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        modifier = modifier,
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelLarge,
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-        )
-    }
-}
-
 /** 页面内的错误提示条：错误容器色 + 图标，不用弹窗打断操作 */
 @Composable
 fun ErrorBanner(text: String, modifier: Modifier = Modifier) {

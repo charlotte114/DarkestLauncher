@@ -40,10 +40,10 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -135,7 +135,6 @@ fun WorkshopScreen(
     onSaveScroll: (Int, Int) -> Unit = { _, _ -> },
 ) {
     var keyDraft by remember { mutableStateOf(state.apiKey) }
-    var moreMenu by remember { mutableStateOf(false) }
     // 放在详情切换之外，返回列表时不丢滚动位置
     val browseListState = rememberLazyListState(initialScrollIndex, initialScrollOffset)
 
@@ -157,7 +156,7 @@ fun WorkshopScreen(
         onBack = { if (state.item != null) onCloseDetail() else onBack() },
         actions = {
             if (state.item == null) {
-                // 顶栏只留图标：我的订阅 / Steam 账号 / 更多（刷新、工坊设置）
+                // 顶栏图标：我的订阅 / Steam 账号 / 刷新 / 工坊设置
                 IconButton(onClick = onMySubs) {
                     Icon(
                         Icons.AutoMirrored.Filled.List,
@@ -174,26 +173,11 @@ fun WorkshopScreen(
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Box {
-                    IconButton(onClick = { moreMenu = true }) {
-                        Icon(Icons.Filled.MoreVert, contentDescription = "更多")
-                    }
-                    DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
-                        DropdownMenuItem(
-                            text = { Text("刷新") },
-                            onClick = {
-                                moreMenu = false
-                                onResetSource()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("工坊设置") },
-                            onClick = {
-                                moreMenu = false
-                                onShowSettings(true)
-                            },
-                        )
-                    }
+                IconButton(onClick = onResetSource) {
+                    Icon(Icons.Filled.Refresh, contentDescription = "刷新")
+                }
+                IconButton(onClick = { onShowSettings(true) }) {
+                    Icon(Icons.Filled.Settings, contentDescription = "工坊设置")
                 }
             }
         },
