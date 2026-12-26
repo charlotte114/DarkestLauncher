@@ -1,41 +1,30 @@
 package moe.ddlauncher.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -45,19 +34,18 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -70,12 +58,9 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -87,13 +72,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -152,6 +135,7 @@ fun WorkshopScreen(
     onSaveScroll: (Int, Int) -> Unit = { _, _ -> },
 ) {
     var keyDraft by remember { mutableStateOf(state.apiKey) }
+    var moreMenu by remember { mutableStateOf(false) }
     // 放在详情切换之外，返回列表时不丢滚动位置
     val browseListState = rememberLazyListState(initialScrollIndex, initialScrollOffset)
 
@@ -168,68 +152,50 @@ fun WorkshopScreen(
         if (state.showSettings) keyDraft = state.apiKey
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-                title = {
-                    Column {
-                        Text(
-                            if (state.item != null) "工坊详情" else "创意工坊",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            when {
-                                state.item != null -> "Steam Workshop"
-                                state.showSubs -> "我的订阅"
-                                state.onlineSource -> "在线搜索"
-                                else -> "内置目录 · ${state.total} 个 Mod"
+    DdScaffold(
+        title = if (state.item != null) "工坊详情" else "创意工坊",
+        onBack = { if (state.item != null) onCloseDetail() else onBack() },
+        actions = {
+            if (state.item == null) {
+                // 顶栏只留图标：我的订阅 / Steam 账号 / 更多（刷新、工坊设置）
+                IconButton(onClick = onMySubs) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.List,
+                        contentDescription = if (state.showSubs) "退出我的订阅" else "我的订阅",
+                        tint = if (state.showSubs) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(onClick = { if (state.loggedIn) onShowSettings(true) else onShowLogin() }) {
+                    Icon(
+                        Icons.Filled.Person,
+                        contentDescription = if (state.loggedIn) "Steam 账号" else "登录 Steam",
+                        tint = if (state.loggedIn) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Box {
+                    IconButton(onClick = { moreMenu = true }) {
+                        Icon(Icons.Filled.MoreVert, contentDescription = "更多")
+                    }
+                    DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("刷新") },
+                            onClick = {
+                                moreMenu = false
+                                onResetSource()
                             },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        )
+                        DropdownMenuItem(
+                            text = { Text("工坊设置") },
+                            onClick = {
+                                moreMenu = false
+                                onShowSettings(true)
+                            },
                         )
                     }
-                },
-                navigationIcon = {
-                    IconButton(onClick = { if (state.item != null) onCloseDetail() else onBack() }) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    if (state.item == null) {
-                        TextButton(onClick = onMySubs) {
-                            Text(
-                                when {
-                                    !state.loggedIn -> "订阅"
-                                    state.subsLoading -> "读取中…"
-                                    else -> "我的订阅"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (state.showSubs) FontWeight.Bold else null,
-                                color = if (state.showSubs) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        IconButton(onClick = onResetSource) {
-                            Icon(Icons.Filled.Refresh, contentDescription = "刷新")
-                        }
-                        if (!state.loggedIn) {
-                            TextButton(onClick = onShowLogin) {
-                                Text("登录", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                        IconButton(onClick = { onShowSettings(true) }) {
-                            Icon(Icons.Filled.Settings, contentDescription = "设置 API Key")
-                        }
-                    }
-                },
-            )
+                }
+            }
         },
     ) { inner ->
         Box(Modifier.padding(inner).fillMaxSize()) {
@@ -273,7 +239,7 @@ fun WorkshopScreen(
     }
 
     if (state.showSettings) {
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = { onShowSettings(false) },
             title = { Text("Steam Web API Key") },
             text = {
@@ -349,7 +315,7 @@ fun WorkshopScreen(
     }
 
     state.selfCheck?.let { lines ->
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = onCloseSelfCheck,
             title = { Text("工坊自检") },
             text = {
@@ -442,16 +408,17 @@ private fun BrowsePane(
         item { Spacer(Modifier.height(10.dp)) }
 
         item {
-            Row(
+            FlowRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 FilterMenuPill(
                     label = "排序 · ${state.sort.label}",
                     options = WorkshopCatalog.Sort.entries.toList(),
                     optionLabel = { it.label },
                     selected = state.sort,
+                    active = state.sort != WorkshopCatalog.Sort.Popular,
                     onSelect = onSetSort,
                 )
                 AnimatedVisibility(
@@ -464,6 +431,7 @@ private fun BrowsePane(
                         options = WorkshopCatalog.TimeWindow.entries.toList(),
                         optionLabel = { it.label },
                         selected = state.timeWindow,
+                        active = state.timeWindow != WorkshopCatalog.TimeWindow.All,
                         onSelect = onSetTimeWindow,
                     )
                 }
@@ -514,18 +482,7 @@ private fun BrowsePane(
 
         state.error?.let { err ->
             item {
-                Surface(
-                    modifier = Modifier.padding(top = 10.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Text(
-                        err,
-                        modifier = Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
-                }
+                ErrorBanner(err, Modifier.padding(top = 10.dp))
             }
         }
 
@@ -583,7 +540,7 @@ private fun BrowsePane(
     }
 }
 
-/** 工坊搜索条：一块玻璃底，比默认输入框矮一截 */
+/** 工坊搜索条：Material You 的胶囊搜索框；粘贴了工坊链接 / ID 时右侧按钮变成「打开」 */
 @Composable
 private fun WorkshopSearchBar(
     value: String,
@@ -596,42 +553,37 @@ private fun WorkshopSearchBar(
 ) {
     val focus = LocalFocusManager.current
     val isId = WorkshopRepo.parseId(value) != null
-    var focused by remember { mutableStateOf(false) }
-    val borderColor by animateColorAsState(
-        targetValue = if (focused) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-        else glassBorderColor(),
-        animationSpec = tween(160),
-        label = "searchBorder",
-    )
     val submit: () -> Unit = {
         focus.clearFocus()
         if (isId) onLookup() else onSubmit()
     }
     Surface(
-        color = glassSurface(),
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, borderColor),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(50),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .padding(start = 13.dp, end = 4.dp),
+                .heightIn(min = 52.dp)
+                .padding(start = 16.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 Icons.Filled.Search,
                 contentDescription = null,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(20.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.width(9.dp))
+            Spacer(Modifier.width(12.dp))
             Box(Modifier.weight(1f)) {
                 if (value.isEmpty()) {
                     Text(
                         "搜标题 / 标签，或粘贴工坊链接",
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 BasicTextField(
@@ -644,9 +596,7 @@ private fun WorkshopSearchBar(
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = { submit() }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusChanged { focused = it.isFocused },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
             AnimatedVisibility(
@@ -654,11 +604,11 @@ private fun WorkshopSearchBar(
                 enter = fadeIn(tween(140)),
                 exit = fadeOut(tween(100)),
             ) {
-                IconButton(onClick = onClear, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = onClear) {
                     Icon(
                         Icons.Filled.Close,
                         contentDescription = "清空",
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(18.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -666,7 +616,6 @@ private fun WorkshopSearchBar(
             TextButton(
                 onClick = submit,
                 enabled = if (isId) !looking else !loading,
-                contentPadding = PaddingValues(horizontal = 10.dp),
             ) {
                 Text(
                     when {
@@ -674,53 +623,48 @@ private fun WorkshopSearchBar(
                         isId -> "打开"
                         loading -> "…"
                         else -> "搜索"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
+                    }
                 )
             }
         }
     }
 }
-
-/** 排序 / 时间窗用的下拉胶囊，替代一整排 chip */
+/** 排序 / 时间窗：筛选胶囊 + 下拉菜单。选了非默认项时胶囊是选中态（带色调） */
 @Composable
 private fun <T> FilterMenuPill(
     label: String,
     options: List<T>,
     optionLabel: (T) -> String,
     selected: T,
+    active: Boolean,
     onSelect: (T) -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(50)
     Box {
-        Row(
-            Modifier
-                .clip(shape)
-                .background(glassSurface())
-                .border(1.dp, glassBorderColor(), shape)
-                .clickable { open = true }
-                .padding(start = 12.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(label, style = MaterialTheme.typography.labelMedium)
-            Spacer(Modifier.width(3.dp))
-            Icon(
-                Icons.Filled.KeyboardArrowDown,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-                tint = MaterialTheme.colorScheme.primary,
-            )
-        }
+        FilterChip(
+            selected = active,
+            onClick = { open = true },
+            label = { Text(label) },
+            // 默认选中态会加一个对勾，这里换成右侧的下拉箭头
+            leadingIcon = {},
+            trailingIcon = {
+                Icon(
+                    Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+            },
+        )
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { option ->
                 DropdownMenuItem(
-                    text = {
-                        Text(
-                            optionLabel(option),
-                            color = if (option == selected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurface,
-                        )
+                    text = { Text(optionLabel(option)) },
+                    leadingIcon = {
+                        if (option == selected) {
+                            Icon(Icons.Filled.Check, contentDescription = null)
+                        } else {
+                            Spacer(Modifier.size(24.dp))
+                        }
                     },
                     onClick = {
                         open = false
@@ -736,33 +680,33 @@ private fun <T> FilterMenuPill(
 @Composable
 private fun UpdateBadge(text: String) {
     Surface(
-        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
         shape = RoundedCornerShape(50),
     ) {
         Text(
             text,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
         )
     }
 }
-
 @Composable
 private fun MetaPill(text: String) {
     Surface(
-        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
         shape = RoundedCornerShape(50),
     ) {
         Text(
             text,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
         )
     }
 }
-
 @Composable
 private fun ModCard(
     entry: WorkshopCatalog.Entry,
@@ -771,76 +715,88 @@ private fun ModCard(
     last: Boolean,
     onClick: () -> Unit,
 ) {
-    Row(
+    // 整页条目共用一张色调卡：首尾行切圆角，行间画分隔线
+    val shape = RoundedCornerShape(
+        topStart = if (first) 16.dp else 0.dp,
+        topEnd = if (first) 16.dp else 0.dp,
+        bottomStart = if (last) 16.dp else 0.dp,
+        bottomEnd = if (last) 16.dp else 0.dp,
+    )
+    Column(
         Modifier
             .fillMaxWidth()
-            .glassPanelRow(first = first, last = last)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .clickable(onClick = onClick),
     ) {
-        Box(
+        if (!first) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Row(
             Modifier
-                .size(50.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant),
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (entry.preview.isNotBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(thumb(entry.preview))
-                        .crossfade(220)
-                        .build(),
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
+            Box(
+                Modifier
+                    .size(50.dp)
+                    .clip(MaterialTheme.shapes.medium)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            ) {
+                if (entry.preview.isNotBlank()) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(thumb(entry.preview))
+                            .crossfade(220)
+                            .build(),
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    entry.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    buildString {
+                        append("订阅 ${entry.subs}")
+                        if (entry.size > 0) append(" · ${DataPack.gb(entry.size)}")
+                        if (entry.updated > 0) append(" · ${date(entry.updated)}")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                entry.title,
-                style = MaterialTheme.typography.titleSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                buildString {
-                    append("订阅 ${entry.subs}")
-                    if (entry.size > 0) append(" · ${DataPack.gb(entry.size)}")
-                    if (entry.updated > 0) append(" · ${date(entry.updated)}")
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (installedAt != null) {
-            Spacer(Modifier.width(8.dp))
-            if (entry.updated > installedAt) {
-                UpdateBadge("可更新")
-            } else {
-                Icon(
-                    Icons.Filled.Check,
-                    contentDescription = "已安装",
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
+            if (installedAt != null) {
+                Spacer(Modifier.width(8.dp))
+                if (entry.updated > installedAt) {
+                    UpdateBadge("可更新")
+                } else {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = "已安装",
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
-        Spacer(Modifier.width(6.dp))
-        Icon(
-            Icons.Filled.KeyboardArrowRight,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-        )
     }
 }
-
 /** 已安装 mod 的更新检查：从主界面搬过来的，放在工坊页更顺手 */
 @Composable
 private fun InstalledUpdateCard(
@@ -851,12 +807,14 @@ private fun InstalledUpdateCard(
     onUpdateAll: () -> Unit,
 ) {
     Surface(
-        color = glassSurface(),
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, glassBorderColor()),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -865,38 +823,25 @@ private fun InstalledUpdateCard(
                     updates.isNotEmpty() -> "${updates.size} 个 Mod 可更新"
                     else -> "检查 Mod 更新"
                 },
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.bodyLarge,
                 color = if (updates.isNotEmpty()) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.onSurfaceVariant,
+                else MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.weight(1f),
             )
             if (updates.isNotEmpty()) {
-                TextButton(onClick = onUpdateAll, enabled = !busy) {
-                    Text("全部更新", style = MaterialTheme.typography.labelMedium)
-                }
+                TextButton(onClick = onUpdateAll, enabled = !busy) { Text("全部更新") }
             }
-            Box(
-                Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(enabled = !busy, onClick = onCheck),
-                contentAlignment = Alignment.Center,
-            ) {
+            IconButton(onClick = onCheck, enabled = !busy) {
                 if (busy) {
-                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                 } else {
-                    Icon(
-                        Icons.Filled.Refresh,
-                        contentDescription = "检查更新",
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Icon(Icons.Filled.Refresh, contentDescription = "检查更新")
                 }
             }
         }
     }
 }
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailPane(
     state: AppViewModel.WorkshopState,
@@ -921,10 +866,10 @@ private fun DetailPane(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = glassCardColors(),
-                border = glassCardBorder(),
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Column {
                     if (item.previewUrl.isNotBlank()) {
@@ -937,119 +882,121 @@ private fun DetailPane(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(190.dp)
-                                .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                             contentScale = ContentScale.Crop,
                         )
                     }
-                    Column(Modifier.padding(16.dp)) {
-                        Text(item.title, style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(Modifier.padding(vertical = 16.dp)) {
+                        Text(
+                            item.title,
+                            style = MaterialTheme.typography.titleLarge,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        FlowRow(
+                            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             MetaPill(DataPack.gb(item.sizeBytes))
                             MetaPill("订阅 ${item.subscriptions}")
                             if (item.updated > 0) MetaPill("更新 ${date(item.updated)}")
                         }
                         if (item.tags.isNotEmpty()) {
-                            Spacer(Modifier.height(6.dp))
+                            Spacer(Modifier.height(8.dp))
                             Text(
                                 item.tags.joinToString(" · ") { WorkshopCatalog.tagLabel(it) },
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 16.dp),
                             )
                         }
                         val installedAt = state.installed[item.id]
                         if (installedAt != null) {
-                            Spacer(Modifier.height(8.dp))
-                            if (item.updated > installedAt) {
-                                UpdateBadge("已安装 · 工坊有更新")
-                            } else {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        Icons.Filled.Check,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        "已安装",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
+                            Spacer(Modifier.height(10.dp))
+                            Box(Modifier.padding(horizontal = 16.dp)) {
+                                if (item.updated > installedAt) {
+                                    UpdateBadge("已安装 · 工坊有更新")
+                                } else {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            Icons.Filled.Check,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            "已安装",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
                                 }
                             }
                         }
                         if (item.description.isNotBlank()) {
-                            Spacer(Modifier.height(10.dp))
+                            Spacer(Modifier.height(12.dp))
                             Text(
                                 item.description,
-                                style = MaterialTheme.typography.bodySmall,
+                                style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 16.dp),
                             )
                         }
-                        Spacer(Modifier.height(12.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "下载到",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Spacer(Modifier.weight(1f))
-                            Box {
-                                TextButton(
-                                    onClick = { groupMenu = true },
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                ) {
-                                    Text(
-                                        currentGroupName,
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Icon(
-                                        Icons.Filled.KeyboardArrowDown,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = groupMenu,
-                                    onDismissRequest = { groupMenu = false },
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("未分组") },
-                                        onClick = {
-                                            groupMenu = false
-                                            onSetDownloadGroup(null)
-                                        },
-                                    )
-                                    groups.forEach { g ->
+                        Spacer(Modifier.height(8.dp))
+                        SettingsRow(
+                            title = "下载到",
+                            trailing = {
+                                Box {
+                                    TextButton(onClick = { groupMenu = true }) {
+                                        Text(currentGroupName)
+                                        Spacer(Modifier.width(4.dp))
+                                        Icon(
+                                            Icons.Filled.KeyboardArrowDown,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = groupMenu,
+                                        onDismissRequest = { groupMenu = false },
+                                    ) {
                                         DropdownMenuItem(
-                                            text = { Text(g.name) },
+                                            text = { Text("未分组") },
                                             onClick = {
                                                 groupMenu = false
-                                                onSetDownloadGroup(g.id)
+                                                onSetDownloadGroup(null)
+                                            },
+                                        )
+                                        groups.forEach { g ->
+                                            DropdownMenuItem(
+                                                text = { Text(g.name) },
+                                                onClick = {
+                                                    groupMenu = false
+                                                    onSetDownloadGroup(g.id)
+                                                },
+                                            )
+                                        }
+                                        HorizontalDivider()
+                                        DropdownMenuItem(
+                                            text = { Text("＋ 新建分组…") },
+                                            onClick = {
+                                                groupMenu = false
+                                                newGroupName = ""
+                                                newGroupError = null
+                                                newGroupOpen = true
                                             },
                                         )
                                     }
-                                    HorizontalDivider()
-                                    DropdownMenuItem(
-                                        text = { Text("＋ 新建分组…") },
-                                        onClick = {
-                                            groupMenu = false
-                                            newGroupName = ""
-                                            newGroupError = null
-                                            newGroupOpen = true
-                                        },
-                                    )
                                 }
-                            }
-                        }
+                            },
+                        )
                         Button(
                             onClick = onDownload,
                             enabled = !state.downloading && !state.looking,
-                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            contentPadding = PaddingValues(vertical = 14.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                         ) {
                             Text(
                                 when {
@@ -1061,19 +1008,19 @@ private fun DetailPane(
                         }
                         val subscribed = state.subscriptions.any { it.id == item.id }
                         val subBusy = state.subscribing.contains(item.id)
-                        Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.height(4.dp))
                         TextButton(
                             onClick = {
                                 if (!state.loggedIn) onShowLogin()
                                 else onToggleSubscribe(item.id, item.title, !subscribed)
                             },
                             enabled = !subBusy,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                         ) {
                             Icon(
                                 if (subscribed) Icons.Filled.Check else Icons.Filled.Add,
                                 contentDescription = null,
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(18.dp),
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
@@ -1082,8 +1029,7 @@ private fun DetailPane(
                                     subscribed -> "已订阅（点此取消）"
                                     state.loggedIn -> "订阅到 Steam 账号"
                                     else -> "登录后订阅到 Steam"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
+                                }
                             )
                         }
                     }
@@ -1104,22 +1050,13 @@ private fun DetailPane(
         }
 
         state.error?.let { err ->
-            item {
-                Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(12.dp)) {
-                    Text(
-                        err,
-                        modifier = Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
-                }
-            }
+            item { ErrorBanner(err) }
         }
 
     }
 
     if (newGroupOpen) {
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = { newGroupOpen = false },
             title = { Text("新建分组") },
             text = {
@@ -1184,8 +1121,6 @@ private fun DownloadCard(
     downloading: Boolean,
     onCancel: () -> Unit,
 ) {
-    val bar = MaterialTheme.colorScheme.primary
-    val pill = RoundedCornerShape(50)
     val shown by animateFloatAsState(
         targetValue = (progress ?: 0f).coerceIn(0f, 1f),
         animationSpec = tween(420),
@@ -1193,19 +1128,18 @@ private fun DownloadCard(
     )
 
     Surface(
-        color = glassSurface(),
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, glassBorderColor()),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (downloading) {
                     CircularProgressIndicator(
-                        Modifier.size(15.dp),
+                        Modifier.size(18.dp),
                         strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.primary,
                     )
-                    Spacer(Modifier.width(10.dp))
+                    Spacer(Modifier.width(12.dp))
                 }
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -1215,7 +1149,7 @@ private fun DownloadCard(
                     if (detail.isNotBlank()) {
                         Text(
                             detail,
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -1229,59 +1163,21 @@ private fun DownloadCard(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(14.dp))
 
-            BoxWithConstraints(
-                Modifier
-                    .fillMaxWidth()
-                    .height(8.dp)
-                    .clip(pill)
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
-            ) {
-                if (progress == null) {
-                    // 还不知道总大小：一小段胶囊来回滑
-                    val transition = rememberInfiniteTransition(label = "dl")
-                    val phase by transition.animateFloat(
-                        initialValue = 0f,
-                        targetValue = 1f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(1200, easing = LinearEasing),
-                            repeatMode = RepeatMode.Restart,
-                        ),
-                        label = "phase",
-                    )
-                    Box(
-                        Modifier
-                            .width(maxWidth * 0.3f)
-                            .fillMaxHeight()
-                            .offset(x = maxWidth * 0.7f * phase)
-                            .clip(pill)
-                            .background(bar),
-                    )
-                } else {
-                    Box(
-                        Modifier
-                            .fillMaxWidth(shown)
-                            .fillMaxHeight()
-                            .clip(pill)
-                            .background(bar),
-                    )
-                }
+            if (progress == null) {
+                // 还不知道总大小：走不确定进度条
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(
+                    progress = { shown },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
 
             if (downloading) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Spacer(Modifier.weight(1f))
-                    TextButton(
-                        onClick = onCancel,
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) {
-                        Text(
-                            "取消下载",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onCancel) { Text("取消下载") }
                 }
             }
         }

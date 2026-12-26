@@ -5,42 +5,36 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,22 +43,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import moe.ddlauncher.About
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.DdLog
-import moe.ddlauncher.ExitOverlay
 import moe.ddlauncher.GamePadOverlay
 import moe.ddlauncher.LogSource
 import moe.ddlauncher.PadLayoutActivity
@@ -72,10 +60,11 @@ import moe.ddlauncher.R
 import moe.ddlauncher.WattAccelerator
 
 /**
- * 设置页：概览、游戏与手柄、Steam 账号、下载、日志、更新、关于。
- * 版式统一为「小节标题 + 卡片 + 分隔行」，靠结构与留白撑起密度，不堆说明文字。
+ * 设置页：Steam 账号、游戏与手柄、下载、日志、更新、关于。
+ * 版式是 Material You 的设置列表 —— 大标题顶栏 + 主色小节标题 + 色调卡片，
+ * 每行「标题 / 状态 / 尾部控件」，不堆说明文字。
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     state: AppViewModel.Ui,
@@ -105,336 +94,154 @@ fun SettingsScreen(
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-                title = {
-                    Text(
-                        "设置",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-            )
-        },
-    ) { pad ->
+    DdScaffold(title = "设置", onBack = onBack) { pad ->
         LazyColumn(
             Modifier
                 .fillMaxSize()
-                .padding(pad)
-                .padding(horizontal = 16.dp),
-            contentPadding = PaddingValues(top = 2.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(pad),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            item { SectionLabel("STEAM 账号") }
+            item { SectionHeader("Steam 账号") }
             item {
-                SettingCard {
+                SettingsGroup {
                     if (ws.loggedIn) {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primaryContainer),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (ws.avatarUrl.isNotBlank()) {
-                                    AsyncImage(
-                                        model = ws.avatarUrl,
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
-                                } else {
-                                    // 头像还没拉到（没网 / 加速通道不可用）时退回首字母
-                                    Text(
-                                        ws.persona.ifBlank { ws.accountName }.trim()
-                                            .take(1).uppercase().ifBlank { "S" },
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        ws.persona.ifBlank { ws.accountName }.ifBlank { "Steam 账号" },
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 1,
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    StatusPill("已登录", positive = true)
-                                }
-                                Text(
-                                    if (ws.steamId != 0L) "SteamID ${ws.steamId}" else "Steam",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        RowDivider()
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        SettingsRow(
+                            title = ws.persona.ifBlank { ws.accountName }.ifBlank { "Steam 账号" },
+                            subtitle = if (ws.steamId != 0L) "SteamID ${ws.steamId}" else "Steam",
+                            leading = { SteamAvatar(ws) },
+                            trailing = { StatusPill("已登录") },
+                        )
+                        SettingsDivider()
+                        FlowRow(
+                            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.End,
                         ) {
                             TextButton(onClick = onOpenWorkshop) { Text("创意工坊") }
-                            Spacer(Modifier.weight(1f))
-                            TextButton(onClick = onLogout) {
-                                Text("退出登录", color = dangerColor())
-                            }
+                            TextButton(onClick = onLogout) { Text("退出登录", color = dangerColor()) }
                         }
                     } else {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text("未登录", style = MaterialTheme.typography.titleSmall)
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    "登录后可浏览与订阅创意工坊",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Button(onClick = onLogin) { Text("登录 Steam") }
-                        }
+                        SettingsRow(
+                            title = "未登录",
+                            trailing = { Button(onClick = onLogin) { Text("登录 Steam") } },
+                        )
                     }
                 }
             }
 
-            item { SectionLabel("游戏") }
+            item { SectionHeader("游戏") }
             item {
-                SettingCard {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    "游戏数据",
-                                    style = MaterialTheme.typography.titleSmall,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                StatusPill(
-                                    if (state.packInstalled) "已导入" else "未导入",
-                                    positive = state.packInstalled,
-                                )
-                            }
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                when {
-                                    state.packInstalled && state.packSize > 0 ->
-                                        "占用 ${fmtBytes(state.packSize)}"
-                                    state.packInstalled -> "本体已就绪"
-                                    else -> "尚未导入"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        TextButton(
-                            onClick = { confirmRemovePack = true },
-                            enabled = state.packInstalled,
-                        ) {
-                            Text(
-                                "删除",
-                                color = if (state.packInstalled) {
-                                    dangerColor()
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                            )
-                        }
-                    }
-                    RowDivider()
+                SettingsGroup {
+                    SettingsRow(
+                        title = "游戏数据",
+                        subtitle = when {
+                            state.packInstalled && state.packSize > 0 ->
+                                "已导入 · 占用 ${fmtBytes(state.packSize)}"
+                            state.packInstalled -> "已导入"
+                            else -> "未导入"
+                        },
+                        trailing = {
+                            TextButton(
+                                onClick = { confirmRemovePack = true },
+                                enabled = state.packInstalled,
+                                colors = ButtonDefaults.textButtonColors(contentColor = dangerColor()),
+                            ) { Text("删除") }
+                        },
+                    )
+                    SettingsDivider()
                     GamePadSettings()
                 }
             }
 
-            item { SectionLabel("下载") }
+            item { SectionHeader("下载") }
             item {
-                SettingCard {
+                SettingsGroup {
                     Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                    ) {
-                        Text(
-                            "并发下载线程",
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .height(32.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
-                                .padding(3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            listOf(2, 4, 6, 8).forEachIndexed { i, n ->
-                                val selected = ws.chunkConcurrency == n
-                                Box(
-                                    Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .padding(end = if (i != 3) 2.dp else 0.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(
-                                            if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                            else Color.Transparent
-                                        )
-                                        .clickable { onSetChunks(n) },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        "$n",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (selected) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    RowDivider()
-                    var wattOn by remember { mutableStateOf(WattAccelerator.isEnabled(ctx)) }
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Steam 加速通道", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "实验性",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        CompactSwitch(
-                            checked = wattOn,
-                            onCheckedChange = {
-                                wattOn = it
-                                WattAccelerator.setEnabled(ctx, it)
-                            },
-                        )
-                    }
-                    RowDivider()
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("下载缓存", style = MaterialTheme.typography.titleSmall)
-                            state.cacheNote?.let { msg ->
-                                Text(
-                                    msg,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-                        TextButton(onClick = onClearCache, enabled = !state.cacheBusy) {
-                            Text(if (state.cacheBusy) "清理中…" else "清理")
-                        }
-                    }
-                }
-            }
-
-            item { SectionLabel("运行日志") }
-            item {
-                SettingCard {
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "启动器日志及历史",
-                                style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                if (logBytes < 0) "容量未知" else fmtBytes(logBytes),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            LogButton("启动器", Modifier.weight(1f)) { logTab = LogSource.Launcher }
-                            LogButton("游戏", Modifier.weight(1f)) { logTab = LogSource.Game }
-                            LogButton("崩溃", Modifier.weight(1f)) { logTab = LogSource.Crash }
-                        }
-                    }
-                }
-            }
-
-            item { SectionLabel("启动器更新") }
-            item {
-                val update = state.launcherUpdate
-                SettingCard {
-                    Row(
                         Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("当前版本", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                state.versionName.ifBlank { "—" },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = onCheckLauncherUpdate,
-                            enabled = !update.busy,
-                        ) {
-                            Text(if (update.checking) "检查中…" else "检查更新")
+                        Text("并发下载线程", style = MaterialTheme.typography.bodyLarge)
+                        Spacer(Modifier.height(10.dp))
+                        val options = listOf(2, 4, 6, 8)
+                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                            options.forEachIndexed { i, n ->
+                                SegmentedButton(
+                                    selected = ws.chunkConcurrency == n,
+                                    onClick = { onSetChunks(n) },
+                                    shape = SegmentedButtonDefaults.itemShape(index = i, count = options.size),
+                                    label = { Text("$n") },
+                                )
+                            }
                         }
                     }
+                    SettingsDivider()
+                    var wattOn by remember { mutableStateOf(WattAccelerator.isEnabled(ctx)) }
+                    SwitchRow(
+                        title = "Steam 加速通道",
+                        subtitle = "实验性",
+                        checked = wattOn,
+                        onCheckedChange = {
+                            wattOn = it
+                            WattAccelerator.setEnabled(ctx, it)
+                        },
+                    )
+                    SettingsDivider()
+                    SettingsRow(
+                        title = "下载缓存",
+                        subtitle = state.cacheNote,
+                        trailing = {
+                            TextButton(onClick = onClearCache, enabled = !state.cacheBusy) {
+                                Text(if (state.cacheBusy) "清理中…" else "清理")
+                            }
+                        },
+                    )
+                }
+            }
+
+            item { SectionHeader("运行日志") }
+            item {
+                SettingsGroup {
+                    SettingsRow(
+                        title = "启动器日志及历史",
+                        subtitle = if (logBytes < 0) "容量未知" else fmtBytes(logBytes),
+                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        LogButton("启动器", Modifier.weight(1f)) { logTab = LogSource.Launcher }
+                        LogButton("游戏", Modifier.weight(1f)) { logTab = LogSource.Game }
+                        LogButton("崩溃", Modifier.weight(1f)) { logTab = LogSource.Crash }
+                    }
+                }
+            }
+
+            item { SectionHeader("启动器更新") }
+            item {
+                val update = state.launcherUpdate
+                SettingsGroup {
+                    SettingsRow(
+                        title = "当前版本",
+                        subtitle = state.versionName.ifBlank { "—" },
+                        trailing = {
+                            OutlinedButton(
+                                onClick = onCheckLauncherUpdate,
+                                enabled = !update.busy,
+                            ) { Text(if (update.checking) "检查中…" else "检查更新") }
+                        },
+                    )
                     update.release?.let { release ->
-                        RowDivider()
+                        SettingsDivider()
                         Column(
                             Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                StatusPill("新版本 ${release.version}", positive = true)
+                                StatusPill("新版本 ${release.version}")
                                 Spacer(Modifier.weight(1f))
                                 TextButton(
                                     onClick = {
@@ -444,19 +251,14 @@ fun SettingsScreen(
                                                 ?: "${About.REPO}/releases",
                                         )
                                     },
-                                ) {
-                                    Text(
-                                        "发布页",
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
-                                }
+                                ) { Text("发布页") }
                             }
                             Text(
                                 release.apkName,
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(10.dp))
                             Button(
                                 onClick = onDownloadLauncherUpdate,
                                 enabled = !update.busy,
@@ -473,90 +275,49 @@ fun SettingsScreen(
                         }
                     }
                     update.message?.let { message ->
-                        RowDivider()
+                        SettingsDivider()
                         Text(
                             message,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (update.isError) {
-                                dangerColor()
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (update.isError) dangerColor()
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                         )
                     }
                     if (state.skipUpdateVersion.isNotBlank()) {
-                        RowDivider()
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(start = 16.dp, end = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "已忽略 ${state.skipUpdateVersion}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(onClick = onClearSkippedUpdate) {
-                                Text("恢复提示", style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
+                        SettingsDivider()
+                        SettingsRow(
+                            title = "已忽略 ${state.skipUpdateVersion}",
+                            trailing = {
+                                TextButton(onClick = onClearSkippedUpdate) { Text("恢复提示") }
+                            },
+                        )
                     }
                 }
             }
 
-            item { SectionLabel("关于") }
+            item { SectionHeader("关于") }
             item {
-                SettingCard {
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(top = 22.dp, bottom = 18.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Image(
-                            painter = painterResource(R.mipmap.ic_launcher),
-                            contentDescription = null,
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(RoundedCornerShape(14.dp)),
-                            contentScale = ContentScale.Crop,
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            "Darkest 启动器",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            StatusPill(state.versionName.ifBlank { "启动器" }, positive = true)
-                            StatusPill(
-                                when {
-                                    !state.packInstalled -> "未导入本体"
-                                    state.gameVersion != null -> "游戏 ${state.gameVersion}"
-                                    else -> "游戏版本未知"
-                                },
-                                positive = false,
-                            )
-                        }
-                    }
-                    RowDivider()
-                    if (About.AUTHOR.isNotBlank()) {
-                        AboutValueRow("作者", About.AUTHOR)
-                    }
-                    if (About.BILIBILI.isNotBlank()) {
-                        AboutValueRow("B 站", About.BILIBILI)
-                    }
+                SettingsGroup {
+                    AboutHeader(
+                        versionName = state.versionName.ifBlank { "启动器" },
+                        gameStatus = when {
+                            !state.packInstalled -> "未导入本体"
+                            state.gameVersion != null -> "游戏 ${state.gameVersion}"
+                            else -> "游戏版本未知"
+                        },
+                        packInstalled = state.packInstalled,
+                    )
+                    SettingsDivider()
+                    if (About.AUTHOR.isNotBlank()) SettingsRow("作者", subtitle = About.AUTHOR)
+                    if (About.BILIBILI.isNotBlank()) SettingsRow("B 站", subtitle = About.BILIBILI)
                     if (About.REPO.isNotBlank()) {
-                        AboutLinkRow("GitHub", About.REPO) { openLink(ctx, About.REPO) }
+                        LinkRow("GitHub", About.REPO) { openLink(ctx, About.REPO) }
                     }
                     if (About.LINK.isNotBlank()) {
-                        AboutLinkRow("链接", About.LINK) { openLink(ctx, About.LINK) }
+                        LinkRow("链接", About.LINK) { openLink(ctx, About.LINK) }
                     }
-                    RowDivider()
+                    SettingsDivider()
                     Column(
                         Modifier
                             .fillMaxWidth()
@@ -564,24 +325,16 @@ fun SettingsScreen(
                     ) {
                         Text(
                             "致谢",
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        Spacer(Modifier.height(6.dp))
-                        CreditLine(
-                            "Apricityx / WorkshopAndroidDownloader",
-                            "工坊协议与下载引擎",
-                        )
                         Spacer(Modifier.height(8.dp))
-                        CreditLine(
-                            "ModinMobileSTS / Sts2MobileLauncher",
-                            "存档快照与日志查看思路（MIT）",
-                        )
+                        CreditLine("Apricityx / WorkshopAndroidDownloader", "工坊协议与下载引擎")
+                        Spacer(Modifier.height(10.dp))
+                        CreditLine("ModinMobileSTS / Sts2MobileLauncher", "存档快照与日志查看思路（MIT）")
                     }
                 }
             }
-
-            item { Spacer(Modifier.height(24.dp)) }
         }
     }
 
@@ -596,10 +349,10 @@ fun SettingsScreen(
     }
 
     if (confirmRemovePack) {
-        GlassDialog(
+        AlertDialog(
             onDismissRequest = { confirmRemovePack = false },
             title = { Text("删除数据包？") },
-            text = { Text("会删掉 3.5 GB 的游戏本体数据，mod 和存档不动。之后可以再导入。") },
+            text = { Text("会删掉游戏本体数据，mod 和存档不动。之后可以再导入。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmRemovePack = false
@@ -614,47 +367,31 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SettingCard(content: @Composable ColumnScope.() -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = glassCardColors(),
-        border = glassCardBorder(),
+private fun SteamAvatar(ws: AppViewModel.WorkshopState) {
+    Box(
+        Modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primaryContainer),
+        contentAlignment = Alignment.Center,
     ) {
-        Column(Modifier.fillMaxWidth(), content = content)
+        if (ws.avatarUrl.isNotBlank()) {
+            AsyncImage(
+                model = ws.avatarUrl,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            // 头像还没拉到（没网 / 加速通道不可用）时退回首字母
+            Text(
+                ws.persona.ifBlank { ws.accountName }.trim()
+                    .take(1).uppercase().ifBlank { "S" },
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+        }
     }
-}
-
-@Composable
-private fun RowDivider() {
-    HorizontalDivider(
-        modifier = Modifier.padding(horizontal = 16.dp),
-        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-    )
-}
-
-@Composable
-private fun StatusPill(text: String, positive: Boolean) {
-    val bg = if (positive) {
-        MaterialTheme.colorScheme.primaryContainer
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerHighest
-    }
-    val fg = if (positive) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    Text(
-        text,
-        style = MaterialTheme.typography.labelSmall,
-        color = fg,
-        maxLines = 1,
-        modifier = Modifier
-            .clip(RoundedCornerShape(50))
-            .background(bg)
-            .padding(horizontal = 8.dp, vertical = 3.dp),
-    )
 }
 
 @Composable
@@ -662,77 +399,72 @@ private fun LogButton(label: String, modifier: Modifier = Modifier, onClick: () 
     OutlinedButton(
         onClick = onClick,
         modifier = modifier,
-        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
     ) {
-        Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+        Text(label, maxLines = 1)
     }
 }
 
+/** 关于页的抬头：图标 + 名称 + 版本胶囊。胶囊会换行，不会被挤出卡片 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AboutValueRow(label: String, value: String) {
-    Row(
+private fun AboutHeader(versionName: String, gameStatus: String, packInstalled: Boolean) {
+    Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(top = 24.dp, bottom = 18.dp, start = 16.dp, end = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f),
+        Image(
+            painter = painterResource(R.mipmap.ic_launcher),
+            contentDescription = null,
+            modifier = Modifier
+                .size(64.dp)
+                .clip(MaterialTheme.shapes.large),
+            contentScale = ContentScale.Crop,
         )
+        Spacer(Modifier.height(12.dp))
         Text(
-            value,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            "Darkest 启动器",
+            style = MaterialTheme.typography.titleLarge,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         )
+        Spacer(Modifier.height(10.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            StatusPill(versionName)
+            StatusPill(gameStatus, positive = packInstalled)
+        }
     }
 }
 
+/** 外链行：标题 + 地址（可换行）+ 跳转图标，整行可点 */
 @Composable
-private fun AboutLinkRow(label: String, value: String, onClick: () -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            value,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun CreditLine(name: String, role: String) {
-    Text(name, style = MaterialTheme.typography.bodySmall)
-    Text(
-        role,
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+private fun LinkRow(label: String, url: String, onClick: () -> Unit) {
+    SettingsRow(
+        title = label,
+        subtitle = url,
+        onClick = onClick,
+        trailing = {
+            Icon(
+                Icons.AutoMirrored.Filled.ExitToApp,
+                contentDescription = "打开链接",
+                modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
     )
 }
 
 @Composable
-private fun SectionLabel(text: String) {
+private fun CreditLine(name: String, role: String) {
+    Text(name, style = MaterialTheme.typography.bodyMedium)
     Text(
-        text,
-        style = MaterialTheme.typography.labelMedium,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 1.4.sp,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 4.dp, top = 14.dp),
+        role,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }
 
@@ -763,72 +495,55 @@ private fun GamePadSettings() {
     var shoulder by remember { mutableStateOf(GamePadOverlay.shoulderOn(ctx)) }
     var haptics by remember { mutableStateOf(GamePadOverlay.hapticsOn(ctx)) }
 
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("虚拟手柄", style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.weight(1f))
-            CompactSwitch(
-                checked = on,
-                onCheckedChange = {
-                    on = it
-                    GamePadOverlay.setEnabled(ctx, it)
-                },
-            )
-        }
-        if (on) {
-            GamePadGroupRow("方向键", stick) {
-                stick = it
-                GamePadOverlay.setDpad(ctx, it)
-            }
-            GamePadGroupRow("ABXY", face) {
-                face = it
-                GamePadOverlay.setFace(ctx, it)
-            }
-            GamePadGroupRow("肩键", shoulder) {
-                shoulder = it
-                GamePadOverlay.setShoulder(ctx, it)
-            }
-            GamePadGroupRow("震动反馈", haptics) {
-                haptics = it
-                GamePadOverlay.setHaptics(ctx, it)
-            }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("布局与大小", style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = {
-                    ctx.startActivity(Intent(ctx, PadLayoutActivity::class.java))
-                }) { Text("调整") }
-            }
-            Spacer(Modifier.height(6.dp))
-        }
-    }
-}
-
-@Composable
-private fun GamePadGroupRow(
-    title: String,
-    checked: Boolean,
-    onChange: (Boolean) -> Unit,
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 30.dp, end = 16.dp),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium)
-        }
-        CompactSwitch(checked = checked, onCheckedChange = onChange)
-    }
+    SwitchRow(
+        title = "虚拟手柄",
+        checked = on,
+        onCheckedChange = {
+            on = it
+            GamePadOverlay.setEnabled(ctx, it)
+        },
+    )
+    if (!on) return
+    SettingsDivider()
+    SwitchRow(
+        title = "方向键",
+        checked = stick,
+        onCheckedChange = {
+            stick = it
+            GamePadOverlay.setDpad(ctx, it)
+        },
+    )
+    SwitchRow(
+        title = "ABXY",
+        checked = face,
+        onCheckedChange = {
+            face = it
+            GamePadOverlay.setFace(ctx, it)
+        },
+    )
+    SwitchRow(
+        title = "肩键",
+        checked = shoulder,
+        onCheckedChange = {
+            shoulder = it
+            GamePadOverlay.setShoulder(ctx, it)
+        },
+    )
+    SwitchRow(
+        title = "震动反馈",
+        checked = haptics,
+        onCheckedChange = {
+            haptics = it
+            GamePadOverlay.setHaptics(ctx, it)
+        },
+    )
+    SettingsDivider()
+    SettingsRow(
+        title = "布局与大小",
+        trailing = {
+            TextButton(onClick = {
+                ctx.startActivity(Intent(ctx, PadLayoutActivity::class.java))
+            }) { Text("调整") }
+        },
+    )
 }
