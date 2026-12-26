@@ -181,7 +181,8 @@ fun GameSettingsScreen(
                     SettingsDivider()
                     SwitchRow(
                         title = "副本侧栏（实验）",
-                        subtitle = if (useWide && !sidebar) "先关闭全屏适配" else null,
+                        subtitle = if (useWide && !sidebar) "先关闭全屏适配"
+                            else "关闭虚拟手柄后可在两侧黑边操作。战斗时长按目标上下滑动，松手确认。",
                         checked = sidebar,
                         enabled = !useWide || sidebar,
                         onCheckedChange = {

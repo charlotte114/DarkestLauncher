@@ -39,7 +39,7 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
 
     fun draw(
         canvas: Canvas, panels: RaidPanels, left: Boolean, width: Float,
-        scroll: Float, pressed: BattleAction?, monster: MonsterPress?,
+        scroll: Float, pressed: BattleAction?, monster: MonsterPress?, passReady: Boolean,
     ) = with(canvas) {
         half = width / 2f
         background(left)
@@ -51,15 +51,16 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
         when {
             left && explore != null -> party(explore, pressed)
             !left && panels.showingDetails -> details(explore?.details ?: battle?.details, exploring)
-            battle != null -> battlePanel(battle, left, panels.input == null, scroll, pressed, monster)
+            battle != null -> battlePanel(battle, left, panels.input == null, scroll, pressed, monster, passReady)
             else -> idle(left)
         }
         if (!left) {
             if (exploring) {
                 interact(explore?.interaction != null, pressed == BattleAction.Interact)
             }
+            if (monster?.aiming == true) return@with cancelAim(pressed == BattleAction.Cancel)
             val gap = if (battle == null) 0f else min(54f, (half - 8f) * .5f)
-            if (battle != null) cancel(-gap, battle.tap(BattleAction.Cancel) != null, pressed == BattleAction.Cancel)
+            if (battle != null) cancel(-gap, battle.allows(BattleAction.Cancel), pressed == BattleAction.Cancel)
             torch(gap, panels.input?.torch, pressed == BattleAction.Torch)
         }
     }
@@ -128,23 +129,30 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
     }
 
     private fun Canvas.battlePanel(
-        s: BattleSnapshot, left: Boolean, waiting: Boolean, scroll: Float, pressed: BattleAction?, monster: MonsterPress?,
+        s: BattleSnapshot, left: Boolean, waiting: Boolean, scroll: Float, pressed: BattleAction?,
+        monster: MonsterPress?, passReady: Boolean,
     ) {
         val moving = s.selected == s.skills.size
         val team = !left && (moving || s.friendly)
         if (left) {
             heroCrest(art.hero(s.actor.id), waiting)
-        } else if (monster?.previewing == true) {
+        } else if (monster?.aiming == true && monster.target != null) {
             // 手指可能盖住整张卡，提示和站位放在列表上方，不挡原版属性栏。
-            s.targets.singleOrNull { it.guid == monster.target.guid }?.let {
-                pennant(0f, 45f, it.rankLabel, team = false, active = true)
+            s.targets.singleOrNull { it.guid == monster.target?.guid }?.let {
+                pennant(0f, 45f, it.rankLabel, team, active = true)
             }
-            label(if (s.area) "松手群攻" else "松手施放", 0f, 104f, 30f, GOLD)
-            label("滑出取消", 0f, 148f, 26f, BONE)
+            val hint = when {
+                moving -> "松手移动"
+                s.area && !team -> "松手群攻"
+                else -> "松手施放"
+            }
+            label(hint, 0f, 104f, 30f, GOLD)
+            label("滑动换目标", 0f, 148f, 26f, BONE)
         } else {
             targetCrest(team, waiting || monster?.cancelled == true)
             val title = when {
                 monster?.cancelled == true -> "已取消"
+                monster?.aiming == true -> "松手取消"
                 waiting -> "行动中"
                 moving -> "选择位置"
                 s.area -> if (team) "我方全体" else "敌方全体"
@@ -179,7 +187,12 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
             val gap = min(52f, (half - 8f) * .5f)
             button(-gap, 974f, art.ability(s.actor.id, "generic_move"), "移动", s.moveEnabled,
                 moving, pressed == BattleAction.Move, small = true)
-            button(gap, 974f, art.ability(s.actor.id, "generic_pass"), "跳过", s.passEnabled,
+            val pass = when {
+                !s.passEnabled -> "跳过"
+                passReady -> "松手跳过"
+                else -> "长按跳过"
+            }
+            button(gap, 974f, art.ability(s.actor.id, "generic_pass"), pass, s.passEnabled,
                 false, pressed == BattleAction.Pass, small = true)
         }
     }
@@ -438,7 +451,8 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
             line(cx, cy - 1f, cx, cy + 6f, INK, 4f)
         }
         val compact = small || subtitle != null
-        label(name, 0f, if (compact) 65f else r + 27f, if (compact) 26f else 28f, color)
+        val limit = if (small && x != 0f) 96f else min(206f, half * 2 - 18f)
+        label(name, 0f, if (compact) 65f else r + 27f, if (compact) 26f else 28f, color, limit)
         if (subtitle != null) label(subtitle, 0f, 97f, 23f, if (enabled) BRASS else ASH)
         restoreToCount(saved)
     }
@@ -569,6 +583,17 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
             }
             if (enabled && half >= 93f) pointers(74f, BRASS)
         }
+    }
+
+    private fun Canvas.cancelAim(pressed: Boolean) {
+        val saved = save()
+        translate(0f, FOOTER_Y)
+        val w = min(99f, half - 11f)
+        drawRect(-w, -61f, w, 61f, ink(if (pressed) 0x48110b else 0x170c0a))
+        frame(w, 61f, if (pressed) GOLD else 0x932e1d, pressed)
+        for (d in signs) line(-20f, -21f + d * 20f, 20f, -21f - d * 20f, if (pressed) GOLD else 0xc35636, 10f)
+        label("取消", 0f, 30f, 33f, if (pressed) GOLD else BONE)
+        restoreToCount(saved)
     }
 
     private fun Canvas.cancel(x: Float, enabled: Boolean, pressed: Boolean) {

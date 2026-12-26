@@ -20,7 +20,10 @@ internal object BattleEvents {
     external fun dim(version: Int): Boolean
     external fun hover(version: Int, x: Int, y: Int): Boolean
     external fun endHover()
-    external fun armCancel(version: Int, guid: Int, slot: Int): Boolean
+    external fun submit(version: Int, action: Int, actor: Int, selected: Int, slot: Int,
+                        target: Int, rank: Int, count: Int, round: Int, turn: Int, phase: Int,
+                        points: Int, food: Int, amount: Int, key: Int, mode: Int, party: IntArray,
+                        area: Long, prop: Long, monsterClass: Long): Boolean
     external fun clearPending()
     external fun copy(address: Long, size: Int): ByteArray?
 }
@@ -127,26 +130,15 @@ internal class BattleSubscription(
         worker.post {
             if (closed || reader == null) return@post
             val version = BattleEvents.version()
-            val first = read(version)
-            fun finish(state: RaidState, stable: Boolean) {
-                ui.post {
-                    if (!closed) {
-                        val latest = version == BattleEvents.version()
-                        val valid = if (stable && latest) shown.confirmed(state) else null
-                        result(valid)
-                        if (valid == null && latest) update(state)
-                    }
+            val state = read(version)
+            ui.post {
+                if (!closed) {
+                    val latest = version == BattleEvents.version()
+                    val valid = if (latest) shown.confirmed(state)?.takeIf { it.allows(action) } else null
+                    result(valid)
+                    if (valid == null && latest) update(state)
                 }
             }
-            if (first is ExploreSnapshot && (action == BattleAction.Interact || action is BattleAction.Hero)) {
-                // 停步时相机会继续滑动。对本次点击做一次双读，必须是同一目标且投影已停稳。
-                worker.postDelayed({
-                    if (!closed && reader != null) {
-                        val last = read(version)
-                        finish(last, last is ExploreSnapshot && first.confirmed(last) != null && first.tap(action) == last.tap(action))
-                    }
-                }, 40L)
-            } else finish(first, true)
         }
     }
 

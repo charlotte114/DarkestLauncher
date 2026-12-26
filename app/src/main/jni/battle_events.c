@@ -11,6 +11,7 @@
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
+#include "raid_actions.h"
 
 #define JNI(name) Java_moe_ddlauncher_battle_BattleEvents_##name
 #define FORMAT_SLOT 0x119d068  // NSO 的 vsnprintf 导入，PLT 0xe65a20
@@ -18,6 +19,8 @@
 #define RAID_READY_FORMAT 0xebda77 // as_raid_start_done_loading - RaidStartDoneLoading() %f
 #define RAID_DELETE_SLOT 0x1186ff0 // RaidDisplay 虚表 +8，离开副本时由 0x8dc5c4 调用
 #define RAID_DELETE_CALL 0xd504f0
+#define UPDATE_SLOT 0x1187040  // RaidDisplay::Update，仅单次提交期间接入
+#define UPDATE_CALL 0xd54370
 #define PANEL_VTABLE 0x11835c8  // Panel_Banner::ShowBattle 的技能点击回调 (std::function<void()>)
 #define PANEL_SLOT (PANEL_VTABLE + 0x30)
 #define PANEL_CALL 0xd00ee0
@@ -62,7 +65,10 @@ static int events = -1;
 static int transfer[2];
 static atomic_uint serial;
 static atomic_uint_fast64_t dim_request;
-static atomic_uint_fast64_t cancel_request, cancel_target;
+static void (*update_raid)(void *, float);
+static struct { Request action; uint32_t version, start; } pending;
+enum { IDLE, FILLING, READY, CLAIMED };
+static atomic_int pending_state;
 static atomic_uint_fast64_t hover_position;
 typedef struct { float x, y; } ScreenPoint;
 typedef struct { float x, y, z; } WorldPoint;
@@ -90,36 +96,8 @@ static int on_format(char *dst, size_t size, const char *fmt, void *args) {
     return result;
 }
 
-// 只处理由原版按钮实际派发的那一次点击。普通战斗重复点是重选；0xd0106c 的
-// 同槽切换分支才是取消。核对版本、英雄和原生槽后，仅修改本次回调的栈上副本。
-// 不改原按钮、技能指针、行动状态或输入冷却，原版未派发回调时不做任何事。
-static int cancel_click(const unsigned char *click) {
-    uint_fast64_t request = atomic_load_explicit(&cancel_request, memory_order_acquire);
-    if (!request) return 0;
-    uint64_t target = atomic_load_explicit(&cancel_target, memory_order_relaxed);
-    if (!atomic_compare_exchange_strong(&cancel_request, &request, 0) ||
-        millis() - (uint32_t)request >= 150 || (request >> 32) != atomic_load(&serial) ||
-        *(const uintptr_t *)click != base + PANEL_VTABLE || click[0x18] != 1 ||
-        *(const uint32_t *)(click + 0x14) != (uint32_t)target) return 0;
-    // 与此回调在同一引擎线程，Raid 和当前英雄正是回调要使用的对象，不跨帧保留。
-    const unsigned char *raid = *(const unsigned char **)(base + 0xb1a23990);
-    if (!raid || *(const int *)(raid + 0x4ac0) != 30 || (raid[0x48fc] & 1) ||
-        *(const int *)(raid + 0x5098) != 0) return 0;
-    const unsigned char *hero = *(const unsigned char **)(raid + 0x3e8);
-    return hero && hero == *(const unsigned char **)(raid + 0x4920) &&
-        *(const uintptr_t *)hero == base + 0x11695c8 && *(const uintptr_t *)(hero + 0x8e0) &&
-        *(const uint32_t *)(hero + 0x12f4) == (target >> 32) &&
-        *(const uint32_t *)(hero + 0x13a0) == (uint32_t)target;
-}
-
+// 中央区域原版触摸不受侧栏影响。
 static void on_select(void *closure) {
-    // 0xd00ea0 复制完整 0x20 字节；+0x14 为原生索引，+0x18 为重复点击保留选择。
-    _Alignas(8) unsigned char toggle[0x20];
-    if (cancel_click(closure)) {
-        memcpy(toggle, closure, sizeof(toggle));
-        toggle[0x18] = 0;
-        closure = toggle;
-    }
     select_skill(closure);
     notify(); // 同一回合换技能或取消可能仍然处于 30，不会触发状态迁移。
 }
@@ -231,6 +209,13 @@ JNIEXPORT void JNICALL JNI(endHover)(JNIEnv *env, jobject self) {
     if (base) end_hover();
 }
 
+// 0x8f1198–0x8f12c0 把主键状态转成当帧的按下、持续、释放。原版按钮队列清空后
+// 这些标记仍能识别同帧输入。0x964208 检查显示过渡。不要把双击计时当成冷却。
+static bool input_idle(void *display) {
+    return display && ptr(base, 0xb1a1f668) == (uintptr_t)display && f32((uintptr_t)display, 0xc) <= 0 &&
+        !u8(base, 0x27dc8f9) && !u8(base, 0x257a70e) && !u8(base, 0x257a70f) && !u8(base, 0x257a710);
+}
+
 // 触屏下滑火把在走廊会同时触发前进。只在点击时借一次原版火把面板的输入处理，
 // 进入后立即还原分发表，不安装逐帧查询。0xcbbee0 设置的是单次减光输入 +0xc4；
 // 0xcbccf0 仍由引擎检查许可、执行并清除。绝不写亮度、整灭(+0xc5)或消耗火把(+0xc6)。
@@ -246,8 +231,7 @@ static void on_light(void *overlay, const void *settings, const void *modifier, 
     unsigned char *input = (unsigned char *)overlay + 0xc4;
     int send = armed && request && millis() - (uint32_t)request < 150 &&
         (request >> 32) == atomic_load_explicit(&serial, memory_order_acquire) &&
-        *(uintptr_t *)overlay == base + LIGHT_VTABLE && display &&
-        *(uintptr_t *)(base + 0xb1a1f668) == (uintptr_t)display &&
+        *(uintptr_t *)overlay == base + LIGHT_VTABLE && input_idle(display) &&
         !input[0] && !input[1] && !input[2];
     if (send) input[0] = 1;
     render_light(overlay, settings, modifier, display);
@@ -270,20 +254,62 @@ JNIEXPORT jboolean JNICALL JNI(dim)(JNIEnv *env, jobject self, jint version) {
     return JNI_FALSE;
 }
 
-JNIEXPORT jboolean JNICALL JNI(armCancel)(JNIEnv *env, jobject self, jint version, jint guid, jint slot) {
-    (void)env; (void)self;
-    if (!base || slot < 0 || slot > 7 || atomic_load(&cancel_request) ||
-        (uint32_t)version != atomic_load_explicit(&serial, memory_order_acquire) ||
-        __atomic_load_n((uintptr_t *)(base + PANEL_SLOT), __ATOMIC_ACQUIRE) != (uintptr_t)on_select) return JNI_FALSE;
-    // 唯一生产者是主线程。消费者先读目标再用 CAS 认领，失焦或撤销后的旧请求不能复用。
-    atomic_store(&cancel_target, ((uint64_t)(uint32_t)guid << 32) | (uint32_t)slot);
-    atomic_store_explicit(&cancel_request, ((uint64_t)(uint32_t)version << 32) | millis(), memory_order_release);
-    return JNI_TRUE;
+// 0x8b19d8 → 0xe62044，原版按钮队列已处理完毕，尚未进入本次副本更新。
+// 主线程只发布一条请求。游戏线程独占读取，先撤钩再调用原版，绝不挂起等待许可或重放。
+static void on_update(void *display, float dt) {
+    int ready = READY;
+    bool claimed = atomic_compare_exchange_strong(&pending_state, &ready, CLAIMED);
+    if (claimed) {
+        if (swap(base + UPDATE_SLOT, (uintptr_t)on_update, (uintptr_t)update_raid) &&
+            millis() - pending.start < 150 && pending.version == atomic_load(&serial) && input_idle(display) &&
+            __atomic_load_n((uintptr_t *)(base + PANEL_SLOT), __ATOMIC_ACQUIRE) == (uintptr_t)on_select) {
+            dispatch_action(base, (uintptr_t)display, &pending.action);
+        }
+        atomic_store(&pending_state, IDLE);
+    }
+    update_raid(display, dt);
+    if (claimed) notify(); // 选队员、取消、被拒绝等情况可能没有状态迁移。
+}
+
+static bool offer(uint32_t version, const Request *action) {
+    int idle = IDLE;
+    if (!base || version != atomic_load(&serial) ||
+        __atomic_load_n((uintptr_t *)(base + PANEL_SLOT), __ATOMIC_ACQUIRE) != (uintptr_t)on_select ||
+        !atomic_compare_exchange_strong(&pending_state, &idle, FILLING)) return false;
+    pending.action = *action;
+    pending.version = version;
+    pending.start = millis();
+    // 发布前先确认占有原槽。游戏线程若正好经过 FILLING，只透传更新，不会取走半条请求。
+    bool installed = swap(base + UPDATE_SLOT, (uintptr_t)update_raid, (uintptr_t)on_update);
+    atomic_store(&pending_state, installed ? READY : IDLE);
+    return installed;
+}
+
+JNIEXPORT jboolean JNICALL JNI(submit)(JNIEnv *env, jobject self, jint version, jint action,
+        jint actor, jint selected, jint slot, jint target, jint rank, jint count, jint round, jint turn,
+        jint phase, jint points, jint food, jint amount, jint key, jint mode, jintArray party,
+        jlong area, jlong prop, jlong monster_class) {
+    (void)self;
+    if (!party || action < SKILL || action > REST) return JNI_FALSE;
+    int n = (*env)->GetArrayLength(env, party);
+    if (n < 1 || n > 4) return JNI_FALSE;
+    Request q = {.action = action, .actor = actor, .selected = selected, .slot = slot,
+        .target = target, .rank = rank, .count = count, .round = round, .turn = turn,
+        .phase = phase, .points = points, .food = food, .amount = amount, .key = key, .mode = mode,
+        .area = area, .prop = prop, .monster_class = monster_class, .party_size = n};
+    (*env)->GetIntArrayRegion(env, party, 0, n, q.party);
+    return !(*env)->ExceptionCheck(env) && offer((uint32_t)version, &q);
+}
+
+static void cancel_action(void) {
+    int ready = READY;
+    if (atomic_compare_exchange_strong(&pending_state, &ready, IDLE))
+        swap(base + UPDATE_SLOT, (uintptr_t)on_update, (uintptr_t)update_raid);
 }
 
 JNIEXPORT void JNICALL JNI(clearPending)(JNIEnv *env, jobject self) {
     (void)env; (void)self;
-    atomic_store(&cancel_request, 0);
+    cancel_action();
     if (base) cancel_dim();
 }
 
@@ -334,6 +360,7 @@ JNIEXPORT jlong JNICALL JNI(install)(JNIEnv *env, jobject self) {
     if ((base && b != base) || !dladdr((void *)target, &info) || !info.dli_sname ||
         strcmp(info.dli_sname, "nx_vsnprintf") || (uintptr_t)info.dli_saddr != target ||
         *(uintptr_t *)(b + PANEL_VTABLE + 0x18) != b + 0xd00ea0 || // 32 字节按钮回调复制器
+        *(uintptr_t *)(b + UPDATE_SLOT) != b + UPDATE_CALL ||
         *(uintptr_t *)(b + LIGHT_SLOT) != b + LIGHT_CALL ||
         *(uintptr_t *)(b + LIGHT_VTABLE + 0x20) != b + 0xcbbe30 ||
         *(uintptr_t *)(b + 0x11488f0 + 8 * 8) != b + 0xeda388 || // as_raid_update
@@ -359,6 +386,7 @@ JNIEXPORT jlong JNICALL JNI(install)(JNIEnv *env, jobject self) {
         camp_resume = (void *)(b + CAMP_RESUME_CALL);
         camp_outro = (void *)(b + CAMP_OUTRO_CALL);
         render_light = (void *)(b + LIGHT_CALL);
+        update_raid = (void *)(b + UPDATE_CALL);
         unproject = (void *)(b + UNPROJECT_CALL);
         torch_modified = (void *)(b + TORCH_CALL);
         set_active = (void *)(b + PROP_CALL);
@@ -369,8 +397,8 @@ JNIEXPORT jlong JNICALL JNI(install)(JNIEnv *env, jobject self) {
 
 JNIEXPORT void JNICALL JNI(uninstall)(JNIEnv *env, jobject self) {
     (void)env; (void)self;
-    atomic_store(&cancel_request, 0);
     if (base && locate() == base) {
+        cancel_action();
         end_hover();
         cancel_dim();
         restore_slots(base);
