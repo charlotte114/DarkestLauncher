@@ -57,7 +57,7 @@
 
 ### 标签签名
 
-只有标签构建的签名步骤读取以下 Actions Secrets。请限制发布标签的创建权限，只给已审核的提交打标签。
+标签构建始终输出已对齐的 `-unsigned.apk`，可下载后用原密钥离线签名。要启用自动签名，请在 **Settings → Environments** 创建 `android-release`，限制为发布标签，设置审批人，并只在该环境内添加以下 Secrets。签名任务使用独立的运行器，只下载本次构建产物，不检出仓库或执行项目脚本。
 
 | Secret | 内容 |
 | --- | --- |
@@ -66,11 +66,11 @@
 | `ANDROID_KEY_ALIAS` | 签名密钥别名 |
 | `ANDROID_KEY_PASSWORD` | 密钥口令 |
 
-四项都留空时生成已对齐的 `-unsigned.apk`，需用原签名离线签署后才能安装。只填部分或签名验证失败会终止构建。上游正式仓库还会核对签名证书与 `v1.8` 一致，保证可覆盖安装。
+四项都留空时跳过签名，配置不完整或验证失败会使签名任务失败。签名成功后会额外生成可安装的 `DarkestLauncher-X.Y.apk` 和校验文件。上游正式仓库还会核对签名证书与 `v1.8` 一致。fork 的标签包沿用正式包名，签名不同无法覆盖安装，默认不检查上游更新。
 
-## 本地构建
+## 构建
 
-需要 JDK 17、Android SDK 36、Android NDK `27.2.12479018`，打完整包还需 Python 3.10+。
+本地编译需要 JDK 17、Android SDK 36、Android NDK `27.2.12479018`，打完整包还需 Python 3.10+。
 
 ```bash
 git clone https://github.com/charlotte114/DarkestLauncher.git

@@ -14,6 +14,7 @@ val githubBuild = providers.gradleProperty("githubBuild").isPresent
 val ref = if (githubBuild) requireNotNull(System.getenv("GITHUB_REF")) else ""
 val releaseTag = ref.takeIf { it.startsWith("refs/tags/") }
 val preview = githubBuild && releaseTag == null
+val upstreamUpdates = !githubBuild || (!preview && System.getenv("GITHUB_REPOSITORY") == "charlotte114/DarkestLauncher")
 val versionPattern = Regex("""([1-9]\d{0,3})\.(0|[1-9]\d{0,2})(?:\.(0|[1-9]\d{0,2}))?""")
 // fork 可能没有上游标签。只在预览构建中查找当前提交可达的正式版本。
 val latestTag = if (preview) {
@@ -66,6 +67,7 @@ android {
         versionCode = if (preview) runNumber else releaseCode.toInt()
         versionName = "2.2.1" // 供第三方工具识别移植运行时，与启动器版本分开
         buildConfigField("boolean", "IS_PREVIEW", preview.toString())
+        buildConfigField("boolean", "UPSTREAM_UPDATES", upstreamUpdates.toString())
         buildConfigField("String", "LAUNCHER_VERSION", "\"$launcherVersion\"")
         buildConfigField("String", "BUILD_RUN", "\"$run\"")
         buildConfigField("String", "BUILD_COMMIT", "\"$commit\"")

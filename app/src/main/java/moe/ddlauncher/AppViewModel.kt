@@ -266,8 +266,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 手动点设置里的「检查更新」走 prompt = false，只更新设置页那一块状态。
      */
     fun checkLauncherUpdate(prompt: Boolean) {
-        // CI 预览包独立安装，不能用正式版 Release 覆盖更新。
-        if (BuildConfig.IS_PREVIEW || _state.value.launcherUpdate.busy) return
+        // 预览包使用独立包名，fork 标签包的签名也可能与上游不同。
+        if (!BuildConfig.UPSTREAM_UPDATES || _state.value.launcherUpdate.busy) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             // 启动时静默检查：别把「正在检查」的文案塞进设置页，用户还没打开它

@@ -11,6 +11,8 @@ class BuildInfoTest {
         assertEquals("2.2.1", BuildConfig.VERSION_NAME)
         assertEquals(BuildConfig.APPLICATION_ID, Game.PKG)
         val version = AppViewModel.LAUNCHER_VERSION
+        val upstream = BuildConfig.BUILD_URL.startsWith("https://github.com/charlotte114/DarkestLauncher/")
+        assertEquals(BuildConfig.BUILD_URL.isEmpty() || (upstream && !BuildConfig.IS_PREVIEW), BuildConfig.UPSTREAM_UPDATES)
         if (BuildConfig.IS_PREVIEW) {
             assertEquals("com.darkestdungeon.launcher.ci", Game.PKG)
             assertEquals("DarkestSaves-CI", Game.saveBackups)

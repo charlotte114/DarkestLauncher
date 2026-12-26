@@ -224,7 +224,7 @@ fun SettingsScreen(
                         title = "当前版本",
                         subtitle = state.versionName.ifBlank { "—" },
                         trailing = {
-                            if (BuildConfig.IS_PREVIEW) {
+                            if (!BuildConfig.UPSTREAM_UPDATES) {
                                 TextButton(onClick = { openLink(ctx, BuildConfig.BUILD_URL) }) { Text("查看构建") }
                             } else {
                                 OutlinedButton(
