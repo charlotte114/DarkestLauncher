@@ -1,6 +1,7 @@
 package moe.ddlauncher
 
 import android.content.Context
+import okhttp3.Call
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -13,6 +14,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import top.apricityx.workshop.steam.protocol.executeForwarded
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -148,12 +150,16 @@ object WattAccelerator {
             else forwardTargets.indices.map { copy(forwardTargets = forwardTargets.drop(it)) }
     }
 
-    private data class CacheEntry(val route: Route, val atMs: Long, val cooldownUntil: Long = 0L)
+    private class Routes {
+        // 所有项目来自同一个配置响应，网页、图片、API 和启动预热只取一次。
+        val config = WattConfigCache(TTL_MS, COOLDOWN_MS, load = ::fetchRoutes)
+        val cooldowns = ConcurrentHashMap<String, Long>()
+    }
 
-    private val cache = ConcurrentHashMap<String, CacheEntry>()
+    @Volatile private var routes = Routes()
     private val bypassHosts = ConcurrentHashMap.newKeySet<String>()
     private val dns = WattDns()
-    private var context: Context? = null
+    @Volatile private var context: Context? = null
 
     private fun log(message: String) {
         context?.let { DdLog.i(it, TAG, message) }
@@ -169,7 +175,8 @@ object WattAccelerator {
         ctx.getSharedPreferences("ddlauncher", Context.MODE_PRIVATE).edit()
             .putBoolean("watt_accel", on).apply()
         if (!on) {
-            cache.clear()
+            // 旧配置请求即使稍后成功也只会写回旧实例，不阻塞设置页。
+            routes = Routes()
             bypassHosts.clear()
         }
     }
@@ -179,25 +186,24 @@ object WattAccelerator {
 
     /** 给任意客户端挂上加速拦截器；没初始化过就原样返回 */
     fun decorate(builder: OkHttpClient.Builder): OkHttpClient.Builder {
-        val ctx = context ?: return builder
-        if (!isEnabled(ctx)) return builder
+        if (context == null) return builder
         return builder.addInterceptor(Interceptor { chain ->
             val request = chain.request()
             val host = request.url.host.lowercase()
-            if (!enabled() || profiles.none { host in it.hosts }) return@Interceptor chain.proceed(request)
-            val route = resolve(host) ?: return@Interceptor chain.proceed(request)
-            if (route.forwardTargets.isEmpty()) return@Interceptor chain.proceed(request)
+            val profile = profileOf(host) ?: return@Interceptor chain.proceed(request)
+            val state = routes
+            if (!enabled()) return@Interceptor chain.proceed(request)
+            val route = resolve(profile, state) ?: return@Interceptor chain.proceed(request)
+            if (state !== routes || !enabled()) return@Interceptor chain.proceed(request)
+            val call = chain.call()
             try {
-                val response = executeWithRedirects(request, host, route)
-                cache.computeIfPresent(profileOf(host)?.name ?: "") { _, e -> e.copy(cooldownUntil = 0L) }
+                val response = executeWithRedirects(request, call, route)
+                state.cooldowns.remove(profile.name)
                 response
             } catch (e: IOException) {
-                log("加速 ${request.url} 失败，回退直连：${e.message}")
-                profileOf(host)?.let { p ->
-                    cache[p.name] = (cache[p.name] ?: CacheEntry(route, 0L)).copy(
-                        cooldownUntil = System.currentTimeMillis() + COOLDOWN_MS,
-                    )
-                }
+                if (call.isCanceled()) throw e
+                log("加速 $host 失败，回退直连：${e.javaClass.simpleName}")
+                state.cooldowns[profile.name] = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(COOLDOWN_MS)
                 chain.proceed(request)
             }
         })
@@ -207,13 +213,19 @@ object WattAccelerator {
         context = ctx.applicationContext
     }
 
+    /** 只预热公共节点配置，不连接账户或发送搜索请求。调用方使用 IO 线程。 */
+    internal fun warmRoutes() {
+        val state = routes
+        if (enabled()) state.config.get()
+    }
+
     // ---------------- 实际发请求 ----------------
 
-    private fun executeWithRedirects(initial: Request, originalHost: String, route: Route): Response {
+    private fun executeWithRedirects(initial: Request, parent: Call, route: Route): Response {
         var current = initial
         var hops = 0
         while (true) {
-            val response = executeWithCandidates(current, route)
+            val response = executeWithCandidates(current, parent, route)
             val target = redirectTarget(response, current)
             if (target == null) {
                 return response.newBuilder().request(current).build()
@@ -241,9 +253,10 @@ object WattAccelerator {
         }
     }
 
-    private fun executeWithCandidates(request: Request, route: Route): Response {
+    private fun executeWithCandidates(request: Request, parent: Call, route: Route): Response {
         var lastError: IOException? = null
         for (candidate in route.candidates()) {
+            if (parent.isCanceled()) throw IOException("Canceled")
             try {
                 dns.register(candidate)
                 candidate.networkHosts
@@ -254,7 +267,7 @@ object WattAccelerator {
                     .url(network)
                     .header("Host", request.url.host)
                     .build()
-                val response = directClient.newCall(forwarded).execute()
+                val response = directClient.newCall(forwarded).executeForwarded(parent)
                 if (candidate.matches(request.url.host) && response.code in RETRYABLE_CODES) {
                     val code = response.code
                     response.close()
@@ -282,35 +295,9 @@ object WattAccelerator {
     private fun profileOf(host: String): Profile? =
         profiles.firstOrNull { host.lowercase() in it.hosts }
 
-    private fun resolve(host: String): Route? {
-        val profile = profileOf(host) ?: return null
-        val now = System.currentTimeMillis()
-        val entry = cache[profile.name]
-        if (entry != null) {
-            if (now < entry.cooldownUntil) return null
-            if (now - entry.atMs < TTL_MS && entry.route.matches(host)) return entry.route
-        }
-        val fetched = fetchRoute(profile)
-        if (fetched != null) {
-            cache[profile.name] = CacheEntry(fetched, now)
-            log(
-                "加速路线 ${profile.name} 节点=${fetched.forwardTargets.joinToString(";")} " +
-                    "假SNI=${fetched.fakeServerName.ifBlank { "-" }} 忽略证书=${fetched.ignoreSsl}",
-            )
-            return fetched
-        }
-        val stale = entry?.route?.takeIf { it.matches(host) }
-        if (stale != null) {
-            cache[profile.name] = entry.copy(atMs = now)
-            return stale
-        }
-        val bootstrap = bootstrapRoute(profile)
-        if (bootstrap != null) {
-            log("加速配置取不到，用内置节点 ${profile.name}")
-            cache[profile.name] = CacheEntry(bootstrap, now)
-            return bootstrap
-        }
-        return null
+    private fun resolve(profile: Profile, state: Routes): Route? {
+        state.cooldowns[profile.name]?.let { if (System.nanoTime() < it) return null }
+        return state.config.get()?.get(profile.name) ?: bootstrapRoute(profile)
     }
 
     private fun bootstrapRoute(profile: Profile): Route? =
@@ -331,20 +318,19 @@ object WattAccelerator {
         val fakeServerName: String,
     )
 
-    private fun fetchRoute(profile: Profile): Route? {
+    private fun fetchRoutes(): Map<String, Route>? {
         val projects = fetchProjects() ?: return null
-        val matched = projects.firstOrNull { project ->
-            project.patterns.any { pattern -> profile.hosts.any { hostMatches(pattern, it) } }
-        } ?: run {
-            log("Watt 没有覆盖 ${profile.hosts.joinToString()} 的项目")
-            return null
-        }
-        return Route(
-            logicalHosts = profile.hosts,
-            forwardTargets = matched.targets,
-            ignoreSsl = matched.ignoreSsl,
-            fakeServerName = matched.fakeServerName,
-        )
+        return profiles.mapNotNull { profile ->
+            val matched = projects.firstOrNull { project ->
+                project.patterns.any { pattern -> profile.hosts.any { hostMatches(pattern, it) } }
+            } ?: return@mapNotNull null
+            profile.name to Route(
+                logicalHosts = profile.hosts,
+                forwardTargets = matched.targets,
+                ignoreSsl = matched.ignoreSsl,
+                fakeServerName = matched.fakeServerName,
+            )
+        }.toMap().takeIf { it.isNotEmpty() }
     }
 
     private fun fetchProjects(): List<Project>? = runCatching {
@@ -472,4 +458,25 @@ object WattAccelerator {
         }
         true
     }.getOrDefault(false)
+}
+
+/** 同时到达的 OkHttp 拦截器只取一次节点配置。更新失败时短暂延用旧配置。 */
+internal class WattConfigCache<T : Any>(
+    private val ttlMs: Long,
+    private val retryMs: Long,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val load: () -> T?,
+) {
+    private var value: T? = null
+    private var refreshAt: Long = Long.MIN_VALUE
+
+    @Synchronized
+    fun get(): T? {
+        if (nowMs() >= refreshAt) {
+            val next = load()
+            if (next != null) value = next
+            refreshAt = nowMs() + if (next != null) ttlMs else retryMs
+        }
+        return value
+    }
 }

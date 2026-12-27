@@ -10,6 +10,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,10 +63,6 @@ class MainActivity : ComponentActivity() {
                 var showSettings by remember { mutableStateOf(false) }
                 var showGameSettings by remember { mutableStateOf(false) }
 
-                LaunchedEffect(Unit) { vm.loadWorkshopInstalled() }
-
-                // 启动时后台预热工坊：CM 节点目录 + 登录 token，进工坊页少等几十秒
-                LaunchedEffect(Unit) { vm.warmWorkshop() }
 
                 // 启动时静默查一次启动器更新：有新版本才弹窗，忽略过的版本或没网都不打扰
                 LaunchedEffect(Unit) { vm.checkLauncherUpdate(prompt = true) }
@@ -250,6 +252,16 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                state.operationError?.let { message ->
+                    AlertDialog(
+                        onDismissRequest = vm::dismissOperationError,
+                        title = { Text("操作未完成") },
+                        text = { Text(message, Modifier.verticalScroll(rememberScrollState())) },
+                        confirmButton = {
+                            TextButton(onClick = vm::dismissOperationError) { Text("知道了") }
+                        },
+                    )
+                }
                 if (login.open) {
                     SteamLoginDialog(
                         state = login,
@@ -287,7 +299,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         DdLog.i(applicationContext, "app", "回到前台")
-        vm.refresh()
+        vm.refresh(reuseStats = true)
         vm.checkGameCrash()
         // 有人先在启动器排好顺序再进游戏建存档：回到启动器时存档已存在，把顺序补进去
         vm.flushPendingSlotOrder()

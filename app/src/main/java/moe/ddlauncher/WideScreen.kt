@@ -64,15 +64,12 @@ object WideScreen {
         val known = p.getStringSet(HASHES, null).orEmpty()
         val wasWide = p.contains(ACTIVE) || known.any { !it.startsWith("exefs/main:") }
         val root = DataPack.dir(ctx)
-        val patch = ctx.assets.open("widescreen.patch").use { WidePatch.patchSnapshot(it) }
-        if (same && textureMiB == TextureReadLimit.STOCK && desired != null && layer != null && profile != null &&
-            WidePatch.reuseVerified(root, patch, desired, known, profile, layer)) {
-            DdLog.i(ctx, "wide", "现有画面补丁已核验，不需要重复写入")
-            return
+        val next = ctx.assets.open("widescreen.patch").use { patch ->
+            WidePatch.apply(root, patch, desired, textureMiB, wasWide, known, same) {
+                check(p.edit().putBoolean(PENDING, true).putStringSet(HASHES, it).commit()) { "无法记录画面切换状态" }
+            }
         }
-        val next = WidePatch.apply(root, WidePatch.patchStream(patch), desired, textureMiB, wasWide, known, same) {
-            check(p.edit().putBoolean(PENDING, true).putStringSet(HASHES, it).commit()) { "无法记录画面切换状态" }
-        }
+        if (next === known) DdLog.i(ctx, "wide", "现有画面补丁已核验，不需要重复写入")
         if (!same || p.contains(PENDING) || next != known) {
             val edit = p.edit().remove(PENDING)
             if (layer == null) edit.remove(ACTIVE) else edit.putString(ACTIVE, layer)

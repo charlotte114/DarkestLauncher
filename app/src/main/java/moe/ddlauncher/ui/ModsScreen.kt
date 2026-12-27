@@ -1,6 +1,5 @@
 package moe.ddlauncher.ui
 
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -93,7 +92,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -112,11 +110,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.focus.FocusRequester
@@ -132,6 +129,9 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Scale
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.DataPack
 import moe.ddlauncher.ModGroup
@@ -140,17 +140,14 @@ import moe.ddlauncher.ModGroups
 import moe.ddlauncher.ModInfo
 import moe.ddlauncher.R
 import moe.ddlauncher.SaveSlots
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -1362,7 +1359,7 @@ private fun ModRow(
                 )
                 Spacer(Modifier.width(2.dp))
             }
-            ModIcon(mod.iconFile, mod.displayName, size = 46)
+            ModIcon(mod, size = 46)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1447,57 +1444,39 @@ private fun ModRow(
         }
     }
 }
-/**
- * 只解码到需要的尺寸：先读图片头拿到宽高，算一个 2 的幂次采样率再真解码。
- * 直接用 decodeFile 读 1024×1024 的预览图，每张要占 4 MB，几十张一起就是几百 MB 的 GC 压力。
- * .dds 是引擎的格式，Android 解不了，直接放弃（省一次无效 IO）。
- */
-private fun decodeSampledIcon(file: File, targetPx: Int): ImageBitmap? {
-    if (!file.isFile) return null
-    if (file.name.endsWith(".dds", ignoreCase = true)) return null
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(file.absolutePath, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-    var sample = 1
-    while (bounds.outWidth / (sample * 2) >= targetPx && bounds.outHeight / (sample * 2) >= targetPx) {
-        sample *= 2
-    }
-    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-    return BitmapFactory.decodeFile(file.absolutePath, opts)?.asImageBitmap()
-}
 
+/** 列表和详情共用 Coil 的有界缓存，预览图只解码到显示所需尺寸。 */
 @Composable
-private fun ModIcon(file: File?, name: String, size: Int = 52) {
-    // 图标后台解码 + 按显示尺寸采样。
-    // 以前是 remember { BitmapFactory.decodeFile(...) }：在组合阶段同步全尺寸解码，
-    // 34 个 mod 一进列表就要在 UI 线程上解几十张大图，首帧直接卡住。
-    val density = LocalDensity.current
-    val targetPx = with(density) { (size * 2).dp.roundToPx() } // 2 倍留点余量，缩放不糊
-    val bitmap by produceState<ImageBitmap?>(
-        initialValue = null,
-        file?.absolutePath, file?.lastModified(), file?.length(), targetPx,
-    ) {
-        value = if (file == null) null else withContext(Dispatchers.IO) {
-            runCatching { decodeSampledIcon(file, targetPx) }.getOrNull()
-        }
+private fun ModIcon(mod: ModInfo, size: Int) {
+    val context = LocalContext.current
+    val target = with(LocalDensity.current) { (size * 2).dp.roundToPx() }
+    val file = mod.iconFile
+    val request = remember(context, file, mod.iconVersion, target) {
+        if (file == null || file.extension.equals("dds", ignoreCase = true)) null
+        else ImageRequest.Builder(context)
+            .data(file)
+            .memoryCacheKey("mod:${file.absolutePath}:${mod.iconVersion}:$target")
+            .size(target)
+            .scale(Scale.FIT)
+            .build()
     }
-    if (bitmap != null) {
-        Image(
-            bitmap!!,
+    var failed by remember(request) { mutableStateOf(false) }
+    val modifier = Modifier.size(size.dp).clip(RoundedCornerShape(10.dp))
+    if (request != null && !failed) {
+        AsyncImage(
+            model = request,
             contentDescription = null,
-            modifier = Modifier.size(size.dp).clip(RoundedCornerShape(10.dp)),
+            modifier = modifier,
             contentScale = ContentScale.Crop,
+            onError = { failed = true },
         )
     } else {
         Box(
-            Modifier
-                .size(size.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest),
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                name.take(1).uppercase(Locale.ROOT),
+                mod.displayName.take(1).uppercase(Locale.ROOT),
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1530,7 +1509,7 @@ private fun ModSheet(
                 .padding(start = 20.dp, end = 20.dp, bottom = 28.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                ModIcon(mod.iconFile, mod.displayName, 56)
+                ModIcon(mod, size = 56)
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(mod.displayName, style = MaterialTheme.typography.titleLarge)

@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
 /** 启动器在 :nx 退出后准备贴图镜像，游戏进程只做一次目录切换。 */
 internal object TextureLab {
@@ -67,12 +69,12 @@ internal object TextureLab {
             report.warn("${mod.dir.name} 缺少清单，使用原图")
             return emptyList()
         }
-        val listed = hashSetOf<String>()
+        val listed = if (astc) hashSetOf<String>() else null
         val names = if (astc) mod.sizes.keys.mapTo(hashSetOf()) { it.lowercase() } else emptySet()
         val pages = mutableListOf<Page>()
         File(mod.dir, "filelist.csv").forEachLine { row ->
             val logical = row.substringBefore(',')
-            listed.add(logical)
+            listed?.add(logical)
             if (!logical.endsWith(".png", true) && !logical.endsWith(".dds", true)) return@forEachLine
             val physical = row.substringAfter(',').substringBefore(',').ifBlank { logical }
             val length = mod.sizes[physical]
@@ -83,7 +85,7 @@ internal object TextureLab {
                 AstcTexture.candidate(logical, mod.files.getValue(logical))?.let { pages.add(Page(mod, logical, it)) }
             }
         }
-        if (pages.isNotEmpty()) {
+        if (pages.isNotEmpty() && listed != null) {
             // 切到 NX 清单之前确认它没有比 PC 清单多启用或漏掉文件。旧转换器可能不列自身。
             val pc = mod.files.getValue("modfiles.txt").useLines { lines ->
                 lines.filter { it.isNotBlank() }.map { it.substringBeforeLast(' ') }.toMutableSet()
@@ -99,7 +101,7 @@ internal object TextureLab {
     }
 
     private fun encode(ctx: Context, pages: List<Page>, blobs: File, report: Report, progress: (String) -> Unit) {
-        check(blobs.isDirectory || blobs.mkdirs()) { "无法创建贴图缓存" }
+        TextureMirror.ensureDirectory(blobs)
         val encoder = AstcEncoder()
         val index = ctx.getSharedPreferences("texture-index-v1", Context.MODE_PRIVATE)
         val next = index.edit().clear()
@@ -112,7 +114,7 @@ internal object TextureLab {
                 val id = mod.stamp?.let { "$it:${mod.dir.name}/$name" }
                 val key = id?.let { index.getString(it, null) } ?: AstcTexture.key(input)
                 val dds = File(blobs, "$key.dds")
-                if (image.valid(dds)) report.reused++ else {
+                if (Files.isRegularFile(dds.toPath(), NOFOLLOW_LINKS) && image.valid(dds)) report.reused++ else {
                     check(blobs.usableSpace > image.size + 128L * TextureReadLimit.MIB) { "缓存空间不足" }
                     encoder.convert(input, image, dds)
                     report.converted++
@@ -142,15 +144,16 @@ internal object TextureLab {
     fun prepare(
         ctx: Context, mode: Mode, enabled: List<ModInfo>, analysis: ModRepo.Analysis, progress: (String) -> Unit,
     ): Prepared {
+        val cacheRoot = root(ctx)
         if (mode == Mode.STOCK) {
-            if (root(ctx).exists()) runCatching {
-                TextureMirror.remove(root(ctx))
+            if (!Files.notExists(cacheRoot.toPath(), NOFOLLOW_LINKS)) runCatching {
+                TextureMirror.remove(cacheRoot)
                 ctx.getSharedPreferences("texture-index-v1", Context.MODE_PRIVATE).edit().clear().apply()
             }.onFailure { DdLog.e(ctx, TAG, it) }
             return Prepared(TextureReadLimit.STOCK, false)
         }
-        val blobs = File(root(ctx), "dds")
-        val mirror = File(root(ctx), "mods")
+        val blobs = File(cacheRoot, "dds")
+        val mirror = File(cacheRoot, "mods")
         val report = Report()
         val mods = enabled.map {
             Mod(it.dir, analysis.textureFiles.getValue(it.id), analysis.stamps[it.id])
@@ -158,26 +161,32 @@ internal object TextureLab {
         val astc = mode == Mode.ASTC && supportsAstc(ctx)
         if (mode == Mode.ASTC && !astc) report.warn("设备或运行时未确认支持 ASTC，使用原图")
         var published = false
+        var reusedMods = 0
         try {
-            TextureMirror.remove(mirror)
             progress("检查 ${mods.size} 个 MOD 的贴图…")
             val pages = mods.flatMap { inspect(it, report, astc) }
             if (pages.isEmpty()) {
-                TextureMirror.remove(blobs)
+                TextureMirror.remove(cacheRoot)
                 ctx.getSharedPreferences("texture-index-v1", Context.MODE_PRIVATE).edit().clear().apply()
             } else {
+                TextureMirror.ensureDirectory(cacheRoot)
                 encode(ctx, pages, blobs, report, progress)
                 val used = mods.flatMap { it.cache.values }.toSet()
                 blobs.listFiles()?.filterNot { it in used }?.forEach { it.delete() }
                 if (used.isNotEmpty()) {
-                    progress("生成独立贴图清单…")
-                    for (mod in mods) TextureMirror.build(File(mirror, mod.dir.name), mod.files, mod.cache)
+                    progress("核对独立贴图清单…")
+                    reusedMods = TextureMirror.update(mirror, mods.map { TextureMirror.Mod(it.dir.name, it.files, it.cache) })
                     published = true
                 }
             }
         } catch (e: Exception) {
             report.warn("准备失败，回退原目录：$e")
             DdLog.e(ctx, TAG, e)
+        } finally {
+            // 禁用、全部编码失败或某个 MOD 构建失败时，不能留下可供下次误用的半套镜像。
+            if (!published && Files.isDirectory(cacheRoot.toPath(), NOFOLLOW_LINKS)) {
+                runCatching { TextureMirror.remove(mirror) }.onFailure { DdLog.e(ctx, TAG, it) }
+            }
         }
         val manual = manualFloor(ctx)
         val entries = ArrayList<Triple<String, String, Long>>()
@@ -203,7 +212,7 @@ internal object TextureLab {
             if (published) append(" · ASTC 新建 ${report.converted}，复用 ${report.reused}")
             if (report.issues > 0) append(" · ${report.issues} 条提示，详见日志")
         }
-        DdLog.i(ctx, TAG, "准备：$result；镜像=$published，候选页 RGBA=${report.uncompressed} ASTC=${report.compressed} B\n" + report.warnings.joinToString("\n"))
+        DdLog.i(ctx, TAG, "准备：$result；镜像=$published，复用目录=$reusedMods/${mods.size}，候选页 RGBA=${report.uncompressed} ASTC=${report.compressed} B\n" + report.warnings.joinToString("\n"))
         return Prepared(limit, published, result)
     }
 
@@ -215,7 +224,7 @@ internal object TextureLab {
         if (mode(ctx) != Mode.ASTC || !supportsAstc(ctx)) return
         val mirror = File(root(ctx), "mods")
         runCatching {
-            check(mirror.isDirectory)
+            check(Files.isDirectory(root(ctx).toPath(), NOFOLLOW_LINKS) && Files.isDirectory(mirror.toPath(), NOFOLLOW_LINKS))
             activity.javaClass.getDeclaredMethod("nxMods", String::class.java).apply {
                 isAccessible = true
             }.invoke(null, mirror.absolutePath)

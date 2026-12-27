@@ -5,11 +5,13 @@ import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import top.apricityx.workshop.steam.protocol.newDefaultOkHttpClient
+import top.apricityx.workshop.steam.protocol.readCancellable
 import top.apricityx.workshop.workshop.DownloadEvent
 import top.apricityx.workshop.workshop.DownloadState
 import top.apricityx.workshop.workshop.WorkshopDownloadEngine
@@ -140,7 +142,7 @@ object WorkshopRepo {
             .url("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")
             .post(body)
             .build()
-        apiClient.newCall(req).execute().use { resp ->
+        apiClient.readCancellable(req) { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Steam 接口返回 ${resp.code}")
             val text = resp.body?.string().orEmpty()
             val arr = JSONObject(text).getJSONObject("response").getJSONArray("publishedfiledetails")
@@ -174,7 +176,7 @@ object WorkshopRepo {
             .url("https://api.steampowered.com/ISteamRemoteStorage/GetCollectionDetails/v1/")
             .post(body)
             .build()
-        apiClient.newCall(req).execute().use { resp ->
+        apiClient.readCancellable(req) { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Steam 接口返回 ${resp.code}")
             val root = JSONObject(resp.body?.string().orEmpty()).getJSONObject("response")
             val arr = root.optJSONArray("collectiondetails")
@@ -184,7 +186,7 @@ object WorkshopRepo {
             if (c.optInt("result", 0) != 1) {
                 throw IllegalStateException("这个 ID 不是公开合集（result=${c.optInt("result")}）")
             }
-            val children = c.optJSONArray("children") ?: return@use emptyList<Long>()
+            val children = c.optJSONArray("children") ?: return@readCancellable emptyList<Long>()
             (0 until children.length()).mapNotNull { i ->
                 val ch = children.getJSONObject(i)
                 if (ch.optInt("filetype", 0) != 0) null else ch.optString("publishedfileid").toLongOrNull()
@@ -201,11 +203,11 @@ object WorkshopRepo {
             .url("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")
             .post(builder.build())
             .build()
-        apiClient.newCall(req).execute().use { resp ->
+        apiClient.readCancellable(req) { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Steam 接口返回 ${resp.code}")
             val arr = JSONObject(resp.body?.string().orEmpty())
                 .getJSONObject("response")
-                .optJSONArray("publishedfiledetails") ?: return@use emptyList<Item>()
+                .optJSONArray("publishedfiledetails") ?: return@readCancellable emptyList<Item>()
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.getJSONObject(i)
                 if (o.optInt("result", 0) != 1) return@mapNotNull null
@@ -243,7 +245,24 @@ object WorkshopRepo {
         page: Int,
         sort: WorkshopCatalog.Sort,
         pageSize: Int = 20,
-    ): List<Item> = withContext(Dispatchers.IO) {
+    ): List<Item> = queryApiPage(key, text, page, sort, days = 0, pageSize = pageSize).items
+
+    suspend fun queryPage(
+        key: String,
+        text: String,
+        page: Int,
+        sort: WorkshopCatalog.Sort,
+        days: Int,
+    ): SubscriptionPage = queryApiPage(key, text, page, sort, days, PAGE_SIZE)
+
+    private suspend fun queryApiPage(
+        key: String,
+        text: String,
+        page: Int,
+        sort: WorkshopCatalog.Sort,
+        days: Int,
+        pageSize: Int,
+    ): SubscriptionPage = withContext(Dispatchers.IO) {
         val queryType = sort.queryTypeFor(text)
         val url = okhttp3.HttpUrl.Builder()
             .scheme("https")
@@ -259,35 +278,18 @@ object WorkshopRepo {
             .addQueryParameter("return_previews", "true")
             .addQueryParameter("return_short_description", "true")
             .addQueryParameter("return_metadata", "true")
-            .addQueryParameter("days", "0")
+            .addQueryParameter("days", searchDays(text, sort, days).toString())
             .build()
-        apiClient.newCall(Request.Builder().url(url).get().build()).execute().use { resp ->
+        apiClient.readCancellable(Request.Builder().url(url).get().build()) { resp ->
             val text2 = resp.body?.string().orEmpty()
             if (resp.code == 403) throw IllegalStateException("API Key 无效或未授权（403）")
             if (!resp.isSuccessful) throw IllegalStateException("Steam 接口返回 ${resp.code}")
-            val arr = JSONObject(text2).getJSONObject("response").optJSONArray("publishedfiledetails")
-                ?: return@use emptyList<Item>()
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.getJSONObject(i)
-                if (o.optInt("result", 0) != 1) return@mapNotNull null
-                Item(
-                    id = o.optString("publishedfileid").toLongOrNull() ?: return@mapNotNull null,
-                    title = o.optString("title", "未命名"),
-                    sizeBytes = o.optString("file_size", "0").toLongOrNull() ?: 0L,
-                    updated = o.optLong("time_updated", 0L),
-                    subscriptions = o.optLong("subscriptions", 0L),
-                    previewUrl = o.optString("preview_url", ""),
-                    description = o.optString("short_description", "")
-                        .ifBlank { o.optString("file_description", "") },
-                    creator = o.optString("creator", ""),
-                    tags = run {
-                        val ta = o.optJSONArray("tags") ?: return@run emptyList<String>()
-                        (0 until ta.length()).mapNotNull { j ->
-                            ta.getJSONObject(j).optString("tag").takeIf { it.isNotBlank() }
-                        }
-                    },
-                )
-            }
+            val response = JSONObject(text2).getJSONObject("response")
+            val arr = response.optJSONArray("publishedfiledetails")
+            searchPage(
+                page, parseItemArray(arr, defaultResult = 0), response.optInt("total"),
+                pageSize, hasNext = arr?.length() == pageSize,
+            )
         }
     }
 
@@ -303,11 +305,11 @@ object WorkshopRepo {
         return b.build()
     }
 
-    private fun parseItemArray(arr: org.json.JSONArray?): List<Item> {
+    private fun parseItemArray(arr: org.json.JSONArray?, defaultResult: Int = 1): List<Item> {
         if (arr == null) return emptyList()
         return (0 until arr.length()).mapNotNull { i ->
             val o = arr.getJSONObject(i)
-            if (o.optInt("result", 1) != 1) return@mapNotNull null
+            if (o.optInt("result", defaultResult) != 1) return@mapNotNull null
             Item(
                 id = o.optString("publishedfileid").toLongOrNull() ?: return@mapNotNull null,
                 title = o.optString("title", "未命名"),
@@ -352,7 +354,7 @@ object WorkshopRepo {
                 "return_metadata" to "true",
             ),
         )
-        apiClient.newCall(Request.Builder().url(url).get().build()).execute().use { resp ->
+        apiClient.readCancellable(Request.Builder().url(url).get().build()) { resp ->
             val body = resp.body?.string().orEmpty()
             if (resp.code == 401) throw IllegalStateException("登录已失效，请重新登录 Steam")
             if (!resp.isSuccessful) throw IllegalStateException("Steam 接口返回 ${resp.code}")
@@ -387,7 +389,7 @@ object WorkshopRepo {
                 page = page,
                 pageSize = PAGE_SIZE,
                 queryType = queryTypeOverride ?: queryType,
-                days = days,
+                days = searchDays(text, sort, days),
                 // 6 = schinese，让工坊把标题/简介按简中给你（作者没写中文就还是原文）
                 language = top.apricityx.workshop.steam.protocol.STEAM_LANGUAGE_SIMPLIFIED_CHINESE,
             ),
@@ -405,10 +407,27 @@ object WorkshopRepo {
                 tags = emptyList(),
             )
         }
-        SubscriptionPage(items, if (result.total > 0) result.total else items.size)
+        searchPage(page, items, result.total)
     }
 
-    data class SubscriptionPage(val items: List<Item>, val total: Int)
+    // 未提供真实总数时用显式翻页标记，界面只展示已加载数量。
+    data class SubscriptionPage(val items: List<Item>, val total: Int, val nextPage: Boolean? = null)
+
+    internal fun searchDays(text: String, sort: WorkshopCatalog.Sort, days: Int): Int =
+        if (text.isBlank() && sort.supportsTimeWindow) days.coerceAtLeast(0) else 0
+
+    /** 只有翻页信息时按已知范围计数，末页也要计入前几页。保留服务端首次出现的顺序。 */
+    internal fun searchPage(
+        page: Int,
+        items: List<Item>,
+        total: Int,
+        pageSize: Int = PAGE_SIZE,
+        hasNext: Boolean = items.size == pageSize,
+    ): SubscriptionPage {
+        val unique = items.distinctBy { it.id }
+        val known = (page - 1).coerceAtLeast(0) * pageSize + unique.size + if (hasNext) 1 else 0
+        return if (total > 0) SubscriptionPage(unique, total) else SubscriptionPage(unique, known, hasNext)
+    }
 
     /**
      * 匿名走 CM 协议搜工坊（`PublishedFile.QueryFiles#1`）——不登录、不填 Key。
@@ -437,7 +456,7 @@ object WorkshopRepo {
                     .setAppid(APP_ID.toInt())
                     .setSearchText(text)
                     .setLanguage(top.apricityx.workshop.steam.protocol.STEAM_LANGUAGE_SIMPLIFIED_CHINESE)
-                    .apply { if (days > 0) setDays(days) }
+                    .apply { searchDays(text, sort, days).takeIf { it > 0 }?.let { setDays(it) } }
                     .setReturnDetails(true)
                     .setReturnShortDescription(true)
                     .setStripDescriptionBbcode(true)
@@ -459,7 +478,7 @@ object WorkshopRepo {
                     )
                 }
             }
-            SubscriptionPage(items, if (resp.total > 0) resp.total else items.size)
+            searchPage(page, items, resp.total)
         }
     }
 
@@ -660,13 +679,17 @@ object WorkshopRepo {
 
     /**
      * 预热 CM 节点目录：拉一次 ISteamDirectory/GetCMListForConnect 缓存进 SteamDirectoryClient
-     * （所有搜索/下载路径共用这份缓存）。App 启动时后台调用，进工坊页就不用干等目录拉取。
+     * （所有搜索/下载路径共用这份缓存）。进入工坊时后台调用，减少首次搜索等待。
      * 返回耗时 ms；失败抛给调用方自己吞掉。
      */
-    suspend fun warmCmDirectory(): Long {
-        val started = System.currentTimeMillis()
-        top.apricityx.workshop.steam.protocol.SteamDirectoryClient(client).loadServers()
-        return System.currentTimeMillis() - started
+    suspend fun warmCmDirectory(): Long = withContext(Dispatchers.IO) {
+        val started = System.nanoTime()
+        WattAccelerator.warmRoutes()
+        // 预热与正式请求共用目录锁，网络不通时不能让预热一直占着锁。
+        withTimeout(12_000L) {
+            top.apricityx.workshop.steam.protocol.SteamDirectoryClient(apiClient).loadServers()
+        }
+        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
     }
 
     data class InstallResult(val ok: Boolean, val message: String, val dirName: String? = null)

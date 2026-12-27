@@ -346,14 +346,19 @@ private fun BrowsePane(
     // - 这里只以「可见项下标变化」为准（也就是用户真的滚了），
     //   不要把 results.size 当 key，否则每加载一页效果就重启一次，会自己连翻到底。
     val latestState = rememberUpdatedState(state)
+    var scrollVersion by remember { mutableStateOf(state.resetScroll) }
+    LaunchedEffect(state.resetScroll) {
+        if (scrollVersion != state.resetScroll) listState.scrollToItem(0)
+        scrollVersion = state.resetScroll
+    }
     LaunchedEffect(listState) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
             .distinctUntilChanged()
             .collect { last ->
                 val s = latestState.value
-                if (s.loadingList || s.onlineLoadingMore) return@collect
-                val loaded = s.results.size
-                val moreOnline = s.onlineSource && s.visible >= loaded && loaded < s.onlineTotal
+                if (s.loadingList || s.onlineLoadingMore || s.pageFailed || s.queryDraft.trim() != s.query) return@collect
+                val loaded = s.shown.size
+                val moreOnline = s.hasNextPage && s.visible >= loaded
                 val moreLocal = !s.onlineSource && s.visible < s.total
                 if (last >= loaded - 3 && (moreOnline || moreLocal)) onLoadMore()
             }
@@ -373,7 +378,7 @@ private fun BrowsePane(
                 onClear = onClearQuery,
                 onLookup = onLookup,
                 looking = state.looking,
-                loading = state.loadingList,
+                loading = state.submittingSameQuery,
             )
         }
 
@@ -392,6 +397,14 @@ private fun BrowsePane(
         item { Spacer(Modifier.height(10.dp)) }
 
         item {
+            if (state.onlineSource && state.query.isNotBlank()) {
+                Text(
+                    "关键词搜索按相关度排序，不限时间",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                return@item
+            }
             FlowRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -430,8 +443,9 @@ private fun BrowsePane(
                 Text(
                     when {
                         state.showSubs -> "我的订阅 ${state.total} 个"
+                        state.onlineSource && state.estimatedTotal -> "已加载 ${state.results.size} 个 MOD"
                         state.onlineSource && state.onlineTotal > 0 ->
-                            "匹配 ${state.total} 个 · 已加载 ${state.results.size}/${state.onlineTotal}"
+                            "匹配 ${state.onlineTotal} 个 · 已加载 ${state.results.size} 个"
                         state.query.isBlank() && state.tag == null -> "共 ${state.total} 个 mod"
                         else -> "匹配 ${state.total} 个"
                     },
@@ -444,9 +458,9 @@ private fun BrowsePane(
                     Spacer(Modifier.width(8.dp))
                 }
                 // 匿名也能搜（CM / 网页兜底），所以这里不再挂「需登录」
-                TextButton(onClick = onOnlineSearch, enabled = !state.loadingList) {
+                TextButton(onClick = onOnlineSearch, enabled = !state.submittingSameQuery) {
                     Text(
-                        if (state.loadingList) "搜索中…" else "搜索整个工坊",
+                        if (state.submittingSameQuery) "搜索中…" else "搜索整个工坊",
                         style = MaterialTheme.typography.labelMedium,
                     )
                 }
@@ -470,15 +484,16 @@ private fun BrowsePane(
             }
         }
 
-        if (state.shown.isNotEmpty()) {
+        val shown = state.shown
+        if (shown.isNotEmpty()) {
             item { Spacer(Modifier.height(10.dp)) }
         }
-        itemsIndexed(state.shown, key = { _, e -> e.id }) { index, entry ->
+        itemsIndexed(shown, key = { _, e -> e.id }) { index, entry ->
             ModCard(
                 entry = entry,
                 installedAt = state.installed[entry.id],
                 first = index == 0,
-                last = index == state.shown.lastIndex,
+                last = index == shown.lastIndex,
                 onClick = { onOpen(entry) },
             )
         }
@@ -489,7 +504,7 @@ private fun BrowsePane(
                     Text("再显示 36 个（还有 ${state.results.size - state.visible}）")
                 }
             }
-        } else if (state.onlineSource && state.results.size < state.onlineTotal) {
+        } else if (state.hasNextPage) {
             item {
                 if (state.onlineLoadingMore || state.loadingList) {
                     Row(
@@ -500,7 +515,11 @@ private fun BrowsePane(
                     }
                 } else {
                     TextButton(onClick = onLoadMore, modifier = Modifier.fillMaxWidth()) {
-                        Text("加载下一页（已 ${state.results.size} / 共 ${state.onlineTotal}）")
+                        Text(when {
+                            state.pageFailed -> "重试第 ${state.onlinePage + 1} 页"
+                            state.estimatedTotal -> "加载下一页"
+                            else -> "加载下一页（已 ${state.results.size} / 共 ${state.onlineTotal}）"
+                        })
                     }
                 }
             }

@@ -5,11 +5,15 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FilterInputStream
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.util.Locale
+import java.util.concurrent.CancellationException
 import java.util.zip.ZipInputStream
 
 /**
@@ -33,11 +37,25 @@ object DataPack {
      * 不用再遍历上万个文件 —— 那是首屏卡一下的主要原因。
      */
     private const val SIZE_FILE = "pack-size.txt"
-    private val TOP_DIRS = listOf("exefs", "romfs", "aoc", "overlay", "overlay_ru", "mods")
+    internal val TOP_DIRS = listOf("exefs", "romfs", "aoc", "overlay", "overlay_ru", "mods")
+    internal val MANAGED = TOP_DIRS + listOf(VERSION_FILE, MANIFEST_FILE, SIZE_FILE)
 
     fun dir(context: Context): File = File(context.getExternalFilesDir(null), "nx")
 
-    fun isInstalled(context: Context): Boolean = File(dir(context), MARKER).isFile
+    @Synchronized
+    internal fun recoverInterrupted(context: Context) {
+        val base = context.getExternalFilesDir(null) ?: error("外部存储不可用")
+        DataPackSwap(base, { WideScreen.packReplaced(context) }).recover()
+    }
+
+    @Synchronized
+    fun isInstalled(context: Context): Boolean = try {
+        recoverInterrupted(context)
+        File(dir(context), MARKER).isFile
+    } catch (e: Exception) {
+        DdLog.e(context, "pack", e)
+        false
+    }
 
     /** 只提取本次报错的条目，不触发整包导入或重置布局记录。 */
     internal fun readOriginals(context: Context, uri: Uri, targets: List<RepairTarget>): Map<String, ByteArray> {
@@ -86,11 +104,11 @@ object DataPack {
         }
     }
 
-    fun sizeOf(context: Context): Long {
+    fun sizeOf(context: Context, checkpoint: () -> Unit = {}): Long {
         val root = dir(context)
         if (!root.isDirectory) return 0
         var total = 0L
-        for (name in TOP_DIRS) total += treeSize(File(root, name))
+        for (name in TOP_DIRS) total += treeSize(File(root, name), checkpoint)
         return total
     }
 
@@ -106,15 +124,17 @@ object DataPack {
         runCatching { File(dir(context), SIZE_FILE).writeText(bytes.toString()) }
     }
 
-    private fun treeSize(root: File): Long {
+    private fun treeSize(root: File, checkpoint: () -> Unit): Long {
         if (!root.exists()) return 0
         var sum = 0L
         val stack = ArrayDeque<File>()
         stack.addLast(root)
         while (stack.isNotEmpty()) {
+            checkpoint()
             val d = stack.removeLast()
             val kids = d.listFiles() ?: continue
-            for (k in kids) {
+            for ((i, k) in kids.withIndex()) {
+                if (i % 32 == 0) checkpoint()
                 if (k.isDirectory) stack.addLast(k) else sum += k.length()
             }
         }
@@ -212,114 +232,147 @@ object DataPack {
      * 从用户选的 APK / zip 里流式抽出 assets/nx 下的内容。
      * 不落地临时副本（3.6 GB 再复制一份太浪费），直接顺序读 zip 流。
      */
+    @Synchronized
     fun install(
         context: Context,
         uri: Uri,
         onProgress: (Progress) -> Unit,
     ): Result {
         val base = context.getExternalFilesDir(null) ?: return Result(false, "外部存储不可用")
-        val staging = File(base, "nx.import")
-        deleteTree(staging)
-        if (!staging.mkdirs()) return Result(false, "无法创建临时目录")
-
-        val free = base.usableSpace
-        if (free < 4L * 1024 * 1024 * 1024) {
-            return Result(false, "剩余空间不足（需要约 4 GB，现在只有 ${gb(free)}）")
+        val sourceName = displayName(context, uri)
+        val pack = try {
+            val swap = DataPackSwap(base, { WideScreen.packReplaced(context) })
+            swap.install { staging ->
+                val free = base.usableSpace
+                check(free >= 4L * 1024 * 1024 * 1024) {
+                    "剩余空间不足（需要约 4 GB，现在只有 ${gb(free)}）"
+                }
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: error("读不到这个文件（授权失效？）")
+                extract(input, staging, sourceName, onProgress)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DdLog.e(context, "pack", e)
+            return Result(false, "导入失败：${e.message ?: e.javaClass.simpleName}")
         }
+        DdLog.i(context, "pack", "导入完成 entries=${pack.entries} 清单=${pack.manifestBytes}B " +
+            "版本=${pack.version ?: "未识别"} 文件名=$sourceName")
+        onProgress(Progress(pack.bytes, pack.entries, "完成"))
+        val verText = pack.version?.let { "，游戏 $it" } ?: "，版本未识别"
+        return Result(true, "数据包已导入：${pack.entries} 个文件，${gb(pack.bytes)}$verText")
+    }
 
+    internal data class Extracted(val entries: Int, val bytes: Long, val version: String?, val manifestBytes: Int)
+
+    /** 输入流只读一遍。每次导入共用一块缓冲，短读时凑满一块再写。 */
+    internal fun extract(
+        input: InputStream,
+        staging: File,
+        sourceName: String?,
+        onProgress: (Progress) -> Unit = {},
+    ): Extracted {
         var bytes = 0L
         var entries = 0
         var lastReport = 0L
-        // 包里带的 AndroidManifest.xml（小文件，顺手读进内存拿 versionName）
         var manifest: ByteArray? = null
-
-        try {
-            val input = context.contentResolver.openInputStream(uri)
-                ?: return Result(false, "读不到这个文件（授权失效？）")
-            BufferedInputStream(input, 1 shl 16).use { raw ->
-                val head = ByteArray(4)
-                raw.mark(4)
-                val n = raw.read(head)
-                raw.reset()
-                if (n < 4 || head[0] != 0x50.toByte() || head[1] != 0x4B.toByte()) {
-                    return Result(false, "这不是 zip/apk 包（只认原版 APK 或压缩成 zip 的数据包）")
+        var previousDir: File? = null
+        val buffer = ByteArray(64 * 1024)
+        val archive = ArchiveInput(input)
+        val raw = BufferedInputStream(archive, 512 * 1024)
+        ZipInputStream(raw).use { zip ->
+            var totalEntries = 0
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                totalEntries++
+                if (entry.isDirectory) continue
+                val name = entry.name.replace('\\', '/')
+                if (!name.startsWith(PREFIX)) {
+                    if (manifest == null && name.substringAfterLast('/').equals("AndroidManifest.xml", true)) {
+                        manifest = readCapped(zip, 8 shl 20)
+                    }
+                    continue
                 }
-
-                ZipInputStream(raw).use { zip ->
-                    var entry = zip.nextEntry
-                    while (entry != null) {
-                        val name = entry.name.replace('\\', '/')
-                        val leaf = name.substringAfterLast('/')
-                        if (!entry.isDirectory && manifest == null &&
-                            leaf.equals("AndroidManifest.xml", ignoreCase = true)
-                        ) {
-                            manifest = readCapped(zip, 8 shl 20)
-                        } else if (!entry.isDirectory && name.startsWith(PREFIX)) {
-                            val rel = name.substring(PREFIX.length)
-                            if (rel.isNotBlank() && !rel.endsWith("/") && !rel.contains("..")) {
-                                val target = File(staging, rel)
-                                val parent = target.parentFile
-                                if (parent != null && (parent.isDirectory || parent.mkdirs())) {
-                                    BufferedOutputStream(target.outputStream()).use { out ->
-                                        val buf = ByteArray(1 shl 16)
-                                        while (true) {
-                                            val r = zip.read(buf)
-                                            if (r <= 0) break
-                                            out.write(buf, 0, r)
-                                            bytes += r
-                                        }
-                                    }
-                                    entries++
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastReport > 400) {
-                                        lastReport = now
-                                        onProgress(Progress(bytes, entries, rel))
-                                    }
-                                }
-                            }
+                val rel = name.removePrefix(PREFIX)
+                if (rel.substringBefore('/') !in TOP_DIRS) continue
+                require('/' in rel && rel.split('/').none { it.isEmpty() || it == "." || it == ".." }) {
+                    "数据包路径不正确：$rel"
+                }
+                val target = File(staging, rel)
+                val parent = requireNotNull(target.parentFile)
+                if (parent != previousDir) {
+                    check(parent.isDirectory || parent.mkdirs()) { "无法创建目录：${parent.name}" }
+                    previousDir = parent
+                }
+                // 每个条目必须完整写入。重复文件、目录冲突、CRC 错误和空间不足均中止换入。
+                Files.newOutputStream(target.toPath(), CREATE_NEW).use { out ->
+                    var used = 0
+                    while (true) {
+                        val count = zip.read(buffer, used, buffer.size - used)
+                        if (count < 0) break
+                        used += count
+                        if (used == buffer.size) {
+                            out.write(buffer)
+                            bytes += used
+                            used = 0
                         }
-                        zip.closeEntry()
-                        entry = zip.nextEntry
+                    }
+                    if (used > 0) {
+                        out.write(buffer, 0, used)
+                        bytes += used
                     }
                 }
+                entries++
+                val now = System.currentTimeMillis()
+                if (now - lastReport > 400) {
+                    lastReport = now
+                    onProgress(Progress(bytes, entries, rel))
+                }
             }
-        } catch (t: Throwable) {
-            deleteTree(staging)
-            return Result(false, "解压失败：${t.message ?: t.javaClass.simpleName}")
+            require(totalEntries > 0) { "请选择有效的游戏 APK 或 ZIP 数据包" }
+            // ZipInputStream 遇到下一项头部缺失也会返回 null。继续读完中央目录，防止恰好在条目边界截断。
+            while (raw.read(buffer) != -1) { /* 只留末尾 */ }
+            require(archive.complete(totalEntries)) { "压缩包不完整，请重新选择完整的游戏安装包" }
+        }
+        val engine = File(staging, MARKER)
+        require(engine.isFile && engine.length() > 0) { "这个包里没有有效的 exefs/main，请选择游戏安装包" }
+        require(File(staging, "romfs").isDirectory) { "缺少 romfs 游戏资源，请选择完整的游戏安装包" }
+        val version = PackVersion.fromManifest(manifest) ?: PackVersion.fromFileName(sourceName)
+        manifest?.let { File(staging, MANIFEST_FILE).writeBytes(it) }
+        version?.let { File(staging, VERSION_FILE).writeText(it) }
+        File(staging, SIZE_FILE).writeText(bytes.toString())
+        return Extracted(entries, bytes, version, manifest?.size ?: 0)
+    }
+
+    /** 顺序读取 APK / ZIP 时，保留最多一个目录结束记录（22 字节 + 最长注释）。
+     * 放在 BufferedInputStream 下层，兼容解压器提前读入中央目录及不支持 seek 的来源。
+     */
+    private class ArchiveInput(source: InputStream) : FilterInputStream(source) {
+        private val tail = ByteArray(22 + 65535)
+        private var size = 0L
+
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            val n = super.read(bytes, offset, length)
+            if (n <= 0) return n
+            val kept = minOf(n, tail.size)
+            val start = ((size + n - kept) % tail.size).toInt()
+            val first = minOf(kept, tail.size - start)
+            bytes.copyInto(tail, start, offset + n - kept, offset + n - kept + first)
+            if (kept != first) bytes.copyInto(tail, 0, offset + n - kept + first, offset + n)
+            size += n
+            return n
         }
 
-        if (!File(staging, MARKER).isFile) {
-            deleteTree(staging)
-            return Result(false, "这个包里没有游戏的 exefs/main，不像是 Darkest Dungeon 的安装包")
-        }
-
-        // 换入：只替换数据目录，不动 save/ 和 nx-report.txt
-        val root = dir(context)
-        if (!root.isDirectory && !root.mkdirs()) return Result(false, "无法创建数据目录")
-        for (name in TOP_DIRS) {
-            val from = File(staging, name)
-            if (!from.exists()) continue
-            val to = File(root, name)
-            deleteTree(to)
-            if (!from.renameTo(to)) {
-                return Result(false, "移动 $name 失败（空间不足？）")
+        fun complete(entries: Int): Boolean {
+            fun byteAt(position: Long) = tail[(position % tail.size).toInt()].toInt() and 255
+            fun word(position: Long) = byteAt(position) or (byteAt(position + 1) shl 8)
+            for (p in size - 22 downTo maxOf(0L, size - tail.size)) {
+                if (word(p) == 0x4b50 && word(p + 2) == 0x0605 && p + 22 + word(p + 20) == size &&
+                    word(p + 10) == minOf(entries, 65535)) return true
             }
+            return false
         }
-        deleteTree(staging)
-        WideScreen.packReplaced(context)
-        val sourceName = displayName(context, uri)
-        val ver = PackVersion.fromManifest(manifest) ?: PackVersion.fromFileName(sourceName)
-        // 清单存一份：以后解析器有改进，不用重新导入几 GB 也能把版本纠正过来
-        writeManifest(context, manifest)
-        writeVersion(context, ver)
-        storeSize(context, bytes)
-        DdLog.i(
-            context, "pack",
-            "导入完成 entries=$entries 清单=${manifest?.size ?: 0}B 版本=${ver ?: "未识别"} 文件名=$sourceName"
-        )
-        onProgress(Progress(bytes, entries, "完成"))
-        val verText = if (ver != null) "，游戏 $ver" else "，版本未识别"
-        return Result(true, "数据包已导入：${entries} 个文件，${gb(bytes)}$verText")
     }
 
     /** 读 sd 卡上的 uri 没法用 ZipFile，只能顺序读；这里只读小文件（清单） */
@@ -345,23 +398,20 @@ object DataPack {
         return queried ?: uri.lastPathSegment?.substringAfterLast('/')
     }
 
-    fun remove(context: Context): Boolean {
+    @Synchronized
+    fun remove(context: Context): Boolean = try {
+        recoverInterrupted(context)
         val root = dir(context)
-        var ok = true
-        for (name in TOP_DIRS) {
-            if (name == "mods") continue
-            ok = deleteTree(File(root, name)) && ok
+        if (root.exists()) {
+            check(Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)) { "数据目录不可用" }
+            for (name in MANAGED) {
+                if (name != "mods") DataPackSwap.deleteTree(File(root, name))
+            }
         }
-        File(root, VERSION_FILE).delete()
-        File(root, MANIFEST_FILE).delete()
-        File(root, SIZE_FILE).delete()
-        return ok
-    }
-
-    private fun deleteTree(file: File): Boolean {
-        if (!file.exists()) return true
-        if (file.isDirectory) file.listFiles()?.forEach { deleteTree(it) }
-        return file.delete()
+        true
+    } catch (e: Exception) {
+        DdLog.e(context, "pack", e)
+        false
     }
 
     fun gb(bytes: Long): String = when {

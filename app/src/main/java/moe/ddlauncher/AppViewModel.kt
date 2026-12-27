@@ -13,6 +13,9 @@ import java.io.File
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,6 +45,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val loading: Boolean = true,
         val mods: List<ModInfo> = emptyList(),
         val launchError: String? = null,
+        val operationError: String? = null,
         val repairTargets: List<RepairTarget> = emptyList(),
         val busy: String? = null,
         val hasAccess: Boolean = false,
@@ -130,11 +134,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 以前这两段是一个事务，慢的那步会把 mod 列表和数据包卡片一起拖住，看起来就是「启动卡一下」。
      */
     private var refreshJob: kotlinx.coroutines.Job? = null
-    fun refresh() {
-        if (launchJob?.isActive == true) return
+    private var statsJob: kotlinx.coroutines.Job? = null
+    private var statsVerifiedAt: Long? = null
+
+    fun refresh(reuseStats: Boolean = false) {
+        if (launchJob?.isActive == true || _state.value.packProgress != null) return
+        statsJob?.cancel()
         // 开关连点、切回前台时旧扫描可能更晚完成，取消旧协程，禁止它回填过期统计。
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
+            toggleJob?.join()
             val ctx = getApplication<Application>()
             val access = hasStorageAccess()
             _state.update { it.copy(hasAccess = access, loading = true, versionName = versionName()) }
@@ -153,7 +162,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 repo.ensureDir()
                 val hidden = repo.hideLegacyDisabled()
                 if (hidden > 0) DdLog.i(ctx, "mods", "启用过滤：隐藏 $hidden 个旧禁用目录")
-                val mods = scanMods()
+                val mods = repo.withCounts(scanMods(), _state.value.mods)
                 val installed = DataPack.isInstalled(ctx)
                 ScanResult(
                     mods = mods,
@@ -184,31 +193,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 "首屏 ${android.os.SystemClock.elapsedRealtime() - t0}ms mods=${fast.mods.size} " +
                     "pack=${fast.installed}"
             )
-            // 文件数、体积：要挨个 stat 几千个文件，放到界面出来之后再算。
-            // 算完按 id 贴回当前列表，中途用户切了开关也不会错位。
-            if (fast.mods.isNotEmpty()) {
-                val analysis = withContext(Dispatchers.IO) {
-                    runCatching { repo.analyze(fast.mods) }.onFailure { DdLog.e(ctx, "modfiles", it) }.getOrNull()
-                }
-                if (analysis != null) {
-                    _state.update { ui ->
-                        val patched = ui.mods.map { mod ->
-                            val s = analysis.stats[mod.id] ?: return@map mod
-                            mod.copy(fileCount = s.files, sizeBytes = s.bytes)
-                        }
-                        ui.copy(
-                            mods = patched,
-                            sections = ui.groups.arrangeForSlot(patched, ui.activeSlot),
-                        )
-                    }
-                    DdLog.i(ctx, "perf", "mod 统计 +${android.os.SystemClock.elapsedRealtime() - t0}ms")
-                }
-            }
+            // 短时间切回前台仅统计有变化的目录，手动刷新和导入始终重算。
+            val recent = statsVerifiedAt?.let { t0 - it in 0L..30_000L } == true
+            updateStatistics(fast.mods, all = !reuseStats || !recent)
 
             if (!fast.installed) return@launch
             // 容量：有记录就不再扫；没有才统计一次，统计完顺手存下来
             if (fast.size <= 0) {
-                val size = withContext(Dispatchers.IO) { DataPack.sizeOf(ctx) }
+                val size = withContext(Dispatchers.IO) { DataPack.sizeOf(ctx) { ensureActive() } }
                 if (size > 0) {
                     DataPack.storeSize(ctx, size)
                     _state.update { it.copy(packSize = size) }
@@ -230,6 +222,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     "版本补齐 +${android.os.SystemClock.elapsedRealtime() - t0}ms ver=${ver ?: "无"}"
                 )
             }
+        }
+    }
+
+    private fun updateStatistics(mods: List<ModInfo>, all: Boolean) {
+        statsJob?.cancel()
+        if (all) statsVerifiedAt = null
+        val targets = if (all) mods else mods.filter { it.fileCount < 0 || it.sizeBytes < 0L }
+        if (targets.isEmpty()) return
+        statsJob = viewModelScope.launch {
+            val started = SystemClock.elapsedRealtime()
+            val ctx = getApplication<Application>()
+            val analysis = try {
+                withContext(Dispatchers.IO) { repo.analyze(targets) { ensureActive() } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DdLog.e(ctx, "modfiles", e)
+                return@launch
+            }
+            _state.update { ui ->
+                val patched = ui.mods.map { mod ->
+                    val stats = analysis.stats[mod.id] ?: return@map mod
+                    mod.copy(fileCount = stats.files, sizeBytes = stats.bytes)
+                }
+                ui.copy(mods = patched, sections = ui.groups.arrangeForSlot(patched, ui.activeSlot))
+            }
+            if (all) statsVerifiedAt = SystemClock.elapsedRealtime()
+            DdLog.i(ctx, "perf", "MOD 统计 ${targets.size}/${mods.size} 耗时 ${SystemClock.elapsedRealtime() - started}ms")
         }
     }
 
@@ -501,56 +521,121 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * 批量开关的共同实现。只处理状态和目标不一致的那些，已经是目标状态的不重复改动。
      */
-    private fun setModsEnabled(mods: List<ModInfo>, enabled: Boolean, scope: String) {
-        val targets = mods.filter { it.enabled != enabled }
-        if (targets.isEmpty()) {
-            note(if (enabled) "$scope 已经全部开启了" else "$scope 已经全部关闭了")
-            return
-        }
-        viewModelScope.launch {
+    private fun setModsEnabled(mods: List<ModInfo>, enabled: Boolean, scope: String, single: Boolean = false) {
+        if (launchJob?.isActive == true || _state.value.syncRunning || _state.value.modsBackupBusy) return
+        val ids = mods.mapTo(hashSetOf()) { it.id }
+        val previous = toggleJob
+        toggleJob = viewModelScope.launch {
+            previous?.join()
+            val targets = _state.value.mods.filter { it.id in ids && it.enabled != enabled }
+            if (targets.isEmpty()) return@launch
             val ctx = getApplication<Application>()
-            _state.update {
-                it.copy(busy = "正在${if (enabled) "开启" else "关闭"} ${targets.size} 个 mod…")
+            val action = if (enabled) "开启" else "关闭"
+            val refreshPending = _state.value.loading
+            refreshJob?.cancel()
+            statsJob?.cancel()
+            val changed = withContext(Dispatchers.IO) {
+                val result = mutableMapOf<String, ModInfo>()
+                for ((index, mod) in targets.withIndex()) {
+                    ensureActive()
+                    if (!single) _state.update {
+                        it.copy(busy = "正在$action MOD ${index + 1}/${targets.size} · ${mod.displayName}")
+                    }
+                    try {
+                        if (repo.setEnabled(mod, enabled)) {
+                            repo.afterToggle(mod, enabled)?.let { result[mod.id] = it }
+                        }
+                    } catch (e: Exception) {
+                        DdLog.e(ctx, "mods", e)
+                    }
+                }
+                result
             }
-            val failed = withContext(Dispatchers.IO) {
-                targets.count { m -> runCatching { repo.setEnabled(m, enabled) }.getOrDefault(false).not() }
+            val failed = targets.filterNot { it.id in changed }
+            if (single && !enabled) dropDisabledFromSlotOrder(groupStore.snapshot().activeSlot, changed.keys)
+            val snap = groupStore.snapshot()
+            _state.update { ui ->
+                val next = repo.sorted(ui.mods.map { mod ->
+                    changed[mod.id]?.copy(customName = mod.customName) ?: mod
+                })
+                ui.copy(mods = next, groups = snap, sections = snap.arrangeForSlot(next, ui.activeSlot),
+                    busy = if (single) ui.busy else null, loading = false)
             }
-            _state.update { it.copy(busy = null) }
-            DdLog.i(ctx, "mods", "setEnabled scope=$scope enabled=$enabled total=${targets.size} failed=$failed")
-            refresh()
-            note(
-                if (failed == 0) "已${if (enabled) "开启" else "关闭"} $scope 的 ${targets.size} 个 mod（启动游戏时自动同步）"
-                else "$scope 有 $failed 个没改成，可能目录被占用"
-            )
+            DdLog.i(ctx, "mods", "setEnabled scope=$scope enabled=$enabled total=${targets.size} failed=${failed.size}")
+            if (failed.isNotEmpty()) {
+                operationError("有 ${failed.size} 个 MOD 未能$action，请检查目录是否被占用。\n" +
+                    failed.take(8).joinToString("\n") { it.displayName })
+            }
+            if (launchJob?.isActive != true) {
+                if (failed.isNotEmpty() || refreshPending) refresh()
+                else {
+                    val ui = _state.value
+                    queueIfNoSave(ui.activeSlot, ui.sections.flatMap { it.mods })
+                    updateStatistics(ui.mods, all = false)
+                }
+            }
         }
     }
 
+    private fun operationError(message: String) {
+        _state.update { it.copy(operationError = message) }
+        note(message)
+    }
+
+    fun dismissOperationError() = _state.update { it.copy(operationError = null) }
+
+    private fun canReplaceFiles(): Boolean {
+        val ui = _state.value
+        if (launchJob?.isActive == true || ui.packProgress != null || ui.syncRunning || ui.busy != null ||
+            ui.saveBusy || ui.modsBackupBusy || ui.updateBusy || _ws.value.downloading) {
+            operationError("还有文件正在处理，请稍后重试。")
+            return false
+        }
+        if (gameProcessAlive()) {
+            operationError("游戏仍在运行，请退出游戏后重试。")
+            return false
+        }
+        return true
+    }
+
     fun importDataPack(uri: Uri) {
+        if (!canReplaceFiles()) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             _state.update { it.copy(packProgress = "准备中…") }
-            val result = withContext(Dispatchers.IO) {
-                DataPack.install(ctx, uri) { p ->
-                    _state.update {
-                        it.copy(packProgress = "${DataPack.gb(p.bytes)} · ${p.current.takeLast(36)}")
+            try {
+                refreshJob?.cancelAndJoin()
+                statsJob?.cancelAndJoin()
+                val result = withContext(Dispatchers.IO) {
+                    DataPack.install(ctx, uri) { p ->
+                        ensureActive()
+                        _state.update {
+                            it.copy(packProgress = "${DataPack.gb(p.bytes)} · ${p.current.takeLast(36)}")
+                        }
                     }
                 }
+                if (result.ok) note("数据包：${result.message}") else operationError(result.message)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                operationError("导入失败：${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                _state.update { it.copy(packProgress = null) }
+                refresh()
             }
-            _state.update { it.copy(packProgress = null) }
-            note("数据包：${result.message}")
-            refresh()
         }
     }
 
     /** 扫 Download 目录找数据包，找到就自动导入；找不到提示去下载 */
     fun checkAndImportDataPack() {
+        if (!canReplaceFiles()) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             _state.update { it.copy(busy = "正在检查 Download 目录…") }
             val found = withContext(Dispatchers.IO) { DataPack.findInDownloads() }
             if (found == null) {
                 _state.update { it.copy(busy = null) }
-                note("数据包检查：Download 目录里没找到可导入的安装包，先用「导入数据包」选原版 APK，或把 APK 放进 Download 后点「检查数据包」")
+                operationError("Download 目录里没找到可导入的安装包，请用「导入数据包」选择原版 APK。")
                 return@launch
             }
             note("数据包检查：找到 ${found.name}，开始导入")
@@ -560,12 +645,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removeDataPack() {
+        if (!canReplaceFiles()) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             _state.update { it.copy(busy = "正在删除数据包…") }
+            refreshJob?.cancelAndJoin()
+            statsJob?.cancelAndJoin()
             val ok = withContext(Dispatchers.IO) { DataPack.remove(ctx) }
             _state.update { it.copy(busy = null) }
-            note(if (ok) "数据包已删除" else "删除未完成")
+            if (ok) note("数据包已删除") else operationError("删除未完成，请查看运行日志。")
             refresh()
         }
     }
@@ -574,23 +662,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var toggleJob: kotlinx.coroutines.Job? = null
 
     fun toggle(info: ModInfo, enabled: Boolean) {
-        if (launchJob?.isActive == true) return
-        val previous = toggleJob
-        toggleJob = viewModelScope.launch {
-            previous?.join()
-            val ok = withContext(Dispatchers.IO) { repo.setEnabled(info, enabled) }
-            if (ok && !enabled) {
-                // 禁用后从当前槽位的顺序表里摘掉，别让它把后面的 mod 一起顶下去
-                dropDisabledFromSlotOrder(groupStore.snapshot().activeSlot, setOf(info.id))
-            }
-            val name = info.displayName
-            note(
-                if (ok) {
-                    if (enabled) "已启用 $name（启动游戏时自动同步）" else "已禁用 $name（启动游戏时自动同步）"
-                } else "改名失败：目录可能被占用"
-            )
-            refresh()
-        }
+        setModsEnabled(listOf(info), enabled, scope = info.id, single = true)
     }
 
     fun delete(info: ModInfo) {
@@ -716,9 +788,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun queueIfNoSave(slot: Int, loadOrder: List<ModInfo>) {
         val enabled = loadOrder.filter { it.enabled }.map { it.id }
-        if (enabled.isEmpty()) return
         if (SaveSlots.gameFile(slot).isFile) return
-        setPendingOrder(slot, enabled)
+        if (enabled.isEmpty()) clearPendingOrder(slot) else setPendingOrder(slot, enabled)
     }
 
     /** 切存档位：列表顺序、拖动排序、同步目标全跟着换 */
@@ -796,6 +867,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(syncRunning = true) }
             toggleJob?.join()
             flushJob?.join()
+            refreshJob?.cancel()
+            statsJob?.cancel()
             val ctx = getApplication<Application>()
             val report = withContext(Dispatchers.IO) {
                 runCatching {
@@ -805,16 +878,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val slot = snap.activeSlot
                     // 当前存档位下的列表顺序（段间按分组，段内按这个位子排过的顺序）
                     val ordered = snap.loadOrderOf(mods, slot)
-                    val analysis = repo.analyze(ordered)
-                    val patched = mods.map { mod ->
-                        val stats = analysis.stats[mod.id] ?: return@map mod
-                        mod.copy(fileCount = stats.files, sizeBytes = stats.bytes)
-                    }
+                    // 存档只需要最新的元数据和顺序，文件统计在同步完成后独立进行。
+                    val patched = repo.withCounts(mods, _state.value.mods)
+                    val slots = SaveSlots.list()
                     _state.update {
                         it.copy(
-                            mods = patched, groups = snap, activeSlot = slot,
-                            saveSlots = SaveSlots.list(),
-                            sections = snap.arrangeForSlot(patched, slot),
+                            loading = false, mods = patched, groups = snap, activeSlot = slot,
+                            saveSlots = slots, sections = snap.arrangeForSlot(patched, slot),
                         )
                     }
                     if (ordered.isEmpty()) return@runCatching "没有 Mod 可以同步"
@@ -842,7 +912,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }.getOrElse { "同步失败：${it.message ?: it.javaClass.simpleName}" }
             }
-            _state.update { it.copy(syncRunning = false, syncReport = report) }
+            _state.update { it.copy(syncRunning = false, loading = false, syncReport = report) }
+            updateStatistics(_state.value.mods, all = true)
         }
     }
 
@@ -931,14 +1002,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 note("已备份存档：${s.file.name}")
             }.onFailure {
                 DdLog.e(getApplication(), "save", it)
-                note("备份失败：${it.message ?: it.javaClass.simpleName}")
+                operationError("备份失败：${it.message ?: it.javaClass.simpleName}")
             }
         }
     }
 
     /** 从文件管理器挑来的 zip 导入存档（覆盖前自动备份，导入的包也存一份快照） */
     fun importSave(uri: Uri) {
-        if (_state.value.saveBusy) return
+        if (!canReplaceFiles()) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             _state.update { it.copy(saveBusy = true) }
@@ -959,16 +1030,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             r.onSuccess { snap ->
                 DdLog.i(ctx, "save", "import ok ${snap.file.name} ${snap.sizeBytes}")
                 loadSnapshots()
+                refresh(reuseStats = true)
                 note("已导入存档，覆盖前的存档留成了「导入前自动备份」")
             }.onFailure {
                 DdLog.e(ctx, "save", it)
-                note("导入失败：${FailText.of(it)}")
+                operationError("导入失败：${it.message ?: it.javaClass.simpleName}")
             }
         }
     }
 
     fun restoreSave(id: String) {
-        if (_state.value.saveBusy) return
+        if (!canReplaceFiles()) return
         val snap = _state.value.snapshots.firstOrNull { it.id == id } ?: return
         viewModelScope.launch {
             _state.update { it.copy(saveBusy = true) }
@@ -977,10 +1049,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             r.onSuccess {
                 DdLog.i(getApplication(), "save", "restore ok ${snap.file.name}")
                 loadSnapshots()
+                refresh(reuseStats = true)
                 note("已还原 ${snap.timeText} 的存档（旧存档另存了一份）")
             }.onFailure {
                 DdLog.e(getApplication(), "save", it)
-                note("还原失败：${it.message ?: it.javaClass.simpleName}")
+                operationError("还原失败：${it.message ?: it.javaClass.simpleName}")
             }
         }
     }
@@ -1032,7 +1105,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 note(if (n > 0) "已清空历史备份（删了 $n 份，最新一份和当前存档都保留）" else "历史备份已经是空的")
             }.onFailure {
                 DdLog.e(ctx, "save", it)
-                note("清空失败：${it.message ?: it.javaClass.simpleName}")
+                operationError("清空失败：${it.message ?: it.javaClass.simpleName}")
             }
         }
     }
@@ -1054,6 +1127,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             _state.update { it.copy(modsBackupBusy = true) }
+            toggleJob?.join()
             val r = withContext(Dispatchers.IO) { runCatching { ModsBackup.create() } }
             _state.update { it.copy(modsBackupBusy = false) }
             r.onSuccess { s ->
@@ -1062,18 +1136,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 note("mods 已备份（${SaveRepo.sizeText(s.sizeBytes)}），存在 Documents/${Game.modBackups}")
             }.onFailure {
                 DdLog.e(ctx, "modsbackup", it)
-                note("备份失败：${it.message ?: it.javaClass.simpleName}")
+                operationError("备份失败：${it.message ?: it.javaClass.simpleName}")
             }
         }
     }
 
     /** 还原 mods 备份：整目录换入，游戏开着会因文件被占用失败，弹窗里已提醒 */
     fun restoreModsBackup(id: String) {
-        if (_state.value.modsBackupBusy) return
+        if (!canReplaceFiles()) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             val snap = _state.value.modsSnaps.firstOrNull { it.id == id } ?: return@launch
             _state.update { it.copy(modsBackupBusy = true, busy = "正在还原 mods…") }
+            toggleJob?.join()
+            refreshJob?.cancelAndJoin()
+            statsJob?.cancelAndJoin()
             val r = withContext(Dispatchers.IO) { runCatching { ModsBackup.restore(snap) } }
             _state.update { it.copy(modsBackupBusy = false, busy = null) }
             r.onSuccess {
@@ -1083,7 +1160,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 note("mods 已还原自 ${snap.timeText} 的备份")
             }.onFailure {
                 DdLog.e(ctx, "modsbackup", it)
-                note("还原失败：${it.message ?: it.javaClass.simpleName}")
+                operationError("还原失败：${it.message ?: it.javaClass.simpleName}")
             }
         }
     }
@@ -1310,9 +1387,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val onlinePage: Int = 0,
         /** 联网搜索命中的总数（用来判断还能不能翻页） */
         val onlineTotal: Int = 0,
+        val estimatedTotal: Boolean = false,
         /** 当前列表是不是联网搜索结果 */
         val onlineSource: Boolean = false,
         val onlineLoadingMore: Boolean = false,
+        val pageFailed: Boolean = false,
+        val resetScroll: Long = 0L,
         val showSettings: Boolean = false,
         // Steam 账号
         val loggedIn: Boolean = false,
@@ -1333,9 +1413,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val selfCheckBusy: Boolean = false,
     ) {
         val total: Int get() = results.size
-        val shown: List<WorkshopCatalog.Entry> get() = results.take(visible)
+        val shown: List<WorkshopCatalog.Entry> get() = if (visible >= results.size) results else results.subList(0, visible)
+        val hasNextPage get() = onlineSource && onlinePage > 0 && results.size < onlineTotal
+        val submittingSameQuery get() = loadingList && queryDraft.trim() == query
     }
 
+    private val workshopList = LatestRequest()
+    private val workshopDetail = LatestRequest()
+    private val workshopProfile = LatestRequest()
+    private var listLoadedAt = 0L
+    private var warmupJob: kotlinx.coroutines.Job? = null
     private val _ws = MutableStateFlow(WorkshopState())
     val ws: StateFlow<WorkshopState> = _ws.asStateFlow()
 
@@ -1428,47 +1515,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
     private val settings get() = getApplication<Application>().getSharedPreferences("settings", 0)
 
+    private val installedCheck = LatestRequest()
+
     fun loadWorkshopInstalled() {
-        val root = Game.modsDir()
-        val map = prefs.all.mapNotNull { (k, v) ->
-            val id = k.toLongOrNull() ?: return@mapNotNull null
-            val at = v as? Long ?: 0L
-            // 目录已经不在了（在启动器里删的、或外部文件管理器删的）就顺手清掉记录，
-            // 工坊页不再显示「已安装」。没有 dir_ 记录的老条目（0.4.0 之前）没法校验，保持原样。
-            val storedName = prefs.getString("dir_$id", null)
-            val dirName = storedName?.removePrefix(ModRepo.DISABLED_PREFIX)
-            val visible = dirName?.let { matchInstalledModDir(root, it) }
-            if (storedName != null && visible == null) {
-                prefs.edit().remove(id.toString()).remove("dir_$id").apply()
-                return@mapNotNull null
+        if (!hasStorageAccess()) return
+        installedCheck.submit(viewModelScope, {
+            withContext(Dispatchers.IO) {
+                val all = prefs.all
+                val dirs = installedWorkshopMap(all).values.associate { it.first to it.second }.toMutableMap()
+                // 0.4 以前仅有工坊 ID 的记录没有路径可验证。
+                for ((key, value) in all) {
+                    val id = key.toLongOrNull() ?: continue
+                    if ("dir_$id" !in all) dirs[id] = value as? Long ?: 0L
+                }
+                dirs.toMap()
             }
-            if (dirName != null && storedName != visible) {
-                prefs.edit().putString("dir_$id", visible).apply()
-            }
-            id to at
-        }.toMap()
-        _ws.update { it.copy(installed = map) }
+        }) { result -> result.onSuccess { installed -> _ws.update { it.copy(installed = installed) } } }
     }
 
     /**
      * 从工坊装过的 mod：mod 目录名 → (workshop id, 安装时的 time_updated)。
      * 只有走过工坊下载的 mod 才有这份记录，手动拖进来的 zip 没有，也就没法检查更新。
      */
-    private fun installedWorkshopMap(): Map<String, Pair<Long, Long>> {
+    private fun installedWorkshopMap(all: Map<String, *> = prefs.all): Map<String, Pair<Long, Long>> {
         val out = LinkedHashMap<String, Pair<Long, Long>>()
         val root = Game.modsDir()
-        val all = prefs.all
         all.forEach { (k, v) ->
             if (!k.startsWith("dir_")) return@forEach
             val id = k.removePrefix("dir_").toLongOrNull() ?: return@forEach
             val storedName = v as? String ?: return@forEach
             val name = ModRepo.logicalId(File(storedName))
-            // 目录已经没了的记录：跳过并清掉，检查更新不再把它们算进来
-            val matched = matchInstalledModDir(root, name ?: storedName)
-            if (matched == null) {
-                prefs.edit().remove(id.toString()).remove("dir_$id").apply()
-                return@forEach
-            }
+            // 外部存储暂时不可用、开关改名中都可能短暂查不到，读取时不修改安装记录。
+            val matched = matchInstalledModDir(root, name) ?: return@forEach
             val installedAt = (all[id.toString()] as? Long) ?: 0L
             out[matched] = id to installedAt
         }
@@ -1485,14 +1563,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 主界面「检查工坊更新」：批量问一次工坊的 time_updated，比本地记录新就算有更新 */
     fun checkModUpdates() {
-        val map = installedWorkshopMap()
-        if (map.isEmpty()) {
-            note("没有从工坊安装的 mod，没法检查更新")
-            return
-        }
+        if (_state.value.updateBusy) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
-            _state.update { it.copy(updateBusy = true, updateStatus = "检查 ${map.size} 个 mod 的更新…") }
+            _state.update { it.copy(updateBusy = true, updateStatus = "检查工坊更新…") }
+            val map = withContext(Dispatchers.IO) { installedWorkshopMap() }
+            if (map.isEmpty()) {
+                _state.update { it.copy(updateBusy = false, updateStatus = "没有从工坊安装的 MOD", updates = emptyMap()) }
+                return@launch
+            }
             val result = runCatching {
                 withContext(Dispatchers.IO) {
                     val byId = map.values.map { it.first }.distinct()
@@ -1519,11 +1598,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 主界面单个 mod「更新」：走和工坊页一样的下载，装回原来的目录名 */
     fun updateMod(dirName: String) {
-        val entry = installedWorkshopMap()[dirName] ?: run {
-            note("找不到 $dirName 对应的工坊条目")
-            return
+        viewModelScope.launch {
+            val entry = withContext(Dispatchers.IO) { installedWorkshopMap()[dirName] }
+            if (entry == null) note("找不到 $dirName 对应的工坊条目")
+            else installFromWorkshop(entry.first, dirName)
         }
-        installFromWorkshop(entry.first, dirName)
     }
 
     /**
@@ -1581,8 +1660,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         var last: Throwable? = null
         repeat(times) { i ->
             runCatching { block() }.onSuccess { return it }.onFailure {
+                currentCoroutineContext().ensureActive()
                 last = it
-                DdLog.i(getApplication(), "retry", "attempt ${i + 1}/$times failed: ${it.message}")
+                DdLog.i(getApplication(), "retry", "attempt ${i + 1}/$times failed: ${it.javaClass.simpleName}")
             }
             if (i < times - 1) kotlinx.coroutines.delay(600L + i * 500L)
         }
@@ -1636,14 +1716,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 一次更新全部可更新的 mod，串行跑，别把带宽和 CM 连接挤爆 */
     fun updateAllMods() {
         val names = _state.value.updates.keys.toList()
-        if (names.isEmpty()) return
+        if (names.isEmpty() || _state.value.updateBusy) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
+            _state.update { it.copy(updateBusy = true, updateStatus = "正在读取已安装的 MOD…") }
+            val installed = withContext(Dispatchers.IO) { installedWorkshopMap() }
             var ok = 0
             var fail = 0
             names.forEachIndexed { idx, name ->
                 _state.update { it.copy(updateBusy = true, updateStatus = "(${idx + 1}/${names.size}) 更新 $name") }
-                val id = installedWorkshopMap()[name]?.first
+                val id = installed[name]?.first
                 val r = if (id == null) Result.failure(IllegalStateException("找不到 $name 的工坊 ID"))
                 else runCatching { performInstall(ctx, id, name) }
                 if (r.getOrNull()?.ok == true) {
@@ -1660,38 +1742,59 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 进工坊页时调用：解析内置目录（一次），把 key 一起读出来 */
+    /** 进入工坊时加载本地配置，最近浏览的短列表可直接恢复。 */
     fun wsInit() {
-        // 只用创意工坊的在线内容，内置那 670 条目录不再参与列表。
-        // 注意：这里**不**自动拉列表——进页就联网（首次连 CM 要 ~64s）又慢又挡路。
-        // 列表空着只显示提示，用户点「搜索整个工坊」/ 打字搜索 / 点「刷新」才联网。
+        // 只保留最近一次成功的有限列表。再次提交搜索始终重新请求。
+        if (listLoadedAt == 0L || SystemClock.elapsedRealtime() - listLoadedAt > 120_000L) {
+            resetWorkshopResults()
+        }
         _ws.update {
             it.copy(
                 apiKey = settings.getString("steam_api_key", "").orEmpty(),
                 chunkConcurrency = chunkConcurrency(),
             )
         }
+        loadWorkshopInstalled()
+        warmWorkshop()
     }
 
-    /** 重新拉第一页（切排序、切时间窗、或者列表空着的时候用） */
-    fun wsReload() {
-        _ws.update { it.copy(onlinePage = 0) }
-        wsSearchOnline(append = false)
+    private fun resetWorkshopResults() {
+        workshopList.cancel()
+        workshopDetail.cancel()
+        listLoadedAt = 0L
+        wsListIndex = 0
+        wsListOffset = 0
+        _ws.update {
+            it.copy(
+                results = emptyList(), collectionEntries = emptyList(), tag = null, collection = null,
+                onlineSource = false, onlinePage = 0, onlineTotal = 0, showSubs = false,
+                loadingList = false, onlineLoadingMore = false, pageFailed = false, subsLoading = false,
+                looking = false, targetId = null, item = null, error = null,
+                status = if (it.downloading) it.status else "", resetScroll = it.resetScroll + 1,
+            )
+        }
     }
+
+    fun wsReload() = wsSearchOnline()
 
     fun wsSetTimeWindow(w: WorkshopCatalog.TimeWindow) {
+        if (w == _ws.value.timeWindow) return
         _ws.update { it.copy(timeWindow = w) }
-        wsReload()
+        refreshWorkshopBrowse()
     }
 
     fun wsLeave() {
-        // 页面关掉就把目录放掉，别一直占着
+        workshopList.cancel()
+        workshopDetail.cancel()
+        workshopProfile.cancel()
+        warmupJob?.cancel()
         WorkshopCatalog.release()
-        _ws.update {
-            it.copy(
-                results = emptyList(), catalogTotal = 0, collectionEntries = emptyList(),
-                collections = emptyList(), topTags = emptyList(),
-            )
+        val state = _ws.value
+        if (!state.onlineSource || state.results.size > 180 || state.onlinePage == 0) {
+            resetWorkshopResults()
+        } else {
+            _ws.update { it.copy(loadingList = false, onlineLoadingMore = false, subsLoading = false,
+                looking = false, item = null, targetId = null, error = null) }
         }
     }
 
@@ -1723,26 +1826,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 提交搜索：把草稿落成正式搜索词，然后拉第一页 */
     fun wsSubmitQuery() {
-        val text = _ws.value.queryDraft
-        if (text == _ws.value.query && _ws.value.loadingList) return
-        _ws.update {
-            it.copy(query = text, queryDraft = text, onlinePage = 0, showSubs = false)
-        }
-        wsSearchOnline(append = false)
+        val text = _ws.value.queryDraft.trim()
+        if (_ws.value.submittingSameQuery) return
+        if (text != _ws.value.query || !_ws.value.onlineSource) resetWorkshopResults()
+        _ws.update { it.copy(query = text, queryDraft = text, showSubs = false) }
+        wsSearchOnline()
     }
 
-    /** 清空输入框：草稿和已提交的词一起清，列表回到浏览态 */
     fun wsClearQuery() {
-        _ws.update { it.copy(queryDraft = "", query = "") }
-    }
-
-    /** 输入框里是工坊 ID / 链接时点「打开」：清掉草稿，避免链接被当成搜索词 */
-    private fun consumeDraftQuery() {
+        resetWorkshopResults()
         _ws.update { it.copy(queryDraft = "", query = "") }
     }
 
     fun wsSetSort(sort: WorkshopCatalog.Sort) {
+        if (sort == _ws.value.sort) return
         _ws.update { it.copy(sort = sort) }
+        refreshWorkshopBrowse()
+    }
+
+    private fun refreshWorkshopBrowse() {
+        if (_ws.value.query.isNotBlank()) return
+        resetWorkshopResults()
         wsReload()
     }
 
@@ -1763,10 +1867,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (s.onlineSource) {
             when {
                 s.visible < s.results.size -> _ws.update { it.copy(visible = it.visible + 36) }
-                s.results.size < s.onlineTotal && !s.loadingList && !s.onlineLoadingMore -> {
-                    _ws.update { it.copy(onlineLoadingMore = true) }
-                    wsSearchOnline(append = true)
-                }
+                s.hasNextPage && !s.loadingList && !s.onlineLoadingMore -> wsSearchOnline(append = true)
                 else -> Unit
             }
             return
@@ -1776,6 +1877,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 清掉筛选重新拉第一页 */
     fun wsResetSource() {
+        resetWorkshopResults()
         _ws.update {
             it.copy(collection = null, tag = null, queryDraft = "", query = "", onlinePage = 0)
         }
@@ -1787,73 +1889,50 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun wsSaveKey(key: String) {
+        if (key.trim() != _ws.value.apiKey) resetWorkshopResults()
         settings.edit().putString("steam_api_key", key.trim()).apply()
         _ws.update { it.copy(apiKey = key.trim(), showSettings = false) }
-        wsNote(if (key.isBlank()) "已清空 API Key，改用内置目录搜索" else "已保存，可联网搜索整个工坊")
+        wsNote(if (key.isBlank()) "已清空 API Key，继续使用工坊搜索" else "已保存，可联网搜索整个工坊")
     }
 
     /** 打开条目详情：先用本地元数据秒开，再后台补完整简介 */
     fun wsOpen(entry: WorkshopCatalog.Entry) {
+        if (_ws.value.looking) resetWorkshopResults()
         _ws.update {
             it.copy(item = WorkshopRepo.itemOf(entry), error = null, targetId = entry.id, looking = false)
         }
-        viewModelScope.launch {
-            val full = runCatching { WorkshopRepo.details(entry.id) }.getOrNull() ?: return@launch
-            if (_ws.value.targetId == entry.id) _ws.update { it.copy(item = full) }
+        workshopDetail.submit(viewModelScope, { WorkshopRepo.details(entry.id) }) { result ->
+            result.onSuccess { full -> _ws.update { it.copy(item = full) } }
         }
     }
 
-    /**
-     * 粘贴链接 / ID 打开。
-     * 先当"合集"试一次（合集能一次带出几十上百个 mod），不是合集再当单条查。
-     */
+    /** 链接可能是合集或单条 MOD。读取合集与搜索共享取消逻辑，避免跨来源混入条目。 */
     fun wsLookup() {
         val id = WorkshopRepo.parseId(_ws.value.queryDraft.ifBlank { _ws.value.query })
         if (id == null) {
             _ws.update { it.copy(error = "认不出工坊 ID，贴链接或纯数字都行", item = null) }
             return
         }
-        consumeDraftQuery()
-        viewModelScope.launch {
-            _ws.update {
-                it.copy(
-                    looking = true, error = null, item = null, targetId = id,
-                    collectionEntries = emptyList(), collection = null, tag = null, onlinePage = 0,
-                )
-            }
+        if (_ws.value.looking && _ws.value.targetId == id) return
+        resetWorkshopResults()
+        _ws.update { it.copy(looking = true, targetId = id, query = "", queryDraft = "") }
+        workshopList.submit(viewModelScope, {
             val children = runCatching { WorkshopRepo.collection(id) }.getOrNull()
-            if (!children.isNullOrEmpty()) {
-                _ws.update { it.copy(status = "展开合集：${children.size} 个条目") }
-                val collected = ArrayList<WorkshopRepo.Item>(children.size)
-                children.chunked(100).forEachIndexed { i, batch ->
-                    _ws.update { it.copy(status = "读取元数据 ${collected.size}/${children.size}") }
-                    runCatching { WorkshopRepo.detailsBatch(batch) }.getOrNull()?.let { collected += it }
-                }
-                val entries = collected.map { it.toEntry(collectionId = id.toString()) }
-                if (entries.isEmpty()) {
-                    _ws.update { it.copy(looking = false, status = "", error = "合集里没有可用的条目") }
-                    return@launch
-                }
-                _ws.update {
-                    it.copy(
-                        looking = false, status = "",
-                        collectionEntries = entries,
-                        collection = null, tag = null, query = "", queryDraft = "",
-                        onlineSource = false, onlineTotal = 0, onlinePage = 0,
-                    )
-                }
-                recompute()
-                wsNote("已展开合集：${entries.size} 个 mod")
-                return@launch
+            currentCoroutineContext().ensureActive()
+            if (children.isNullOrEmpty()) return@submit WorkshopRepo.details(id) to emptyList<WorkshopCatalog.Entry>()
+            val collected = ArrayList<WorkshopRepo.Item>(children.size)
+            for (batch in children.distinct().chunked(100)) {
+                currentCoroutineContext().ensureActive()
+                _ws.update { it.copy(status = "读取元数据 ${collected.size}/${children.size}") }
+                runCatching { WorkshopRepo.detailsBatch(batch) }.getOrNull()?.let { collected += it }
             }
-
-            val result = runCatching { WorkshopRepo.details(id) }
+            check(collected.isNotEmpty()) { "合集里没有可用的条目" }
+            null to collected.distinctBy { it.id }.map { it.toEntry(collectionId = id.toString()) }
+        }) { result ->
+            val (item, entries) = result.getOrNull() ?: (null to emptyList())
             _ws.update {
-                it.copy(
-                    looking = false,
-                    item = result.getOrNull(),
-                    error = result.exceptionOrNull()?.let { e -> e.message ?: e.javaClass.simpleName },
-                )
+                it.copy(looking = false, item = item, status = "", collectionEntries = entries,
+                    results = entries, visible = 36, error = result.exceptionOrNull()?.let { e -> FailText.of(e) })
             }
         }
     }
@@ -1878,107 +1957,67 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         days: Int = 0,
     ): WorkshopRepo.SubscriptionPage {
         val ctx = getApplication<Application>()
-        if (account != null) {
-            return runCatching {
-                retryIo(times = 2) {
-                    WorkshopRepo.searchViaCm(
-                        account.toSession("DD Launcher"), text, page, sort, queryTypeOverride, days,
-                    )
+        val anonymous = account == null && key.isEmpty()
+        val primaryMs = if (anonymous) 24_000L else 30_000L
+        return searchWithFallback(primaryMs, webDelayMs = if (anonymous) 6_000L else primaryMs, primary = {
+            when {
+                account != null -> retryIo(times = 2) {
+                    WorkshopRepo.searchViaCm(account.toSession("DD Launcher"), text, page, sort, queryTypeOverride, days)
                 }
-            }.recoverCatching { cmErr ->
-                DdLog.i(ctx, "search", "登录态 CM 失败，退回网页抓取：${cmErr.message}")
-                WorkshopBrowseRepo.search(text, page, sort, days = days)
-                    .let { WorkshopRepo.SubscriptionPage(it.items, it.total) }
-            }.getOrThrow()
-        }
-        if (key.isNotEmpty()) {
-            return WorkshopRepo.queryFiles(key, text, page, sort)
-                .let { WorkshopRepo.SubscriptionPage(it, it.size) }
-        }
-        return runCatching {
-            retryIo(times = 2) {
-                WorkshopRepo.searchAnonymousViaCm(text, page, sort, queryTypeOverride, days)
+                key.isNotEmpty() -> WorkshopRepo.queryPage(key, text, page, sort, days)
+                else -> retryIo(times = 2) {
+                    WorkshopRepo.searchAnonymousViaCm(text, page, sort, queryTypeOverride, days)
+                }
             }
-        }.recoverCatching { cmErr ->
-            DdLog.i(ctx, "search", "匿名 CM 失败，退回网页抓取：${cmErr.message}")
-            WorkshopBrowseRepo.search(text, page, sort, days = days)
-                .let { WorkshopRepo.SubscriptionPage(it.items, it.total) }
-        }.getOrThrow()
+        }) { failure ->
+            DdLog.i(ctx, "search", "尝试网页查询 ${failure.javaClass.simpleName}")
+            withTimeout(18_000L) { WorkshopBrowseRepo.search(text, page, sort, days = days) }
+        }
     }
 
-    /**
-     * 搜索整个工坊：公开条目匿名可搜（CM / 网页兜底），登录 / API Key 只是更快的备用链路。
-     *
-     * 排序策略照搬上游 `searchCurrentGameWorkshop`：
-     * **有搜索词时一律按「文本相关度」搜、且不限时间窗**。
-     * 否则「本周 + 订阅最多」这类过滤会叠在关键词上，把结果压到几乎没有，
-     * 表现出来就是「搜不到东西」。UI 上用户选的排序/时间窗保持不变，只影响浏览。
-     */
-    fun wsSearchOnline(append: Boolean = false) {
-        val key = _ws.value.apiKey.trim()
-        val account = SteamAuth.load(getApplication())
-        val text = _ws.value.query.trim()
-        val searching = text.isNotBlank()
-        // 搜索就用 Popular 的文本相关度 query_type（12），时间窗不参与
-        val reqSort = if (searching) WorkshopCatalog.Sort.Popular else _ws.value.sort
-        val reqDays = if (searching) 0 else if (reqSort.supportsTimeWindow) _ws.value.timeWindow.days else 0
-        val page = if (append) _ws.value.onlinePage + 1 else 1
+    /** 页码只在成功后推进。切换来源或刷新时撤销旧请求，失败时允许原页重试。 */
+    private fun wsSearchOnline(append: Boolean = false) {
+        val state = _ws.value
+        if (append && (!state.hasNextPage || state.loadingList || state.onlineLoadingMore)) return
+        val text = state.query.trim()
+        val sort = if (text.isNotEmpty()) WorkshopCatalog.Sort.Popular else state.sort
+        val days = if (text.isEmpty() && sort.supportsTimeWindow) state.timeWindow.days else 0
+        val page = if (append) state.onlinePage + 1 else 1
         val ctx = getApplication<Application>()
-        DdLog.i(
-            ctx, "search",
-            "start text=[$text] sort=${reqSort.label}${if (reqSort != _ws.value.sort) "(UI:${_ws.value.sort.label})" else ""} " +
-                "days=$reqDays page=$page loggedIn=${account != null} hasKey=${key.isNotEmpty()}",
-        )
-        viewModelScope.launch {
-            // 刷新（非翻页）时不清空旧列表，避免搜一下先闪成空白
-            _ws.update { it.copy(loadingList = true, error = null, onlinePage = page) }
-            val res = runCatching {
-                // 30 秒硬超时：网络卡住时别让用户一直看着转圈
-                withTimeout(SEARCH_TIMEOUT_MS) {
-                    searchWorkshopOnce(account, key, text, page, reqSort, days = reqDays)
-                }
+        val account = SteamAuth.load(ctx)
+        val started = SystemClock.elapsedRealtime()
+        if (!append) {
+            listLoadedAt = 0L
+            workshopDetail.cancel()
+        }
+        _ws.update {
+            it.copy(loadingList = !append, onlineLoadingMore = append, error = null, pageFailed = false,
+                onlinePage = if (append) it.onlinePage else 0, onlineSource = true, showSubs = false,
+                looking = false, subsLoading = false, tag = null, collection = null,
+                status = if (it.downloading) it.status else "")
+        }
+        workshopList.submit(viewModelScope, {
+            withTimeout(SEARCH_TIMEOUT_MS) {
+                searchWorkshopOnce(account, state.apiKey.trim(), text, page, sort, days = days)
             }
-            res.onSuccess { result ->
-                DdLog.i(ctx, "search", "ok items=${result.items.size} total=${result.total}")
-                val entries = result.items.map { it.toEntry() }
-                val merged = if (append) {
-                    (_ws.value.results + entries).distinctBy { e -> e.id }
-                } else {
-                    entries
-                }
-                // 服务端已经按关键词筛过一遍，这里**不能**再用本地目录的「标题/摘要包含」规则
-                // 二次过滤：CM 的相关性看的是全文和标签，本地只看标题+160 字摘要，
-                // 一过滤就会把真结果全吃掉，表现出来就是「搜到了却是空列表」。
+        }) { result ->
+            val elapsed = SystemClock.elapsedRealtime() - started
+            result.onSuccess { data ->
+                val entries = data.items.map { it.toEntry() }
+                _ws.update { it.pageReceived(page, entries, data.total, data.nextPage) }
+                listLoadedAt = SystemClock.elapsedRealtime()
+                DdLog.i(ctx, "search", "page=$page items=${entries.size} total=${data.total} ${elapsed}ms")
+            }.onFailure { error ->
+                DdLog.i(ctx, "search", "page=$page ${elapsed}ms ${error.javaClass.simpleName}")
                 _ws.update {
-                    it.copy(
-                        loadingList = false,
-                        onlineLoadingMore = false,
-                        collectionEntries = merged.toMutableList(),
-                        onlinePage = page,
-                        onlineTotal = result.total,
-                        onlineSource = true,
-                        results = merged,
-                        visible = merged.size.coerceAtLeast(36),
-                    )
-                }
-                if (entries.isEmpty() && !append) {
-                    _ws.update { it.copy(error = "没有匹配的 mod") }
-                }
-            }.onFailure { e ->
-                DdLog.e(getApplication(), "search", e)
-                val networkish = generateSequence(e) { it.cause }.any {
-                    it is java.io.IOException ||
-                        it is kotlinx.coroutines.TimeoutCancellationException ||
-                        it.javaClass.simpleName.contains("Timeout", ignoreCase = true)
-                }
-                _ws.update {
-                    it.copy(
-                        loadingList = false,
-                        onlineLoadingMore = false,
-                        error = if (networkish)
-                            "连不上创意工坊：网络环境可能无法直连 Steam，开加速器 / 科学上网后重试，或登录 Steam 账号"
-                        else "联网搜索失败：${FailText.of(e)}",
-                    )
+                    it.copy(loadingList = false, onlineLoadingMore = false, pageFailed = append,
+                        error = when {
+                            append -> "第 ${page} 页加载失败，请在列表底部重试。"
+                            error is kotlinx.coroutines.TimeoutCancellationException || error is java.net.SocketTimeoutException ->
+                                "创意工坊响应超时，请检查网络后重试。"
+                            error is java.net.UnknownHostException -> "无法解析 Steam 域名，请检查网络后重试。"
+                            else -> "暂时无法搜索创意工坊，请检查网络后重试。"
+                        })
                 }
             }
         }
@@ -2019,6 +2058,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun wsCloseDetail() {
+        workshopDetail.cancel()
         _ws.update { it.copy(item = null, targetId = null) }
     }
 
@@ -2067,7 +2107,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 清掉 cacheDir 下下载相关的临时文件；已经装进 mods 的不动 */
     fun clearWorkshopCache() {
-        if (_state.value.cacheBusy) return
+        if (_state.value.cacheBusy || _ws.value.downloading || _state.value.updateBusy) return
+        resetWorkshopResults()
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             _state.update { it.copy(cacheBusy = true, cacheNote = "正在清理…") }
@@ -2133,31 +2174,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshProfile() {
         val ctx = getApplication<Application>()
         val acc = SteamAuth.load(ctx) ?: return
-        viewModelScope.launch {
-            val info = SteamProfile.fetch(ctx, acc.steamId) ?: return@launch
-            _ws.update { it.copy(persona = info.persona, avatarUrl = info.avatar) }
+        workshopProfile.submit(viewModelScope, { SteamProfile.fetch(ctx, acc.steamId) }) { result ->
+            val info = result.getOrNull() ?: return@submit
+            _ws.update { if (it.steamId == acc.steamId) it.copy(persona = info.persona, avatarUrl = info.avatar) else it }
         }
     }
 
-    /**
-     * App 启动时后台预热工坊链路：CM 节点目录 + 登录态的 access token。
-     * 失败一律静默（没网/没登录都不打扰），只是让之后进工坊页少等。
-     */
-    fun warmWorkshop() {
-        viewModelScope.launch(Dispatchers.IO) {
+    // CM 搜索和下载使用账号会话，进入工坊只预热节点目录，不单独登录换取未使用的访问令牌。
+    private fun warmWorkshop() {
+        if (warmupJob?.isActive == true) return
+        warmupJob = viewModelScope.launch(Dispatchers.IO) {
             val ctx = getApplication<Application>()
-            val t0 = System.currentTimeMillis()
-            val dirMs = runCatching { WorkshopRepo.warmCmDirectory() }
-                .onFailure { DdLog.i(ctx, "warm", "CM 目录预热失败：${it.message}") }
-                .getOrNull()
-            var tokenOk = false
-            if (SteamAuth.load(ctx) != null) {
-                tokenOk = runCatching { ensureAccessToken() }.isSuccess
-            }
-            DdLog.i(
-                ctx, "warm",
-                "预热完成 dir=${dirMs ?: -1}ms token=$tokenOk total=${System.currentTimeMillis() - t0}ms",
-            )
+            runCatching { WorkshopRepo.warmCmDirectory() }
+                .onSuccess { DdLog.i(ctx, "warm", "CM 目录预热 ${it}ms") }
+                .onFailure { ensureActive(); DdLog.i(ctx, "warm", "CM 目录预热失败：${it.javaClass.simpleName}") }
         }
     }
 
@@ -2170,23 +2200,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (open) it.copy(open = true, busy = false, stage = LoginStage.Credentials, error = null, hint = "")
             else it.copy(open = false, busy = false, error = null, hint = "")
         }
-    }
-
-    private suspend fun accessTokenFrom(acc: SteamAuth.Account): String {
-        val ctx = getApplication<Application>()
-        SteamAuth.cachedAccessToken(ctx)?.let { return it }
-        val tokens = withContext(Dispatchers.IO) {
-            SteamAuth.client(WorkshopRepo.http)
-                .generateAccessTokenForApp(acc.toSession("DD Launcher"), allowRenewal = true)
-        }
-        tokens.refreshToken?.let { SteamAuth.save(ctx, acc.copy(refreshToken = it)) }
-        SteamAuth.putAccessToken(ctx, tokens.accessToken)
-        return tokens.accessToken
-    }
-
-    private suspend fun ensureAccessToken(): String {
-        val acc = SteamAuth.load(getApplication()) ?: throw IllegalStateException("还没有登录 Steam")
-        return accessTokenFrom(acc)
     }
 
     fun steamLoginStart(username: String, password: String) {
@@ -2276,6 +2289,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) { pending.session.awaitResult() }
             }
             val ctx = getApplication<Application>()
+            resetWorkshopResults()
             SteamAuth.save(
                 ctx,
                 SteamAuth.Account(
@@ -2289,7 +2303,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val cached = SteamProfile.cached(ctx, result.steamId)
             _ws.update {
                 it.copy(
-                    loggedIn = true,
+                    loggedIn = true, subscriptions = emptyList(), subsTotal = 0, subscribing = emptySet(),
                     accountName = result.accountName,
                     steamId = result.steamId,
                     persona = cached?.persona.orEmpty(),
@@ -2312,6 +2326,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun steamLogout() {
         val ctx = getApplication<Application>()
+        resetWorkshopResults()
+        workshopProfile.cancel()
         SteamAuth.logout(ctx)
         SteamProfile.clear(ctx)
         pendingLogin?.close()
@@ -2320,7 +2336,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 loggedIn = false, accountName = "", steamId = 0L,
                 persona = "", avatarUrl = "",
-                subscriptions = emptyList(), subsTotal = 0, showSubs = false,
+                subscriptions = emptyList(), subsTotal = 0, showSubs = false, subscribing = emptySet(),
             )
         }
         wsNote("已退出 Steam 账号（本地 token 已删除；要彻底撤销请到 Steam 设置里移除已授权设备）")
@@ -2333,66 +2349,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _ws.update { it.copy(error = "先登录 Steam") }
             return
         }
-        viewModelScope.launch {
-            _ws.update { it.copy(subsLoading = true, error = null) }
-            // CM 连接时好时坏（掉线常见报 Socket closed / timeout），失败一次自动重连，
-            // 别让用户对着「读取订阅失败」自己点第二遍
-            val result = runCatching {
-                runCatching {
+        if (_ws.value.subsLoading) return
+        resetWorkshopResults()
+        _ws.update { it.copy(subsLoading = true) }
+        workshopList.submit(viewModelScope, {
+            withTimeout(SEARCH_TIMEOUT_MS) {
+                retryIo(times = 2) {
                     WorkshopRepo.mySubscriptionsViaCm(acc.toSession("DD Launcher"), page = 1, pageSize = 200)
-                }.recoverCatching { first ->
-                    DdLog.e(getApplication(), "subs", first)
-                    kotlinx.coroutines.delay(800)
-                    WorkshopRepo.mySubscriptionsViaCm(acc.toSession("DD Launcher"), page = 1, pageSize = 200)
-                }.getOrThrow()
+                }
             }
+        }) { result ->
+            if (_ws.value.steamId != acc.steamId) return@submit
             result.onSuccess { page ->
-                val entries = page.items.map { it.toEntry() }
+                val entries = page.items.distinctBy { it.id }.map { it.toEntry() }
                 _ws.update {
-                    it.copy(
-                        subsLoading = false,
-                        subscriptions = entries,
-                        subsTotal = if (page.total > 0) page.total else entries.size,
-                        showSubs = true,
-                        // 订阅列表当成数据源，不然列表还停在 670 条内置目录上
-                        collectionEntries = entries,
-                        onlineSource = false, onlineTotal = 0, onlinePage = 0,
-                        query = "", queryDraft = "",
-                        tag = null,
-                        collection = null,
-                    )
+                    it.copy(subsLoading = false, subscriptions = entries, showSubs = true,
+                        subsTotal = maxOf(page.total, entries.size), collectionEntries = entries,
+                        results = entries, visible = 36, query = "", queryDraft = "",
+                        error = if (entries.isEmpty()) "这个账号在 Darkest Dungeon 工坊没有订阅" else null)
                 }
-                recompute()
-                if (entries.isEmpty()) _ws.update { it.copy(error = "这个账号在 Darkest Dungeon 工坊没有订阅") }
             }.onFailure { e ->
-                DdLog.e(getApplication(), "subs", e)
-                _ws.update {
-                    it.copy(subsLoading = false, error = "读取订阅失败：${FailText.of(e)}")
-                }
+                _ws.update { it.copy(subsLoading = false, error = "读取订阅失败：${FailText.of(e)}") }
             }
         }
     }
 
     fun wsToggleSubs() {
         val s = _ws.value
-        if (!s.loggedIn) {
-            steamShowLogin(true)
-            return
-        }
-        if (s.showSubs) {
-            _ws.update { it.copy(showSubs = false, collectionEntries = emptyList()) }
-            recompute()
-        } else if (s.subscriptions.isNotEmpty()) {
-            // 已经拉过一次就直接切显示，别每次都重连 CM（很慢，会 timeout）
-            _ws.update {
-                it.copy(
-                    showSubs = true, collectionEntries = s.subscriptions,
-                    query = "", queryDraft = "", tag = null, collection = null, error = null,
-                )
+        when {
+            !s.loggedIn -> steamShowLogin(true)
+            s.showSubs || s.subsLoading -> resetWorkshopResults()
+            s.subscriptions.isEmpty() -> loadSubscriptions()
+            else -> {
+                resetWorkshopResults()
+                _ws.update {
+                    it.copy(showSubs = true, collectionEntries = s.subscriptions,
+                        results = s.subscriptions, visible = 36, query = "", queryDraft = "")
+                }
             }
-            recompute()
-        } else {
-            loadSubscriptions()
         }
     }
 
@@ -2751,6 +2745,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun startLaunch(repairPack: Uri? = null) {
         val ui = _state.value
         if (launchJob?.isActive == true || ui.busy != null || ui.packProgress != null || ui.syncRunning) return
+        if (ui.saveBusy || ui.modsBackupBusy || ui.updateBusy || _ws.value.downloading) {
+            operationError("文件处理完成后再启动游戏。")
+            return
+        }
         if (repairPack != null && ui.repairTargets.isEmpty()) return
         val ctx = getApplication<Application>()
         launchJob = viewModelScope.launch {
@@ -2816,15 +2814,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun gameProcessAlive(): Boolean = gamePids().isNotEmpty()
 
-    /** 目录、顺序、文件统计取自同一轮读取。旧游戏退出和 prepare 都可能改写磁盘，
-     * 所以只在这些边界重新读取，不能再拿首页上一次异步统计的结果同步存档。
-     */
-    private class LaunchMods(
-        val ordered: List<ModInfo>,
-        val enabled: List<ModInfo>,
-        val analysis: ModRepo.Analysis,
-    )
-
     private suspend fun launchGame() {
         val ctx = getApplication<Application>()
         val started = SystemClock.elapsedRealtime()
@@ -2836,54 +2825,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             last = now
         }
         // 让待写的开关和顺序先落盘，取消首屏统计以免它回填过期统计结果。
+        refreshJob?.cancel()
+        statsJob?.cancel()
         toggleJob?.join()
         flushJob?.join()
-        refreshJob?.cancel()
         val prep = withContext(Dispatchers.IO) {
+            DataPack.recoverInterrupted(ctx)
             check(DataPack.isInstalled(ctx)) { "还没有导入数据包，请先导入游戏本体。" }
-            repo.ensureDir()
-            // 早先禁用只改清单后缀；旧条目在拉起新 :nx 前隐藏。已显示的项目目录名不变。
-            val hidden = repo.hideLegacyDisabled()
-            if (hidden > 0) DdLog.i(ctx, "mods", "启用过滤：启动前隐藏 $hidden 个旧禁用目录")
             stage("数据包")
-            val snap = groupStore.also { it.invalidate() }.snapshot()
-            val slot = snap.activeSlot
-            // 所有重扫与镜像生成共用本次启动的选择，关闭时不收集额外的文件快照。
-            val textureMode = TextureLab.mode(ctx)
-
-            fun readMods(): LaunchMods {
-                val mods = scanMods(strict = true)
-                val ordered = snap.loadOrderOf(mods)
-                val enabled = ordered.filter { it.enabled }
-                // 回到 1.5 的启动路径：普通模式启动前不遍历 MOD 文件树。只有显式开启贴图
-                // 增强时才需要文件清单和转换快照，为镜像计算容量、复用 ASTC 缓存。
-                val analysis = if (textureMode == TextureLab.Mode.STOCK) {
-                    ModRepo.Analysis(stats = emptyMap(), stamps = emptyMap())
-                } else {
-                    repo.analyze(enabled, forLaunch = true, collectTextures = true)
-                }
-                val current = _state.value.mods.associateBy { it.id }
-                val patched = mods.map { mod ->
-                    val stats = analysis.stats[mod.id]
-                    val old = current[mod.id]
-                    mod.copy(
-                        fileCount = stats?.files ?: old?.fileCount ?: -1,
-                        sizeBytes = stats?.bytes ?: old?.sizeBytes ?: -1L,
-                    )
-                }
-                _state.update { ui ->
-                    ui.copy(
-                        mods = patched, groups = snap, activeSlot = slot, loading = false,
-                        sections = snap.arrangeForSlot(patched),
-                    )
-                }
-                return LaunchMods(ordered, enabled, analysis)
-            }
-
-            // 扫描只提供加载顺序信息，不做额外的推断或拦截启动。
-            var current = readMods() ?: return@withContext null
             crashCheckJob?.cancel()
-            stage("目录及文件")
             // :nx 缓存分辨率和存档。保留原有的正常退出宽限，发送 kill 后按实际状态
             // 继续，不再固定睡 300ms，更不能在进程仍存活时覆盖布局或同步存档。
             if (gamePids().isNotEmpty()) {
@@ -2895,16 +2845,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     while (gamePids().isNotEmpty()) delay(25L)
                 }
                 check(gamePids().isEmpty()) { "上一局游戏仍在退出，请稍后重试。" }
-                // 旧进程可能在退出时刚写完清单。只在确实等过上一局时重新核对。
-                current = readMods()
             }
             stage("旧进程")
+            // 上一局退出时可能改写清单。等它退出后再处理旧禁用目录、读取元数据。
+            repo.ensureDir()
+            val hidden = repo.hideLegacyDisabled()
+            if (hidden > 0) DdLog.i(ctx, "mods", "启用过滤：启动前隐藏 $hidden 个旧禁用目录")
+            val snap = groupStore.also { it.invalidate() }.snapshot()
+            val slot = snap.activeSlot
+            var mods = scanMods(strict = true)
+            var ordered = snap.loadOrderOf(mods, slot)
+            var enabled = ordered.filter { it.enabled }
+            stage("目录")
             // 必须在旧 :nx 退出后、创建新进程前发布，避免跨进程复用旧的偏好缓存。
             FrameRate.logSelection(ctx)
             val skipIntro = IntroSkip.enabled(ctx)
             IntroSkip.restoreLegacy(ctx)
             stage("帧率和片头")
-            val enabled = current.enabled
             if (enabled.isNotEmpty() && ModPreconvert.available()) {
                 // 和 1.5 一样只按 .port-switch 标记判断。已经转换过的 MOD 不再做全文件
                 // 快照扫描；外部改动的 MOD 由游戏自己的 prepareAll 完整校验并转换。
@@ -2914,13 +2871,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     preconvertBeforeLaunch(ctx, dirs)
                     // 移植层可能重写清单、布局，甚至隔离损坏的 project.xml。
                     // 后续存档顺序和会话记录必须使用转换完成后的实际目录。
-                    current = readMods()
-                    DdLog.i(ctx, "preconvert", "转换后启用 ${current.enabled.size} 个 MOD")
+                    mods = scanMods(strict = true)
+                    ordered = snap.loadOrderOf(mods, slot)
+                    enabled = ordered.filter { it.enabled }
+                    DdLog.i(ctx, "preconvert", "转换后启用 ${enabled.size} 个 MOD")
                 }
             }
             stage("转换")
             check(gamePids().isEmpty()) { "上一局游戏仍在退出，请稍后重试。" }
-            val textures = TextureLab.prepare(ctx, textureMode, current.enabled, current.analysis) { text ->
+            // 只有贴图增强需要遍历文件树。等待转换落盘后只扫一次，存档和镜像使用相同的启用列表。
+            val textureMode = TextureLab.mode(ctx)
+            val analysis = repo.analyzeTextures(enabled, textureMode)
+            stage("贴图扫描")
+            val current = _state.value.mods.associateBy { it.id }
+            val patched = mods.map { mod ->
+                val stats = analysis.stats[mod.id]
+                val old = current[mod.id]
+                mod.copy(
+                    fileCount = stats?.files ?: old?.fileCount ?: -1,
+                    sizeBytes = stats?.bytes ?: old?.sizeBytes ?: -1L,
+                )
+            }
+            _state.update { ui ->
+                ui.copy(
+                    mods = patched, groups = snap, activeSlot = slot, loading = false,
+                    sections = snap.arrangeForSlot(patched, slot),
+                )
+            }
+            val textures = TextureLab.prepare(ctx, textureMode, enabled, analysis) { text ->
                 _state.update { it.copy(busy = text) }
             }
             stage("贴图")
@@ -2944,7 +2922,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (verifyExisting) settings.edit().putString("engine_verified_install", installKey).apply()
             textures.record(ctx)
             stage("画面")
-            val ordered = current.ordered
             val sync = if (ordered.isEmpty()) null else ModOrderSync.sync(ordered, slot)
             if (sync != null) {
                 DdLog.i(ctx, "modorder", sync.summary)
@@ -2955,7 +2932,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             CrashLog.begin(ctx, ordered)
             stage("会话")
             LaunchPrep(ordered, slot, sync, textures.mirror)
-        } ?: return
+        }
         if (prep.sync != null) {
             // 没建档就记下这份顺序，等这次进游戏建完档、回到启动器时自动补写
             if (prep.sync.noSaveYet) {

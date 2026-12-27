@@ -59,6 +59,8 @@ data class ModInfo(
     val customName: String = "",
     /** 目录对运行时隐藏时保留用户原来的目录名；不含目录物理前缀。 */
     val logicalName: String = dir.name,
+    /** 后台扫描时记录图标状态，列表重绘时无需访问外部存储。 */
+    val iconVersion: String = "",
 ) {
     val id: String get() = logicalName
     val originalName: String get() = title.trim().ifBlank { logicalName }

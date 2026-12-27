@@ -95,6 +95,16 @@ keyPassword=******
 
 `keystore.properties`、`keystore/` 都在 `.gitignore` 里，不会被提交；没有这些文件就只会出未签名的包。
 
+## 排查启动耗时
+
+在下一次启动游戏前，保存同一台设备上的 `ddlauncher.log` 和 `crash/live-nx.log`。正式包的日志位于 `Android/data/com.darkestdungeon.launcher/files/`。在项目根目录运行以下命令，路径指向保存的日志。
+
+```bash
+python3 tools/startup_timing.py ddlauncher.log crash/live-nx.log
+```
+
+工具按启动次数列出从点击到各事件的毫秒数，缺失项显示为 `-`。仅提供启动器日志时也能查看发出启动请求和进入游戏 Activity 的耗时。原日志的 `[launch]` 行会列出发出请求前的 MOD 转换、贴图扫描和画面校验耗时。日志无法确定标题页何时可操作，测量这一步还需观察画面。
+
 ## 目录
 
 ```

@@ -4,7 +4,13 @@ import java.io.File
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 
 /**
@@ -64,9 +70,34 @@ class ModRepo {
             val info = read(child, name, File(marks, name).isFile) ?: continue
             list.add(info)
         }
-        return list.sortedWith(
-            compareBy<ModInfo> { !it.enabled }.thenBy { it.displayName.lowercase(Locale.ROOT) }
-        )
+        return sorted(list)
+    }
+
+    internal fun sorted(mods: List<ModInfo>) = mods.sortedWith(
+        compareBy<ModInfo> { !it.enabled }.thenBy { it.originalName.lowercase(Locale.ROOT) }
+    )
+
+    /** 普通开关只改目录名和清单后缀。按实际位置重读图标、清单和转换状态。 */
+    internal fun afterToggle(previous: ModInfo, enabled: Boolean): ModInfo? {
+        val root = Game.modsDir()
+        val visible = File(root, previous.id)
+        val dir = if (visible.isDirectory) visible else File(root, DISABLED_PREFIX + previous.id)
+        val mod = read(dir, previous.id, File(Game.switchMarks(), previous.id).isFile) ?: return null
+        if (mod.enabled != enabled) return null
+        return mod.copy(customName = previous.customName, fileCount = previous.fileCount, sizeBytes = previous.sizeBytes)
+    }
+
+    /** 仅用于首页的文件数和容量。深层变更由定期统计、下拉刷新或实际启动扫描重新读取。 */
+    internal fun withCounts(mods: List<ModInfo>, previous: List<ModInfo>): List<ModInfo> {
+        if (previous.isEmpty()) return mods
+        val old = previous.associateBy { it.id }
+        return mods.map { mod ->
+            val prior = old[mod.id] ?: return@map mod
+            if (prior.dir == mod.dir && prior.modified == mod.modified && prior.enabled == mod.enabled &&
+                prior.prepared == mod.prepared && prior.iconVersion == mod.iconVersion && prior.fileCount >= 0) {
+                mod.copy(fileCount = prior.fileCount, sizeBytes = prior.sizeBytes)
+            } else mod
+        }
     }
 
     private fun read(dir: File, name: String, prepared: Boolean): ModInfo? {
@@ -96,12 +127,14 @@ class ModRepo {
         if (File(dir, "project.xml.broken").isFile) notes.add("曾被移植层判定为损坏（留了 project.xml.broken）")
         if (File(dir, "modfiles.txt.pc").isFile) notes.add("modfiles.txt 已按 PC 清单备份")
 
-        var icon = meta.previewIcon?.let { File(dir, it) }?.takeIf { it.isFile }
-        if (icon == null) {
-            icon = listOf("preview_icon.png", "preview_icon.dds", "preview_icon.jpg")
-                .map { File(dir, it) }
-                .firstOrNull { it.isFile }
-        }
+        val icon = sequenceOf(meta.previewIcon, "preview_icon.png", "preview_icon.dds", "preview_icon.jpg")
+            .filterNotNull().distinct().map { File(dir, it) }.firstOrNull { it.isFile }
+        val iconVersion = icon?.let {
+            runCatching {
+                val attrs = Files.readAttributes(it.toPath(), BasicFileAttributes::class.java)
+                "${attrs.lastModifiedTime().toMillis()}:${attrs.size()}"
+            }.getOrNull()
+        }.orEmpty()
 
         // 文件数和体积留给 analyze() 在后台补（-1 = 还没统计），别在这里遍历目录
         val files = -1
@@ -116,7 +149,8 @@ class ModRepo {
             tags = meta.tags,
             description = meta.description,
             iconFile = icon,
-            enabled = on.isFile,
+            iconVersion = iconVersion,
+            enabled = xml == on,
             prepared = prepared,
             fileCount = files,
             sizeBytes = bytes,
@@ -203,39 +237,60 @@ class ModRepo {
         val textureFiles: Map<String, Map<String, Long>> = emptyMap(),
     )
 
+    /** 启动时已在 IO 线程。最多两批并行读取独立的 MOD，全部成功后才交给镜像和容量检查。 */
+    internal suspend fun analyzeTextures(enabled: List<ModInfo>, mode: TextureLab.Mode): Analysis {
+        if (mode == TextureLab.Mode.STOCK || enabled.isEmpty()) return Analysis(emptyMap(), emptyMap())
+        return coroutineScope {
+            if (enabled.size == 1) return@coroutineScope analyze(enabled, mode) { ensureActive() }
+            val (a, b) = enabled.chunked((enabled.size + 1) / 2).map { batch ->
+                async { analyze(batch, mode) { ensureActive() } }
+            }.awaitAll()
+            Analysis(a.stats + b.stats, a.stamps + b.stamps, a.textureFiles + b.textureFiles)
+        }
+    }
+
     /**
      * 每个文件只做一次 lstat，避免在外部存储上反复查询类型和大小。
      * 首页按需统计全部 MOD，启动只传入当前存档启用的目录。扫描失败必须上报，
      * 否则一个无权读取的目录会被当成空目录，后续记录也会漏掉它提供的文件。
      */
-    fun analyze(mods: List<ModInfo>, forLaunch: Boolean = false, collectTextures: Boolean = false): Analysis {
+    internal fun analyze(
+        mods: List<ModInfo>,
+        textureMode: TextureLab.Mode = TextureLab.Mode.STOCK,
+        checkpoint: () -> Unit = {},
+    ): Analysis {
         val stats = HashMap<String, Stats>()
         val stamps = HashMap<String, String>()
         val textureFiles = mutableMapOf<String, Map<String, Long>>()
-        val bufferA = ByteArray(64 * 1024)
+        // 只有 ASTC 编码缓存使用文件树指纹。按需扩容仍核对清单与磁盘长度。
+        val marks = if (textureMode == TextureLab.Mode.ASTC && android.os.Build.VERSION.SDK_INT >= 27)
+            Game.switchMarks() else null
+        val buffer by lazy { ByteArray(64 * 1024) }
         for (m in mods) {
-                        var files = 0
+            var files = 0
             var bytes = 0L
-            val mark = File(Game.switchMarks(), m.id)
             // API 26 的 stat 只精确到秒，无法安全识别同秒等长的文件改动，保留原版校验。
-            val digest = if (forLaunch && android.os.Build.VERSION.SDK_INT >= 27 && mark.isFile)
-                java.security.MessageDigest.getInstance("SHA-256") else null
+            val mark = marks?.let { File(it, m.id) }?.takeIf { m.enabled && it.isFile }
+            val digest = mark?.let { java.security.MessageDigest.getInstance("SHA-256") }
             var lists = 0
-            val snapshot = if (forLaunch && collectTextures) linkedMapOf<String, Long>() else null
-            walk(m.dir) { f, stat ->
+            val snapshot = if (textureMode != TextureLab.Mode.STOCK && m.enabled)
+                linkedMapOf<String, Long>() else null
+            val prefixLength = m.dir.path.length + 1
+            walk(m.dir, digest != null, checkpoint) { f, stat ->
                 files++
                 bytes += stat.st_size
-                if (!m.enabled) return@walk
-                val rel = relative(m.dir, f) ?: return@walk
+                if (snapshot == null) return@walk
                 // 镜像只能使用 listFiles 读到的原始相对路径，不能归一化文件名中的反斜杠。
-                snapshot?.put(f.path.substring(m.dir.path.length + 1), stat.st_size)
+                val name = f.path.substring(prefixLength)
+                snapshot[name] = stat.st_size
                 if (digest != null && android.os.Build.VERSION.SDK_INT >= 27) {
+                    val rel = name.replace('\\', '/')
                     digest.update(rel.toByteArray())
                     digest.update(0.toByte())
                     if (rel == "project.xml" || rel == "modfiles.txt" || rel == "filelist.csv") {
                         // 移植层会重写清单，即使内容完全相同。读内容避免每次误判变化。
                         if (rel != "project.xml") lists++
-                        digest.updateFile(f, bufferA)
+                        digest.updateFile(f, buffer)
                     } else {
                         // 即使解压工具还原了 mtime，原位改写会变 ctime，替换文件会变 inode。
                         val stamp = "${stat.st_ino}:${stat.st_size}:${stat.st_mtim.tv_sec}:" +
@@ -248,7 +303,7 @@ class ModRepo {
             stats[m.id] = Stats(files, bytes)
             if (snapshot != null) textureFiles[m.id] = snapshot
             if (digest != null && lists == 2) {
-                digest.updateFile(mark, bufferA)
+                digest.updateFile(mark, buffer)
                 stamps[m.id] = android.util.Base64.encodeToString(digest.digest(), android.util.Base64.NO_WRAP)
             }
         }
@@ -269,29 +324,25 @@ class ModRepo {
         }
     }
 
-    private fun walk(root: File, onFile: (File, StructStat) -> Unit) {
+    private fun walk(root: File, stableOrder: Boolean, checkpoint: () -> Unit, onFile: (File, StructStat) -> Unit) {
         val stack = ArrayDeque<File>()
         stack.addLast(root)
         var guard = 0
         while (stack.isNotEmpty()) {
+            checkpoint()
             val dir = stack.removeLast()
             val children = dir.listFiles() ?: throw IOException("无法读取 MOD 目录：${dir.name}")
-            // 文件系统不保证枚举顺序。对同一目录稳定排序，避免两次检查产生无意义的差异。
-            for (c in children.sortedBy { it.name }) {
+            // 仅文件树指纹依赖稳定顺序，首页统计和按需扩容无需排序。
+            if (stableOrder) children.sortBy { it.name }
+            for (c in children) {
                 if (++guard > 250_000) throw IOException("MOD 文件过多：${root.name}")
+                if (guard % 32 == 0) checkpoint()
                 if (c.name.startsWith(".port-") || c.name == ".DS_Store" || c.name == "Thumbs.db") continue
                 val stat = Os.lstat(c.path)
                 if (OsConstants.S_ISDIR(stat.st_mode)) stack.addLast(c)
                 else if (OsConstants.S_ISREG(stat.st_mode)) onFile(c, stat)
             }
         }
-    }
-
-    private fun relative(root: File, file: File): String? {
-        val r = root.absolutePath.trimEnd('/')
-        val f = file.absolutePath
-        if (!f.startsWith("$r/")) return null
-        return f.substring(r.length + 1).replace('\\', '/')
     }
 
     fun deleteTree(file: File): Boolean {

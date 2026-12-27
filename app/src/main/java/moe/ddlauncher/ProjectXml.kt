@@ -53,8 +53,14 @@ object ProjectXml {
      * 逐字段抽取，而不是「匹配任意标签」：
      * 外层 <project> 会把整个文件包住，通用的 <tag>...</tag> 正则会把内容全吞掉。
      */
-    private fun tagRaw(text: String, name: String): String =
-        Regex("<$name>([\\s\\S]*?)</$name>").find(text)?.groupValues?.get(1).orEmpty()
+    private fun tagRaw(text: String, name: String): String {
+        // 字段名均为固定文本，直接找第一对标签，避免每读一个 MOD 都重新编译多条正则。
+        val start = text.indexOf("<$name>")
+        if (start < 0) return ""
+        val from = start + name.length + 2
+        val end = text.indexOf("</$name>", from)
+        return if (end < 0) "" else text.substring(from, end)
+    }
 
     private fun tag(text: String, name: String): String = tagRaw(text, name).trim()
 

@@ -106,8 +106,12 @@ final class FeaturePatch {
         if (!file.isFile() || file.length() != ENGINE_SIZE) {
             throw new IOException("未找到匹配的 2.2.1 引擎文件：" + ENGINE);
         }
-        Version current = version(file);
-        IntroState currentIntro = introState(file);
+        Version current;
+        IntroState currentIntro;
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            current = version(raf);
+            currentIntro = introState(raf);
+        }
         if (current == Version.UNKNOWN || currentIntro == IntroState.UNKNOWN) {
             throw new EngineMismatch("版本不符或引擎文件已修改，已保留原文件：" + ENGINE,
                     GeometryKeyKt.sha256Hex(file));
@@ -115,7 +119,14 @@ final class FeaturePatch {
         Version expected = enabled ? Version.CURRENT : Version.ORIGINAL;
         IntroState expectedIntro = enabled && skipIntro ? IntroState.SKIP : IntroState.ORIGINAL;
         boolean unchanged = current == expected && currentIntro == expectedIntro;
-        if (unchanged && !verifyExisting) return false;
+        if (unchanged) {
+            // 升级后首次只读核验复用写入后的流式检查，无需分配整份 18 MB 镜像。
+            if (verifyExisting && !verifyFile(file, expected, expectedIntro)) {
+                throw new EngineMismatch("引擎校验失败，已保留原文件：" + ENGINE,
+                        GeometryKeyKt.sha256Hex(file));
+            }
+            return false;
+        }
 
         byte[] data = Files.readAllBytes(file.toPath());
         if (data.length != ENGINE_SIZE) {
@@ -130,7 +141,6 @@ final class FeaturePatch {
                     GeometryKey.INSTANCE.digest(data));
         }
 
-        if (unchanged) return false;
         replace(data, enabled, skipIntro);
         System.arraycopy(codeHash(data), 0, data, HASH_OFFSET, HASH_SIZE);
         write(file, expected, expectedIntro, data);
@@ -139,13 +149,18 @@ final class FeaturePatch {
 
     // 宽屏记录的是装入功能补丁之前的指纹。只在内存副本中撤下完整新版，供逐文件核对。
     static boolean restoreCurrentImage(byte[] data) {
-        return data.length == ENGINE_SIZE && version(data) == Version.CURRENT && restoreForWide(data);
+        return restoreForWide(data, true);
     }
 
     /** 宽屏升级也接受旧小镇版本，调用方仍须核对撤下功能层后的完整指纹。 */
     static boolean restoreForWide(byte[] data) {
+        return restoreForWide(data, false);
+    }
+
+    private static boolean restoreForWide(byte[] data, boolean currentOnly) {
         if (data.length != ENGINE_SIZE) return false;
         Version current = version(data);
+        if (currentOnly && current != Version.CURRENT) return false;
         IntroState intro = introState(data);
         if (current == Version.UNKNOWN || intro == IntroState.UNKNOWN ||
                 (current == Version.ORIGINAL && intro == IntroState.ORIGINAL) ||
@@ -172,8 +187,12 @@ final class FeaturePatch {
         TextureReadLimit.patch(data, TextureReadLimit.STOCK);
         if (version(data) == Version.UNKNOWN || introState(data) == IntroState.UNKNOWN) return false;
         replace(data, false, false);
-        System.arraycopy(codeHash(data), 0, data, HASH_OFFSET, HASH_SIZE);
-        if (wide != null && (patch == null || !WidePatch.restoreBattleImage(data, patch, wide))) return false;
+        // 宽屏逆向表会一并还原原始代码段摘要。不要在撤销宽屏指令前计算中间状态的摘要。
+        if (wide == null) {
+            System.arraycopy(codeHash(data), 0, data, HASH_OFFSET, HASH_SIZE);
+        } else if (patch == null || !WidePatch.restoreBattleImage(data, patch, wide)) {
+            return false;
+        }
         return MessageDigest.isEqual(sha256().digest(data), hex(STOCK_SHA256));
     }
 
@@ -203,40 +222,45 @@ final class FeaturePatch {
         System.arraycopy(loaded, 0, data, LOADED_OFFSET, loaded.length);
     }
 
-    private static IntroState introState(byte[] entry, byte[] loaded) {
-        if (Arrays.equals(entry, DIRECT)) {
-            return Arrays.equals(loaded, AFTER_LOAD) ? IntroState.SKIP : IntroState.UNKNOWN;
+    private static boolean matches(byte[] data, int start, byte[] expected) {
+        for (int i = 0; i < expected.length; i++) {
+            if (data[start + i] != expected[i]) return false;
         }
-        if (!Arrays.equals(loaded, LOADED)) return IntroState.UNKNOWN;
-        if (Arrays.equals(entry, INTRO)) return IntroState.ORIGINAL;
-        if (Arrays.equals(entry, LEGACY_DIRECT)) return IntroState.LEGACY;
+        return true;
+    }
+
+    private static IntroState introState(byte[] entry, int start, byte[] loaded, int after) {
+        if (matches(entry, start, DIRECT)) {
+            return matches(loaded, after, AFTER_LOAD) ? IntroState.SKIP : IntroState.UNKNOWN;
+        }
+        if (!matches(loaded, after, LOADED)) return IntroState.UNKNOWN;
+        if (matches(entry, start, INTRO)) return IntroState.ORIGINAL;
+        if (matches(entry, start, LEGACY_DIRECT)) return IntroState.LEGACY;
         return IntroState.UNKNOWN;
     }
 
     private static IntroState introState(byte[] data) {
-        return introState(
-                Arrays.copyOfRange(data, INTRO_OFFSET, INTRO_OFFSET + INTRO.length),
-                Arrays.copyOfRange(data, LOADED_OFFSET, LOADED_OFFSET + LOADED.length));
+        return introState(data, INTRO_OFFSET, data, LOADED_OFFSET);
     }
 
     // 普通模式重复启动时同样只读开屏补丁涉及的两段小片段。
-    private static IntroState introState(File file) throws IOException {
+    private static IntroState introState(RandomAccessFile raf) throws IOException {
         byte[] entry = new byte[INTRO.length];
         byte[] loaded = new byte[LOADED.length];
-        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
-            raf.seek(INTRO_OFFSET);
-            raf.readFully(entry);
-            raf.seek(LOADED_OFFSET);
-            raf.readFully(loaded);
-        }
-        return introState(entry, loaded);
+        raf.seek(INTRO_OFFSET);
+        raf.readFully(entry);
+        raf.seek(LOADED_OFFSET);
+        raf.readFully(loaded);
+        return introState(entry, 0, loaded, 0);
     }
 
-    private static Version version(byte[][] words) {
+    private static Version version(byte[] image, byte[][] words) {
         boolean original = true, current = true, townOnly = true;
         for (int i = 0; i < EDITS.length; i++) {
-            boolean before = Arrays.equals(words[i], EDITS[i].original);
-            boolean after = Arrays.equals(words[i], EDITS[i].enabled);
+            byte[] data = image != null ? image : words[i];
+            int start = image != null ? EDITS[i].offset : 0;
+            boolean before = matches(data, start, EDITS[i].original);
+            boolean after = matches(data, start, EDITS[i].enabled);
             original &= before;
             current &= after;
             townOnly &= i == 0 ? after : before;
@@ -247,25 +271,18 @@ final class FeaturePatch {
     }
 
     private static Version version(byte[] data) {
-        byte[][] words = new byte[EDITS.length][];
-        for (int i = 0; i < EDITS.length; i++) {
-            Edit edit = EDITS[i];
-            words[i] = Arrays.copyOfRange(data, edit.offset, edit.offset + edit.original.length);
-        }
-        return version(words);
+        return version(data, null);
     }
 
     // 普通模式重复启动时只读几个小片段，不分配整份 18 MB 镜像。
-    private static Version version(File file) throws IOException {
+    private static Version version(RandomAccessFile raf) throws IOException {
         byte[][] words = new byte[EDITS.length][];
-        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
-            for (int i = 0; i < EDITS.length; i++) {
-                words[i] = new byte[EDITS[i].original.length];
-                raf.seek(EDITS[i].offset);
-                raf.readFully(words[i]);
-            }
+        for (int i = 0; i < EDITS.length; i++) {
+            words[i] = new byte[EDITS[i].original.length];
+            raf.seek(EDITS[i].offset);
+            raf.readFully(words[i]);
         }
-        return version(words);
+        return version(null, words);
     }
 
     private static void write(File file, Version expected, IntroState expectedIntro, byte[] data) throws IOException {
@@ -273,16 +290,7 @@ final class FeaturePatch {
         Path tmp = target.resolveSibling("." + target.getFileName() + TMP_SUFFIX);
         try {
             Files.write(tmp, data);
-            if (Files.size(tmp) != ENGINE_SIZE) {
-                throw new IOException("引擎写入校验失败：" + ENGINE);
-            }
-            byte[] writtenHash = new byte[HASH_SIZE];
-            try (RandomAccessFile raf = new RandomAccessFile(tmp.toFile(), "r")) {
-                raf.seek(HASH_OFFSET);
-                raf.readFully(writtenHash);
-            }
-            if (version(tmp.toFile()) != expected || introState(tmp.toFile()) != expectedIntro ||
-                    !MessageDigest.isEqual(writtenHash, codeHash(tmp))) {
+            if (!verifyFile(tmp.toFile(), expected, expectedIntro)) {
                 throw new IOException("引擎写入校验失败：" + ENGINE);
             }
             Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -297,10 +305,14 @@ final class FeaturePatch {
         return digest.digest();
     }
 
-    private static byte[] codeHash(Path file) throws IOException {
-        MessageDigest digest = sha256();
-        byte[] buffer = new byte[64 * 1024];
-        try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r")) {
+    private static boolean verifyFile(File file, Version expected, IntroState expectedIntro) throws IOException {
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            if (raf.length() != ENGINE_SIZE || version(raf) != expected || introState(raf) != expectedIntro) return false;
+            byte[] stored = new byte[HASH_SIZE];
+            raf.seek(HASH_OFFSET);
+            raf.readFully(stored);
+            MessageDigest digest = sha256();
+            byte[] buffer = new byte[64 * 1024];
             raf.seek(CODE_START);
             long left = CODE_END - CODE_START;
             while (left > 0) {
@@ -309,8 +321,8 @@ final class FeaturePatch {
                 digest.update(buffer, 0, size);
                 left -= size;
             }
+            return MessageDigest.isEqual(stored, digest.digest());
         }
-        return digest.digest();
     }
 
     private static MessageDigest sha256() {

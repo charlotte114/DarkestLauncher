@@ -57,6 +57,8 @@ object IntroSkip {
             if (!backup.isFile) continue
             val target = File(root, item.path)
             try {
+                // 旧版只写过一种 3503 字节的替换视频，长度不同的原片或自定义视频无需整段读取。
+                if (item.path.endsWith(".mp4") && target.isFile && target.length() != 3503L) continue
                 if (target.exists() && (!target.isFile || target.sha256Hex() !in item.replacements)) continue
                 if (backup.sha256Hex() != item.original) {
                     warn("${item.path} 的备份与原版不符，保留现状")

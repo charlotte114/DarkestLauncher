@@ -193,25 +193,16 @@ final class WidePatch {
         return hex.toString();
     }
 
-    private static final java.util.Map<String, byte[]> patchAssets = new java.util.concurrent.ConcurrentHashMap<>();
-    static byte[] patchSnapshot(InputStream input) throws IOException {
-        byte[] data = input.readAllBytes();
-        String sum = hash(data);
-        byte[] cached = patchAssets.get(sum);
-        if (cached != null && Arrays.equals(cached, data)) return cached;
-        patchAssets.put(sum, data);
-        return data;
-    }
-    static InputStream patchStream(byte[] bytes) { return new ByteArrayInputStream(bytes); }
-
     static Set<String> apply(File root, InputStream patch, WideGeometry desired,
                              int textureMiB, boolean wasWide, Set<String> known, boolean sameProfile,
                              Consumer<Set<String>> beforeCommit) throws IOException {
         byte[] originalTable = patch.readAllBytes();
+        List<Target> targets = readTargets(originalTable);
         if (root != null && desired != null && sameProfile && textureMiB == TextureReadLimit.STOCK) {
-            if (reuseVerified(root, originalTable, desired, known, desired.profile(), desired.layer())) return known;
+            if (PictureSnapshot.INSTANCE.matches(root, originalTable, desired, known, textureMiB,
+                    desired.profile(), desired.layer()) && reuseVerified(root, targets, known)) return known;
         }
-        Set<String> next = applyTargets(root, readTargets(originalTable), desired, textureMiB, wasWide,
+        Set<String> next = applyTargets(root, targets, desired, textureMiB, wasWide,
                 known, sameProfile, beforeCommit);
         if (desired != null && textureMiB == TextureReadLimit.STOCK) {
             PictureSnapshot.INSTANCE.writeFinished(root, desired, textureMiB, desired.profile(),
@@ -224,9 +215,14 @@ final class WidePatch {
     static boolean reuseVerified(File root, byte[] patch, WideGeometry geometry, Set<String> known,
                                  String profile, String layer) throws IOException {
         if (!PictureSnapshot.INSTANCE.matches(root, patch, geometry, known, TextureReadLimit.STOCK, profile, layer)) return false;
-        List<Target> targets = readTargets(patch);
+        return reuseVerified(root, readTargets(patch), known);
+    }
+
+    private static boolean reuseVerified(File root, List<Target> targets, Set<String> known) throws IOException {
         if (known.size() != targets.size()) return false;
-        for (Target target : targets) {
+        // 引擎在表首。先看小文件，布局变化时直接进入切换流程，避免重复读整份引擎。
+        for (int i = targets.size() - 1; i >= 0; i--) {
+            Target target = targets.get(i);
             File file = new File(root, target.name);
             if (!file.isFile() || file.length() > 20 * 1024 * 1024) return false;
             byte[] disk = Files.readAllBytes(file.toPath());
@@ -344,7 +340,7 @@ final class WidePatch {
                 staged.add(tmp);
                 destinations.add(file.toPath());
                 Files.write(tmp, data);
-                if (!outputHash.equals(hash(Files.readAllBytes(tmp)))) {
+                if (!outputHash.equals(GeometryKeyKt.sha256Hex(tmp.toFile()))) {
                     throw new IOException("写入校验失败：" + target.name);
                 }
             }

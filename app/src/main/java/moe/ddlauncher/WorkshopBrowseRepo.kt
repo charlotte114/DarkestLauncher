@@ -1,13 +1,17 @@
 package moe.ddlauncher
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
-import java.util.Locale
+import top.apricityx.workshop.steam.protocol.readCancellable
 import java.util.concurrent.TimeUnit
 
 /**
@@ -62,14 +66,13 @@ object WorkshopBrowseRepo {
         WorkshopCatalog.Sort.Subscribed -> "totaluniquesubscribers" to "totaluniquesubscribers"
     }
 
-    data class Page(val items: List<WorkshopRepo.Item>, val total: Int, val hasNext: Boolean)
-
     suspend fun search(
         text: String,
         page: Int,
         sort: WorkshopCatalog.Sort,
         days: Int,
-    ): Page = withContext(Dispatchers.IO) {
+        http: OkHttpClient = client,
+    ): WorkshopRepo.SubscriptionPage = withContext(Dispatchers.IO) {
         val (browseSort, actualSort) = sortValues(sort)
         val url = BASE.toHttpUrl().newBuilder()
             .addPathSegments("workshop/browse/")
@@ -81,8 +84,11 @@ object WorkshopBrowseRepo {
             .addQueryParameter("section", "readytouseitems")
             .addQueryParameter("actualsort", actualSort)
             .addQueryParameter("p", page.toString())
-            .addQueryParameter("numperpage", "30")
-            .apply { if (sort.supportsTimeWindow && days > 0) addQueryParameter("days", days.toString()) }
+            .addQueryParameter("numperpage", WorkshopRepo.PAGE_SIZE.toString())
+            .apply {
+                val window = WorkshopRepo.searchDays(text, sort, days)
+                if (window > 0) addQueryParameter("days", window.toString())
+            }
             .build()
 
         val request = Request.Builder().url(url)
@@ -90,43 +96,41 @@ object WorkshopBrowseRepo {
             .header("Accept", ACCEPT)
             .build()
 
-        var lastError: Throwable? = null
-        var html: String? = null
-        repeat(2) { attempt ->
-            try {
-                client.newCall(request).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        throw IllegalStateException("工坊网页返回 ${resp.code}")
-                    }
-                    if (body.length < 200) {
-                        throw IllegalStateException("工坊网页返回空内容")
-                    }
-                    html = body
-                    return@repeat
-                }
-            } catch (t: Throwable) {
-                lastError = t
-            }
-        }
-        val payload = html ?: throw IllegalStateException(
-            "连不上 steamcommunity.com：${lastError?.message ?: "未知错误"}（可能需要代理）"
-        )
-
         // 1) 从 HTML 解析条目
+        val payload = loadHtml(http, request)
         var parsed = parseLegacy(payload, page)
         if (parsed.items.isEmpty()) parsed = parseSsr(payload, page)
-        if (parsed.items.isEmpty()) {
+        if (parsed.items.isEmpty() && !parsed.recognizedEmpty) {
             throw IllegalStateException("工坊网页能打开，但没解析出条目（Steam 页面结构可能变了）")
         }
 
         // 2) 用公开 Web API 补文件大小 / 订阅数 / 更新时间（一次批量）
-        val enriched = enrichWithDetails(parsed.items)
+        currentCoroutineContext().ensureActive()
+        val unique = parsed.items.distinctBy { it.id }
+        val enriched = withTimeoutOrNull(4_000L) { enrichWithDetails(unique, http) }
+            ?: unique.map { it.toItem() }
+        WorkshopRepo.searchPage(page, enriched, parsed.total, hasNext = parsed.hasNext)
+    }
 
-        Page(
-            items = enriched,
-            total = parsed.total,
-            hasNext = parsed.hasNext,
+    internal suspend fun loadHtml(client: OkHttpClient, request: Request): String {
+        var lastError: Exception? = null
+        repeat(2) {
+            try {
+                return client.readCancellable(request) { resp ->
+                    check(resp.isSuccessful) { "工坊网页返回 ${resp.code}" }
+                    val body = resp.body?.string().orEmpty()
+                    check(body.length >= 200) { "工坊网页返回空内容" }
+                    body
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                lastError = failure
+            }
+        }
+        throw IllegalStateException(
+            "连不上 steamcommunity.com：${lastError?.message ?: "未知错误"}（可能需要代理）", lastError,
         )
     }
 
@@ -138,7 +142,7 @@ object WorkshopBrowseRepo {
         val description: String,
     )
 
-    private data class Parsed(val items: List<RawItem>, val total: Int, val hasNext: Boolean)
+    private data class Parsed(val items: List<RawItem>, val total: Int, val hasNext: Boolean, val recognizedEmpty: Boolean = false)
 
     // ---------- 老版页面：<div class="workshopItem"> ----------
     private val itemBlockRegex = Regex(
@@ -176,9 +180,9 @@ object WorkshopBrowseRepo {
             )
         }.toList()
         // 和上游一致：出现「下一页」按钮就认为还有
-        val hasNext = items.isNotEmpty() && payload.contains("&p=${page + 1}") &&
-            payload.contains("class='pagebtn'")
-        return Parsed(items, if (hasNext) Int.MAX_VALUE else items.size, hasNext)
+        val hasNext = items.isNotEmpty() && Regex("""(?:&(?:amp;)?|\?)p=${page + 1}\b""").containsMatchIn(payload) &&
+            (payload.contains("class='pagebtn'") || payload.contains("class=\"pagebtn\""))
+        return Parsed(items, 0, hasNext)
     }
 
     // ---------- 新版 SSR：<script id="valve-ssr-data"> ----------
@@ -218,6 +222,7 @@ object WorkshopBrowseRepo {
             }
             var results: org.json.JSONArray? = null
             var totalPages = page
+            var total = 0
             for (i in 0 until queries.length()) {
                 val data = queries.optJSONObject(i)
                     ?.optJSONObject("state")?.optJSONObject("data") ?: continue
@@ -225,6 +230,7 @@ object WorkshopBrowseRepo {
                 if (r != null && data.has("current_page")) {
                     results = r
                     totalPages = data.optInt("total_pages", page)
+                    total = data.optInt("total_count", data.optInt("total", data.optInt("total_results", 0)))
                     break
                 }
             }
@@ -241,7 +247,8 @@ object WorkshopBrowseRepo {
                     description = strip(o.optString("short_description", "")),
                 )
             }.toList()
-            return Parsed(items, totalPages * 30, page < totalPages)
+            return Parsed(items, total, page < totalPages || page * WorkshopRepo.PAGE_SIZE < total,
+                recognizedEmpty = results.length() == 0)
         } catch (t: Throwable) {
             return Parsed(emptyList(), 0, false)
         }
@@ -277,10 +284,9 @@ object WorkshopBrowseRepo {
     }
 
     // ---------- 用公开 Web API 补元数据 ----------
-    private fun enrichWithDetails(raw: List<RawItem>): List<WorkshopRepo.Item> {
-        val byId = HashMap<Long, RawItem>()
-        raw.forEach { byId[it.id] = it }
+    private suspend fun enrichWithDetails(raw: List<RawItem>, http: OkHttpClient): List<WorkshopRepo.Item> {
         if (raw.isEmpty()) return emptyList()
+        val byId = raw.associateBy { it.id }
 
         val body = okhttp3.FormBody.Builder()
             .add("itemcount", raw.size.toString())
@@ -288,53 +294,50 @@ object WorkshopBrowseRepo {
             .apply { raw.forEachIndexed { i, it -> add("publishedfileids[$i]", it.id.toString()) } }
             .build()
         val request = Request.Builder().url(DETAILS).post(body).build()
-        try {
-            client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) return raw.toItems(byId)
+        return try {
+            http.readCancellable(request) { resp ->
+                if (!resp.isSuccessful) return@readCancellable raw.map { it.toItem() }
                 val arr = org.json.JSONObject(resp.body?.string().orEmpty())
-                    .optJSONObject("response")?.optJSONArray("publishedfiledetails") ?: return raw.toItems(byId)
-                val out = ArrayList<WorkshopRepo.Item>(raw.size)
+                    .optJSONObject("response")?.optJSONArray("publishedfiledetails")
+                    ?: return@readCancellable raw.map { it.toItem() }
+                val out = HashMap<Long, WorkshopRepo.Item>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     if (o.optInt("result", 1) != 1) continue
                     val id = o.optString("publishedfileid", "").toLongOrNull() ?: continue
                     val base = byId[id] ?: continue
-                    out.add(
-                        WorkshopRepo.Item(
-                            id = id,
-                            title = o.optString("title", "").ifBlank { base.title },
-                            sizeBytes = o.optString("file_size", "0").toLongOrNull() ?: 0L,
-                            updated = o.optString("time_updated", "0").toLongOrNull() ?: 0L,
-                            subscriptions = o.optString("subscriptions", "0").toLongOrNull() ?: 0L,
-                            previewUrl = o.optString("preview_url", "").ifBlank { base.preview },
-                            description = strip(
-                                o.optString("short_description", "").ifBlank { base.description }
-                            ),
-                            creator = base.author,
-                            tags = emptyList(),
-                        )
+                    out[id] = base.toItem().copy(
+                        title = o.optString("title", "").ifBlank { base.title },
+                        sizeBytes = o.optString("file_size", "0").toLongOrNull() ?: 0L,
+                        updated = o.optString("time_updated", "0").toLongOrNull() ?: 0L,
+                        subscriptions = o.optString("subscriptions", "0").toLongOrNull() ?: 0L,
+                        previewUrl = o.optString("preview_url", "").ifBlank { base.preview },
+                        description = strip(o.optString("short_description", "").ifBlank { base.description }),
                     )
                 }
-                return out.ifEmpty { raw.toItems(byId) }
+                // 批量接口可能乱序或缺项，仍以网页的排序与条目为准。
+                raw.map { out[it.id] ?: it.toItem() }
             }
-        } catch (t: Throwable) {
-            return raw.toItems(byId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            raw.map { it.toItem() }
         }
     }
 
-    private fun List<RawItem>.toItems(byId: Map<Long, RawItem>): List<WorkshopRepo.Item> = map { r ->
+    private fun RawItem.toItem(): WorkshopRepo.Item =
         WorkshopRepo.Item(
-            id = r.id,
-            title = r.title,
+            id = id,
+            title = title,
             sizeBytes = 0L,
             updated = 0L,
             subscriptions = 0L,
-            previewUrl = r.preview,
-            description = r.description,
-            creator = r.author,
+            previewUrl = preview,
+            description = description,
+            creator = author,
             tags = emptyList(),
         )
-    }
 
     private fun strip(s: String): String {
         if (s.isBlank()) return ""
