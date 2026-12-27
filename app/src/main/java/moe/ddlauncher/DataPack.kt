@@ -39,6 +39,19 @@ object DataPack {
 
     fun isInstalled(context: Context): Boolean = File(dir(context), MARKER).isFile
 
+    /** 只提取本次报错的条目，不触发整包导入或重置布局记录。 */
+    internal fun readOriginals(context: Context, uri: Uri, targets: List<RepairTarget>): Map<String, ByteArray> {
+        val resolver = context.contentResolver
+        runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull()?.use { fd ->
+            if (fd.statSize > 0) {
+                val zip = runCatching { java.util.zip.ZipFile("/proc/self/fd/${fd.fd}") }.getOrNull()
+                if (zip != null) return zip.use { PatchRecovery.readPack(it, targets) }
+            }
+        }
+        val input = resolver.openInputStream(uri) ?: error("无法读取所选文件，请重新选择游戏安装包")
+        return PatchRecovery.readPack(input, targets)
+    }
+
     /**
      * 当前装着的这份数据包对应哪个游戏版本。
      * 优先读导入时记下的版本号；没有记录但存了清单，就重新解析一遍（解析器以后改进了也能自愈）；

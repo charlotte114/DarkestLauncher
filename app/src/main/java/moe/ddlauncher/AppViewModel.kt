@@ -42,6 +42,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val loading: Boolean = true,
         val mods: List<ModInfo> = emptyList(),
         val launchError: String? = null,
+        val repairTargets: List<RepairTarget> = emptyList(),
         val busy: String? = null,
         val hasAccess: Boolean = false,
         val packInstalled: Boolean = false,
@@ -2738,26 +2739,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var launchJob: kotlinx.coroutines.Job? = null
 
-    fun dismissLaunchError() = _state.update { it.copy(launchError = null) }
+    fun dismissLaunchError() = _state.update { it.copy(launchError = null, repairTargets = emptyList()) }
+
+    fun repairAndLaunch(uri: Uri) = startLaunch(uri)
 
     /** 启动入口。 */
     fun launch() {
         startLaunch()
     }
 
-    private fun startLaunch() {
+    private fun startLaunch(repairPack: Uri? = null) {
         val ui = _state.value
         if (launchJob?.isActive == true || ui.busy != null || ui.packProgress != null || ui.syncRunning) return
+        if (repairPack != null && ui.repairTargets.isEmpty()) return
         val ctx = getApplication<Application>()
         launchJob = viewModelScope.launch {
-            _state.update { it.copy(busy = "正在启动游戏…", launchError = null) }
+            var repairing = repairPack != null
+            _state.update { it.copy(busy = if (repairing) "正在校验并恢复游戏文件…" else "正在启动游戏…",
+                launchError = null, repairTargets = emptyList()) }
             try {
+                if (repairPack != null) {
+                    withContext(Dispatchers.IO) {
+                        val stock = DataPack.readOriginals(ctx, repairPack, ui.repairTargets)
+                        PatchRecovery.install(DataPack.dir(ctx), ui.repairTargets, stock) { gamePids().isEmpty() }
+                    }
+                    repairing = false
+                    DdLog.i(ctx, "engine", "已从原包恢复 ${ui.repairTargets.size} 个游戏文件")
+                    _state.update { it.copy(busy = "正在启动游戏…") }
+                }
                 launchGame()
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
                 DdLog.e(ctx, "launch", t)
-                _state.update { it.copy(launchError = t.message ?: t.javaClass.simpleName) }
+                val targets = if (repairing) ui.repairTargets else (t as? PatchMismatch)?.targets.orEmpty()
+                if (!repairing) targets.forEach { DdLog.i(ctx, "engine", "校验失败 ${it.path} SHA-256=${it.fingerprint}") }
+                val message = if (repairing) "修复失败。\n${t.message ?: "无法读取安装包"}"
+                    else t.message ?: t.javaClass.simpleName
+                _state.update { it.copy(launchError = message, repairTargets = targets) }
             } finally {
                 _state.update { it.copy(busy = null, loading = false) }
             }
@@ -2907,11 +2926,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             stage("贴图")
             // 转换后的 DDS 大小才是实际的读取需求。两项共用 exefs/main，必须一起校验、
             // 还原并写入；失败时不得把镜像或不匹配的布局交给游戏进程。
-            WideScreen.prepare(ctx, textures.limit, skipIntro) { gamePids().isEmpty() }
-            // 画面切换会临时卸下功能补丁；不需要改动引擎时 prepare 会早返回，所以每次启动都在这里补装。
-            if (FeaturePatch.apply(DataPack.dir(ctx), skipIntro)) {
-                DdLog.i(ctx, "feature", "已更新角色面板、战利品与开屏设置，直接进入标题页=$skipIntro")
+            val root = DataPack.dir(ctx)
+            val stopped = { gamePids().isEmpty() }
+            // 覆盖升级后即使补丁选项完全相同也核对一次代码段，以后恢复普通启动的快速检查。
+            val apk = File(ctx.applicationInfo.sourceDir)
+            val installKey = "${apk.path}:${apk.lastModified()}:${apk.length()}"
+            val verifyExisting = settings.getString("engine_verified_install", null) != installKey
+            PatchRecovery.prepare(root, stopped, { hash ->
+                DdLog.i(ctx, "engine", "已恢复旧版引擎，原文件 SHA-256=$hash")
+            }) {
+                WideScreen.prepare(ctx, textures.limit, stopped)
+                // 画面切换或复用成功后统一安装本次选择的功能层。
+                if (FeaturePatch.apply(root, skipIntro, verifyExisting)) {
+                    DdLog.i(ctx, "feature", "已更新角色面板、战利品与开屏设置，直接进入标题页=$skipIntro")
+                }
             }
+            if (verifyExisting) settings.edit().putString("engine_verified_install", installKey).apply()
             textures.record(ctx)
             stage("画面")
             val ordered = current.ordered

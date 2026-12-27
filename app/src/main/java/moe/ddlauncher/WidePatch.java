@@ -163,6 +163,17 @@ final class WidePatch {
         byte[] convert(byte[] input, WideGeometry geometry, int textureMiB) throws IOException {
             return engine || overlay ? fixedSize(input, geometry, textureMiB) : layout(input, geometry);
         }
+
+        // 反向转换会丢弃坐标和部分空白。指纹记录丢失时，还要按当前比例重算并逐字节核对。
+        boolean matchesLayout(byte[] disk, WideGeometry desired) {
+            if (engine || overlay || desired == null) return false;
+            try {
+                byte[] stock = layout(disk, null);
+                return original.equals(hash(stock)) && Arrays.equals(disk, layout(stock, desired));
+            } catch (IOException e) {
+                return false;
+            }
+        }
     }
 
     private static MessageDigest sha256() {
@@ -273,6 +284,7 @@ final class WidePatch {
                                             Consumer<Set<String>> beforeCommit) throws IOException {
         List<Path> staged = new ArrayList<>();
         List<Path> destinations = new ArrayList<>();
+        List<RepairTarget> errors = new ArrayList<>();
         Set<String> current = new HashSet<>();
         Set<String> next = new HashSet<>();
         try {
@@ -283,26 +295,43 @@ final class WidePatch {
                 File file = new File(root, target.name);
                 // 可选美术资源只处理原版和本机已知输出，缺失或自定义时沿用玩家的版本。
                 if (target.overlay && (!file.isFile() || file.length() != 2294)) continue;
+                if (!file.exists()) {
+                    errors.add(new RepairTarget(target.name, target.original, null));
+                    continue;
+                }
                 if (!file.isFile() || file.length() > 20 * 1024 * 1024) {
                     throw new IOException("未找到匹配的 2.2.1 文件：" + target.name);
                 }
                 byte[] data = Files.readAllBytes(file.toPath());
-                String inputHash = hash(data);
+                // 先在内存撤下已识别的功能层。宽屏指纹不匹配时，磁盘和修复备份必须仍是原来的成品。
+                String diskHash = hash(data);
+                String inputHash = target.engine && FeaturePatch.restoreForWide(data) ? hash(data) : diskHash;
                 String key = target.name + ":" + inputHash;
                 if (!target.original.equals(inputHash)) {
-                    // 仅路径和 SHA-256 同时匹配才允许反向处理，绝不从未知文件推测原值。
+                    // 未记录的布局只能原样复用，不能据此改写自定义内容。
                     if (!target.legacy.equals(inputHash) && !known.contains(key)) {
                         if (target.overlay) continue;
-                        throw new IOException("版本不符或文件已修改，已保留原文件：" + target.name);
+                        if (target.matchesLayout(data, desired)) {
+                            current.add(key);
+                            next.add(key);
+                        } else {
+                            errors.add(new RepairTarget(target.name, target.original, diskHash));
+                        }
+                        continue;
                     }
                     current.add(key);
                     if (sameProfile && active && known.contains(key)) {
                         next.add(key);
                         continue;
                     }
-                    data = target.convert(data, null, TextureReadLimit.STOCK);
-                    if (!target.original.equals(hash(data))) {
-                        throw new IOException("无法还原原版文件：" + target.name);
+                    try {
+                        data = target.convert(data, null, TextureReadLimit.STOCK);
+                    } catch (IOException | IllegalStateException e) {
+                        data = null;
+                    }
+                    if (data == null || !target.original.equals(hash(data))) {
+                        if (!target.overlay) errors.add(new RepairTarget(target.name, target.original, diskHash));
+                        continue;
                     }
                 }
                 if (active) data = target.convert(data, desired, textureMiB);
@@ -318,6 +347,15 @@ final class WidePatch {
                 if (!outputHash.equals(hash(Files.readAllBytes(tmp)))) {
                     throw new IOException("写入校验失败：" + target.name);
                 }
+            }
+            if (!errors.isEmpty()) {
+                RepairTarget first = errors.get(0);
+                if (errors.size() == 1 && first.getPath().equals("exefs/main") && first.getFingerprint() != null) {
+                    throw new EngineMismatch("版本不符或文件已修改，已保留原文件：" + first.getPath(), first.getFingerprint());
+                }
+                String message = errors.size() == 1 ? "文件缺失或校验失败：" + first.getPath()
+                        : "共 " + errors.size() + " 个文件缺失或校验失败，包括 " + first.getPath();
+                throw new PatchMismatch(message, errors);
             }
             if (!staged.isEmpty()) {
                 // 中途退出后磁盘可能混有前后两种比例。只记录本轮实际读到和即将写入的

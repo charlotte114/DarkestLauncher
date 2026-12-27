@@ -49,7 +49,7 @@ object WideScreen {
     }
 
     @Synchronized
-    internal fun prepare(ctx: Context, textureMiB: Int, skipIntro: Boolean, gameStopped: () -> Boolean) {
+    internal fun prepare(ctx: Context, textureMiB: Int, gameStopped: () -> Boolean) {
         PictureSnapshot.invalidateForScreen(ctx)
         val p = prefs(ctx)
         val restore = p.contains(ACTIVE) || p.contains(PENDING) || p.contains(PROFILE)
@@ -70,27 +70,15 @@ object WideScreen {
             DdLog.i(ctx, "wide", "现有画面补丁已核验，不需要重复写入")
             return
         }
-        FeaturePatch.detach(root)
-        var failure: Throwable? = null
-        try {
-            val next = WidePatch.apply(root, WidePatch.patchStream(patch), desired, textureMiB, wasWide, known, same) {
-                check(p.edit().putBoolean(PENDING, true).putStringSet(HASHES, it).commit()) { "无法记录画面切换状态" }
-            }
-            if (!same || p.contains(PENDING) || next != known) {
-                val edit = p.edit().remove(PENDING)
-                if (layer == null) edit.remove(ACTIVE) else edit.putString(ACTIVE, layer)
-                if (profile == null) edit.remove(PROFILE).remove(HASHES)
-                else edit.putString(PROFILE, profile).putStringSet(HASHES, next)
-                check(edit.commit()) { "无法保存画面设置，请重试" }
-            }
-        } catch (t: Throwable) {
-            failure = t
-            throw t
-        } finally {
-            try { FeaturePatch.apply(root, skipIntro) }
-            catch (t: Throwable) {
-                if (failure != null) failure.addSuppressed(t) else throw t
-            }
+        val next = WidePatch.apply(root, WidePatch.patchStream(patch), desired, textureMiB, wasWide, known, same) {
+            check(p.edit().putBoolean(PENDING, true).putStringSet(HASHES, it).commit()) { "无法记录画面切换状态" }
+        }
+        if (!same || p.contains(PENDING) || next != known) {
+            val edit = p.edit().remove(PENDING)
+            if (layer == null) edit.remove(ACTIVE) else edit.putString(ACTIVE, layer)
+            if (profile == null) edit.remove(PROFILE).remove(HASHES)
+            else edit.putString(PROFILE, profile).putStringSet(HASHES, next)
+            check(edit.commit()) { "无法保存画面设置，请重试" }
         }
     }
 }

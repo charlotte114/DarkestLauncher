@@ -14,11 +14,12 @@ import java.util.Arrays;
  * 普通和宽屏共用的 2.2.1 修复。仅识别原版、仅含小镇修复的旧版和完整新版。
  * 同一次原子替换写入所有修改，混合或未知字节拒绝改动。
  * 开屏开关是独立选项：保留前端读取语言和战役的阶段，只跳过展示。
- * 宽屏补丁会校验原版引擎哈希，因此它写引擎前必须先 detach()，结束后再 apply()。
+ * 宽屏补丁在内存中撤销功能层并核对整文件，成功后按当前选项 apply()。
  */
 final class FeaturePatch {
     private static final String ENGINE = "exefs/main";
-    private static final int ENGINE_SIZE = 18_524_796;
+    static final int ENGINE_SIZE = 18_524_796;
+    static final String STOCK_SHA256 = "4f8e01a518ead95457aa153bf58977581e7066f1fa8df6eb80c2f427e71d0760";
     // NSO 头 0xA0 的 32 字节是未压缩代码段 [0x108, 0xE67038) 的 SHA-256。
     private static final int HASH_OFFSET = 0xA0;
     private static final int HASH_SIZE = 32;
@@ -80,32 +81,41 @@ final class FeaturePatch {
 
     /** 返回是否实际改写了引擎文件；已经启用时直接返回 false。 */
     static boolean apply(File root) throws IOException {
-        return set(root, true, false);
+        return apply(root, false);
     }
 
     /** 功能补丁开启时，按本次选择安装或卸下开屏补丁。 */
     static boolean apply(File root, boolean skipIntro) throws IOException {
-        return set(root, true, skipIntro);
+        return apply(root, skipIntro, false);
+    }
+
+    static boolean apply(File root, boolean skipIntro, boolean verifyExisting) throws IOException {
+        return set(root, true, skipIntro, verifyExisting);
     }
 
     /** 还原为未启用功能层时的字节，供宽屏补丁校验原版或已知宽屏哈希。 */
     static boolean detach(File root) throws IOException {
-        return set(root, false, false);
+        return set(root, false, false, false);
     }
 
-    private static boolean set(File root, boolean enabled, boolean skipIntro) throws IOException {
+    private static boolean set(File root, boolean enabled, boolean skipIntro, boolean verifyExisting) throws IOException {
         File file = new File(root, ENGINE);
+        if (file.isFile() && file.length() < ENGINE_SIZE) {
+            throw new EngineMismatch("引擎文件不完整，已保留原文件：" + ENGINE, GeometryKeyKt.sha256Hex(file));
+        }
         if (!file.isFile() || file.length() != ENGINE_SIZE) {
             throw new IOException("未找到匹配的 2.2.1 引擎文件：" + ENGINE);
         }
         Version current = version(file);
         IntroState currentIntro = introState(file);
         if (current == Version.UNKNOWN || currentIntro == IntroState.UNKNOWN) {
-            throw new IOException("版本不符或引擎文件已修改，已保留原文件：" + ENGINE);
+            throw new EngineMismatch("版本不符或引擎文件已修改，已保留原文件：" + ENGINE,
+                    GeometryKeyKt.sha256Hex(file));
         }
         Version expected = enabled ? Version.CURRENT : Version.ORIGINAL;
         IntroState expectedIntro = enabled && skipIntro ? IntroState.SKIP : IntroState.ORIGINAL;
-        if (current == expected && currentIntro == expectedIntro) return false;
+        boolean unchanged = current == expected && currentIntro == expectedIntro;
+        if (unchanged && !verifyExisting) return false;
 
         byte[] data = Files.readAllBytes(file.toPath());
         if (data.length != ENGINE_SIZE) {
@@ -116,9 +126,11 @@ final class FeaturePatch {
         }
         byte[] storedHash = Arrays.copyOfRange(data, HASH_OFFSET, HASH_OFFSET + HASH_SIZE);
         if (!MessageDigest.isEqual(storedHash, codeHash(data))) {
-            throw new IOException("引擎校验失败，已保留原文件：" + ENGINE);
+            throw new EngineMismatch("引擎校验失败，已保留原文件：" + ENGINE,
+                    GeometryKey.INSTANCE.digest(data));
         }
 
+        if (unchanged) return false;
         replace(data, enabled, skipIntro);
         System.arraycopy(codeHash(data), 0, data, HASH_OFFSET, HASH_SIZE);
         write(file, expected, expectedIntro, data);
@@ -127,8 +139,16 @@ final class FeaturePatch {
 
     // 宽屏记录的是装入功能补丁之前的指纹。只在内存副本中撤下完整新版，供逐文件核对。
     static boolean restoreCurrentImage(byte[] data) {
-        if (data.length != ENGINE_SIZE || version(data) != Version.CURRENT ||
-                introState(data) == IntroState.UNKNOWN ||
+        return data.length == ENGINE_SIZE && version(data) == Version.CURRENT && restoreForWide(data);
+    }
+
+    /** 宽屏升级也接受旧小镇版本，调用方仍须核对撤下功能层后的完整指纹。 */
+    static boolean restoreForWide(byte[] data) {
+        if (data.length != ENGINE_SIZE) return false;
+        Version current = version(data);
+        IntroState intro = introState(data);
+        if (current == Version.UNKNOWN || intro == IntroState.UNKNOWN ||
+                (current == Version.ORIGINAL && intro == IntroState.ORIGINAL) ||
                 !MessageDigest.isEqual(codeHash(data), Arrays.copyOfRange(data, HASH_OFFSET, HASH_OFFSET + HASH_SIZE))) {
             return false;
         }
@@ -154,8 +174,22 @@ final class FeaturePatch {
         replace(data, false, false);
         System.arraycopy(codeHash(data), 0, data, HASH_OFFSET, HASH_SIZE);
         if (wide != null && (patch == null || !WidePatch.restoreBattleImage(data, patch, wide))) return false;
-        return MessageDigest.isEqual(sha256().digest(data),
-                hex("4f8e01a518ead95457aa153bf58977581e7066f1fa8df6eb80c2f427e71d0760"));
+        return MessageDigest.isEqual(sha256().digest(data), hex(STOCK_SHA256));
+    }
+
+    /** 仅在校验失败后的内存副本上尝试恢复。任何未知改动都会使最终的整文件校验失败。 */
+    static boolean recoverStockImage(byte[] image) {
+        if (image.length != ENGINE_SIZE || version(image) == Version.UNKNOWN ||
+                introState(image) == IntroState.UNKNOWN) return false;
+        // 早期固定画面实验版本沿用了原版文件头。只识别这份完整的已知文件。
+        if (GeometryKey.INSTANCE.digest(image).equals(
+                "0ff78c4cc57eae09a7c3ef3de4e9a550d908e585a5fe39cf811b174793536c06")) {
+            System.arraycopy(hex("e90e170b347d04539f02086b09010054096d1c53"), 0, image, 0x8D9E90, 20);
+            System.arraycopy(hex("ff021e71"), 0, image, 0x8DA104, 4);
+        }
+        replace(image, false, false);
+        System.arraycopy(codeHash(image), 0, image, HASH_OFFSET, HASH_SIZE);
+        return MessageDigest.isEqual(sha256().digest(image), hex(STOCK_SHA256));
     }
 
     private static void replace(byte[] data, boolean enabled, boolean skipIntro) {

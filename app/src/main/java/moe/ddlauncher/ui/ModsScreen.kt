@@ -160,6 +160,7 @@ fun ModsApp(
     onRefresh: () -> Unit,
     onLaunch: () -> Unit,
     onDismissLaunchError: () -> Unit,
+    onRepair: (Uri) -> Unit,
     onToggle: (ModInfo, Boolean) -> Unit,
     onRenameMod: (String, String) -> Boolean,
     onDelete: (ModInfo) -> Unit,
@@ -259,6 +260,10 @@ fun ModsApp(
     val packPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) onImportPack(uri) }
+
+    val repairPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) onRepair(uri) }
 
     // 存档 zip：有些 ROM 把 zip 标成 octet-stream，多列几种类型不然选择器里看不到
     val savePicker = rememberLauncherForActivityResult(
@@ -702,11 +707,31 @@ fun ModsApp(
 
     state.busy?.let { BusyDialog(it) }
     state.launchError?.let { message ->
+        val files = state.repairTargets
+        val canRepair = files.isNotEmpty()
         AlertDialog(
             onDismissRequest = onDismissLaunchError,
             title = { Text("无法启动游戏") },
-            text = { Text(message) },
-            confirmButton = { TextButton(onClick = onDismissLaunchError) { Text("知道了") } },
+            text = {
+                Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                    Text(message)
+                    if (canRepair) {
+                        Text("\n请选择原版 2.2.1 游戏 APK 或 ZIP。启动器会先备份已有文件，仅恢复下列文件，保留存档和 MOD。")
+                        if (files.any { !it.isEngine }) Text("如果你修改过这些布局，修复会替换你的改动。")
+                        files.forEach { Text("• ${it.path}", style = MaterialTheme.typography.bodySmall) }
+                    }
+                }
+            },
+            confirmButton = {
+                if (canRepair) {
+                    TextButton(onClick = { repairPicker.launch(arrayOf("*/*")) }) { Text("选择原包修复并启动") }
+                } else {
+                    TextButton(onClick = onDismissLaunchError) { Text("知道了") }
+                }
+            },
+            dismissButton = {
+                if (canRepair) TextButton(onClick = onDismissLaunchError) { Text("取消") }
+            },
         )
     }
 

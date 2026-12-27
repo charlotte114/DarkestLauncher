@@ -210,6 +210,7 @@ class MainActivity : ComponentActivity() {
                         onRefresh = { vm.refresh() },
                         onLaunch = { vm.launch() },
                         onDismissLaunchError = vm::dismissLaunchError,
+                        onRepair = vm::repairAndLaunch,
                         onToggle = { mod, on -> vm.toggle(mod, on) },
                         onRenameMod = { id, name -> vm.renameMod(id, name) },
                         onDelete = { vm.delete(it) },
