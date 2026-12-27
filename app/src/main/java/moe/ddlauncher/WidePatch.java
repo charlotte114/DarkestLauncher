@@ -234,15 +234,19 @@ final class WidePatch {
     // 侧栏启动时只读校验。必须整套指令都与当前屏幕计算结果一致，不能直接覆盖未知字节再验原版。
     static boolean restoreBattleImage(byte[] image, byte[] patch, WideGeometry geometry) throws IOException {
         List<Target> files = readTargets(patch);
-        if (files.isEmpty() || !files.get(0).binary) return false;
+        if (files.isEmpty() || !files.get(0).name.equals("exefs/main")) return false;
         for (Edit edit : files.get(0).changes) {
-            if (edit.rule.equals("$codeHash")) continue; // FeaturePatch 已核对实际代码段摘要
-            byte[] expected = edit.instruction(geometry);
-            if (expected.length != edit.original.length) return false;
-            for (int i = 0; i < expected.length; i++) {
-                if (image[edit.offset + i] != expected[i]) return false;
+            if (edit.offset < 0 || edit.offset > image.length - edit.original.length) return false;
+            // 功能补丁和贴图容量已还原，原始代码段摘要随宽屏指令一并恢复。
+            // 磁盘上的代码段摘要由 FeaturePatch 预先核对，最后仍校验整个原版文件。
+            if (!edit.rule.equals("$codeHash")) {
+                byte[] expected = edit.instruction(geometry);
+                if (expected.length != edit.original.length) return false;
+                for (int i = 0; i < expected.length; i++) {
+                    if (image[edit.offset + i] != expected[i]) return false;
+                }
             }
-            System.arraycopy(edit.original, 0, image, edit.offset, expected.length);
+            System.arraycopy(edit.original, 0, image, edit.offset, edit.original.length);
         }
         return true;
     }

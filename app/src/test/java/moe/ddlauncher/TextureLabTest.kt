@@ -227,6 +227,10 @@ class TextureLabTest {
         assertArrayEquals(original, file.readBytes())
     }
 
+    @Test fun battleCheckRejectsTruncatedWideImage() {
+        assertFalse(WidePatch.restoreBattleImage(ByteArray(0xa0), table.readBytes(), WideGeometry(2400, 1080)))
+    }
+
     // 仅检查本地副本的补丁合成与可逆性，不代表运行时的 MOD 兼容性。
     @Test fun wideAndTexturesCanBeRestoredIndependently() {
         val source = System.getenv("DD_TEST_NX")?.let(::File)
@@ -249,6 +253,11 @@ class TextureLabTest {
         val combined = file.readBytes()
         assertTrue(FeaturePatch.supportsBattle(tmp.root, wide, patch))
         assertArrayEquals(combined, file.readBytes())
+        // 必须先验证磁盘代码段，不能让宽屏表中的原版摘要掩盖损坏的文件头。
+        val badHeader = combined.clone().apply { this[0xa0] = this[0xa0].inc() }
+        file.writeBytes(badHeader)
+        assertFalse(FeaturePatch.supportsBattle(tmp.root, wide, patch))
+        assertArrayEquals(badHeader, file.readBytes())
         // 即使代码段摘要自洽，已知宽屏位置上的未知指令也不能被还原步骤掩盖。
         val changed = combined.clone()
         changed[0xd8a06c] = changed[0xd8a06c].inc()
