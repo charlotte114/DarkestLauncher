@@ -47,19 +47,25 @@ public class PictureSnapshotTest {
         Set<String> known = Collections.singleton("assets/test:" + picture(bytes));
         WideGeometry wide = new WideGeometry(2400, 1080);
         PictureSnapshot.INSTANCE.endInspection();
-        PictureSnapshot.INSTANCE.writeFinished(root, wide, TextureReadLimit.STOCK, "v13:" + GeometryKey.INSTANCE.geometry(2400, 1080, TextureReadLimit.STOCK) + ":2400x800",
-                "2400x800", known, bytes);
+        assertEquals("1760x792", wide.layer());
+        assertTrue(wide.profile().startsWith("v14:"));
+        PictureSnapshot.INSTANCE.writeFinished(root, wide, TextureReadLimit.STOCK, wide.profile(), wide.layer(), known, bytes);
         assertTrue(PictureSnapshot.INSTANCE.matches(root, bytes, wide, known,
-                TextureReadLimit.STOCK, "v13:" + GeometryKey.INSTANCE.geometry(2400, 1080, TextureReadLimit.STOCK) + ":2400x800", "2400x800"));
+                TextureReadLimit.STOCK, wide.profile(), wide.layer()));
         assertFalse(PictureSnapshot.INSTANCE.matches(root, bytes, wide, known,
-                TextureReadLimit.STOCK, "v13:" + GeometryKey.INSTANCE.geometry(2400, 1080, TextureReadLimit.STOCK) + ":2400x800", "2400x804"));
+                TextureReadLimit.STOCK, wide.profile().replace("v14:", "v13:"), wide.layer()));
+        assertFalse(PictureSnapshot.INSTANCE.matches(root, bytes, wide, known,
+                TextureReadLimit.STOCK, wide.profile(), "1760x794"));
+        bytes[0] ^= 1;
+        assertFalse(PictureSnapshot.INSTANCE.matches(root, bytes, wide, known,
+                TextureReadLimit.STOCK, wide.profile(), wide.layer()));
         PictureSnapshot.INSTANCE.endInspection();
     }
 
     @Test
     public void sameCanvasDifferentPhysicalAspectIsNotTheSameVerificationKey() throws Exception {
         WideGeometry a = new WideGeometry(2400, 1080);
-        WideGeometry b = new WideGeometry(3840, 1728); // 20:9 与 2400x1080 同为 128:9，向下找偶数的绘制层相同。
+        WideGeometry b = new WideGeometry(3840, 1728); // 同为 20:9，取偶后的绘制层相同。
         assertEquals(a.layerW, b.layerW);
         assertEquals(a.layerH, b.layerH);
         assertEquals(a.canvas, b.canvas, 0f);

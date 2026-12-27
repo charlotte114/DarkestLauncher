@@ -242,7 +242,7 @@
 
 ### 可在仓库中复跑的测试
 
-在仓库根目录按 [README 构建环境](../README.md#构建) 准备 JDK、SDK 和 NDK。以下 JVM 测试中的内存样本是构造数据。两个引擎文件测试需要自备原始文件，未设置环境变量时会跳过。`DD_TEST_NX` 指向包含 `exefs/main` 和 [widescreen.patch](../app/src/main/assets/widescreen.patch) 所列文件的根目录。
+在仓库根目录按 [README 构建环境](../README.md#构建) 准备 JDK、SDK 和 NDK。以下 JVM 测试中的内存样本是构造数据。引擎和[宽屏回归测试](widescreen.md)需要自备原始文件，未设置环境变量时会跳过。`DD_TEST_NX` 指向包含 `exefs/main` 和 [widescreen.patch](../app/src/main/assets/widescreen.patch) 所列文件的根目录。
 
 ```bash
 # 有原始文件时先设置以下变量

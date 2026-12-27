@@ -48,10 +48,6 @@ object WideScreen {
         return if (supported) null else "当前启动器没有配套的 2.2.1 宽屏运行时。"
     }
 
-    @JvmStatic
-    internal fun wideProfile(desired: WideGeometry): String =
-        "v13:${GeometryKey.geometry(desired.displayW, desired.displayH, TextureReadLimit.STOCK)}:${desired.layerW}x${desired.layerH}"
-
     @Synchronized
     internal fun prepare(ctx: Context, textureMiB: Int, gameStopped: () -> Boolean) {
         PictureSnapshot.invalidateForScreen(ctx)
@@ -61,22 +57,18 @@ object WideScreen {
         val desired = if (size != null && unavailableReason(ctx, size) == null) WideGeometry(size.first, size.second) else null
         if (desired == null && textureMiB == TextureReadLimit.STOCK && !restore) return
         check(gameStopped()) { "游戏进程还未退出，请稍后重试" }
-        val layer = desired?.let { "${it.layerW}x${it.layerH}" }
-        val wideProfile = desired?.let { wideProfile(it) }
+        val layer = desired?.layer()
+        val wideProfile = desired?.profile()
         val profile = if (textureMiB == TextureReadLimit.STOCK) wideProfile else "${wideProfile ?: "normal"}:read=$textureMiB"
         val same = !p.contains(PENDING) && profile == p.getString(PROFILE, null) && layer == p.getString(ACTIVE, null)
         val known = p.getStringSet(HASHES, null).orEmpty()
         val wasWide = p.contains(ACTIVE) || known.any { !it.startsWith("exefs/main:") }
         val root = DataPack.dir(ctx)
-        val patch = WidePatch.patchSnapshot(ctx.assets.open("widescreen.patch"))
+        val patch = ctx.assets.open("widescreen.patch").use { WidePatch.patchSnapshot(it) }
         if (same && textureMiB == TextureReadLimit.STOCK && desired != null && layer != null && profile != null &&
             WidePatch.reuseVerified(root, patch, desired, known, profile, layer)) {
-            try {
-                if (FeaturePatch.verifyCurrent(root)) {
-                    DdLog.i(ctx, "wide", "现有画面补丁已核验，不需要重复写入")
-                    return
-                }
-            } finally { PictureSnapshot.finishUnchanged() }
+            DdLog.i(ctx, "wide", "现有画面补丁已核验，不需要重复写入")
+            return
         }
         FeaturePatch.detach(root)
         var failure: Throwable? = null

@@ -26,6 +26,9 @@ import java.util.function.Consumer;
  * 手机切换分辨率时先在内存中还原，再按新比例计算，避免多次叠加同一组偏移。
  */
 final class WidePatch {
+    private static final String ATTACK_OVERLAY = "romfs/fx/attack_overlay/attack_overlay.sprite.skel";
+    private static final int LAYOUT_COUNT = 22;
+
     private static final class Edit {
         final int offset;
         final byte[] original;
@@ -53,7 +56,7 @@ final class WidePatch {
 
     private static final class Target {
         final String name, original, legacy;
-        final boolean binary;
+        final boolean engine, overlay;
         final List<Edit> changes = new ArrayList<>();
 
         Target(String header) {
@@ -61,23 +64,25 @@ final class WidePatch {
             name = parts[0];
             original = parts[1];
             legacy = parts[2]; // #4 已写入的文件没有动态版的本地记录。
-            binary = name.equals("exefs/main");
+            engine = name.equals("exefs/main");
+            overlay = name.equals(ATTACK_OVERLAY);
         }
 
         // main 只做等长替换。直接在已校验的内存副本上处理，换比例时避免同时保留
         // 旧版、原版和新版三份 18 MB 的数组。宽屏和读取容量必须先一起还原，再按需重算。
-        private byte[] engine(byte[] data, WideGeometry geometry, int textureMiB) throws IOException {
-            TextureReadLimit.patch(data, textureMiB);
+        private byte[] fixedSize(byte[] data, WideGeometry geometry, int textureMiB) throws IOException {
+            if (engine) TextureReadLimit.patch(data, textureMiB);
             for (Edit edit : changes) {
                 byte[] value = edit.original;
                 if (geometry != null) {
                     if (edit.rule.equals("$codeHash")) continue;
                     value = edit.instruction(geometry);
                 }
-                if (value.length != edit.original.length) throw new IOException("引擎指令长度不符");
+                if (value.length != edit.original.length || edit.offset < 0 || edit.offset > data.length - value.length)
+                    throw new IOException("二进制补丁长度或位置不符：" + name);
                 System.arraycopy(value, 0, data, edit.offset, value.length);
             }
-            if (geometry != null || textureMiB != TextureReadLimit.STOCK) {
+            if (engine && (geometry != null || textureMiB != TextureReadLimit.STOCK)) {
                 // 2.2.1 未压缩代码段从文件偏移 0x108 开始，不含 NSO 头及后面的资源段。
                 MessageDigest digest = sha256();
                 digest.update(data, 0x108, 0xe67038 - 0x108);
@@ -156,7 +161,7 @@ final class WidePatch {
         }
 
         byte[] convert(byte[] input, WideGeometry geometry, int textureMiB) throws IOException {
-            return binary ? engine(input, geometry, textureMiB) : layout(input, geometry);
+            return engine || overlay ? fixedSize(input, geometry, textureMiB) : layout(input, geometry);
         }
     }
 
@@ -193,21 +198,15 @@ final class WidePatch {
                              Consumer<Set<String>> beforeCommit) throws IOException {
         byte[] originalTable = patch.readAllBytes();
         if (root != null && desired != null && sameProfile && textureMiB == TextureReadLimit.STOCK) {
-            String gp = geometryName(desired);
-            if (reuseVerified(root, originalTable, desired, known, gp, gp)) return known;
+            if (reuseVerified(root, originalTable, desired, known, desired.profile(), desired.layer())) return known;
         }
-        try (InputStream copy = new ByteArrayInputStream(originalTable)) {
-            Set<String> next = applyOld(root, copy, desired, textureMiB, wasWide, known, sameProfile, beforeCommit);
-            if (desired != null && textureMiB == TextureReadLimit.STOCK) {
-                String g = geometryName(desired);
-                PictureSnapshot.INSTANCE.writeFinished(root, desired, textureMiB, g, g, next, originalTable);
-            }
-            return next;
+        Set<String> next = applyTargets(root, readTargets(originalTable), desired, textureMiB, wasWide,
+                known, sameProfile, beforeCommit);
+        if (desired != null && textureMiB == TextureReadLimit.STOCK) {
+            PictureSnapshot.INSTANCE.writeFinished(root, desired, textureMiB, desired.profile(),
+                    desired.layer(), next, originalTable);
         }
-    }
-
-    private static String geometryName(WideGeometry g) {
-        return "v13:" + GeometryKey.INSTANCE.geometry(g.displayW, g.displayH, TextureReadLimit.STOCK) + ":" + g.layerW + "x" + g.layerH;
+        return next;
     }
 
     /** Check each actual file after this process completed and verified the same image. */
@@ -215,20 +214,15 @@ final class WidePatch {
                                  String profile, String layer) throws IOException {
         if (!PictureSnapshot.INSTANCE.matches(root, patch, geometry, known, TextureReadLimit.STOCK, profile, layer)) return false;
         List<Target> targets = readTargets(patch);
-        if (targets.size() != 23 || !targets.get(0).binary) return false;
-        Set<String> baseline = new HashSet<>();
-        for (Target t : targets) {
-            File file = new File(root, t.name);
+        if (known.size() != targets.size()) return false;
+        for (Target target : targets) {
+            File file = new File(root, target.name);
             if (!file.isFile() || file.length() > 20 * 1024 * 1024) return false;
             byte[] disk = Files.readAllBytes(file.toPath());
-            String key = t.name + ":" + hash(disk);
-            if (!known.contains(key) && !key.equals(t.name + ":" + t.original)) return false;
-            if (!t.binary) baseline.add(t.name + ":" + t.original);
+            if (target.engine && !FeaturePatch.restoreCurrentImage(disk)) return false;
+            if (!known.contains(target.name + ":" + hash(disk))) return false;
         }
-        if (baseline.size() != 22 || !known.containsAll(baseline)) return false;
-        // Keep only the exact feature-enabled engine, without detaching it for a read check.
-        File engine = new File(root, "exefs/main");
-        return engine.isFile() && FeaturePatch.isMarked(Files.readAllBytes(engine.toPath()));
+        return true;
     }
 
     // 侧栏启动时只读校验。必须整套指令都与当前屏幕计算结果一致，不能直接覆盖未知字节再验原版。
@@ -259,43 +253,36 @@ final class WidePatch {
                 if (line.isEmpty() || line.startsWith("#")) continue;
                 if (line.startsWith("@")) out.add(new Target(line));
                 else if (out.isEmpty()) throw new IOException("宽屏补丁缺少文件头");
-                else out.get(out.size()-1).changes.add(new Edit(line, out.get(out.size()-1).binary));
+                else {
+                    Target target = out.get(out.size() - 1);
+                    target.changes.add(new Edit(line, target.engine || target.overlay));
+                }
             }
+        }
+        // 引擎、22 个布局和一个战斗叠加动画。所有读写路径使用同一张表。
+        if (out.size() != LAYOUT_COUNT + 2 || !out.get(0).engine || !out.get(out.size() - 1).overlay ||
+                out.stream().anyMatch(t -> t.changes.isEmpty()) ||
+                out.stream().map(t -> t.name).distinct().count() != out.size()) {
+            throw new IOException("宽屏补丁不完整");
         }
         return out;
     }
 
-    private static Set<String> applyOld(File root, InputStream patch, WideGeometry desired,
-                                       int textureMiB, boolean wasWide, Set<String> known, boolean sameProfile,
-                                       Consumer<Set<String>> beforeCommit) throws IOException {
-        List<Target> files = new ArrayList<>();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(patch, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.isEmpty() || line.startsWith("#")) continue;
-                if (line.startsWith("@")) files.add(new Target(line));
-                else {
-                    if (files.isEmpty()) throw new IOException("宽屏补丁缺少文件头");
-                    Target target = files.get(files.size() - 1);
-                    target.changes.add(new Edit(line, target.binary));
-                }
-            }
-        }
-        // 1 个引擎和 22 个布局是一套，包括平台优先读取的 overlay 小镇面板。
-        if (files.size() != 23 || !files.get(0).binary) {
-            throw new IOException("宽屏补丁不完整");
-        }
+    private static Set<String> applyTargets(File root, List<Target> files, WideGeometry desired,
+                                            int textureMiB, boolean wasWide, Set<String> known, boolean sameProfile,
+                                            Consumer<Set<String>> beforeCommit) throws IOException {
         List<Path> staged = new ArrayList<>();
         List<Path> destinations = new ArrayList<>();
         Set<String> current = new HashSet<>();
         Set<String> next = new HashSet<>();
         try {
-        for (Target target : files) {
+            for (Target target : files) {
                 // 普通模式只调整贴图读取容量时，不读取或覆盖玩家自定义的布局。
-                if (!target.binary && desired == null && !wasWide) continue;
-                boolean active = desired != null || (target.binary && textureMiB != TextureReadLimit.STOCK);
+                if (!target.engine && desired == null && !wasWide) continue;
+                boolean active = desired != null || (target.engine && textureMiB != TextureReadLimit.STOCK);
                 File file = new File(root, target.name);
+                // 可选美术资源只处理原版和本机已知输出，缺失或自定义时沿用玩家的版本。
+                if (target.overlay && (!file.isFile() || file.length() != 2294)) continue;
                 if (!file.isFile() || file.length() > 20 * 1024 * 1024) {
                     throw new IOException("未找到匹配的 2.2.1 文件：" + target.name);
                 }
@@ -305,6 +292,7 @@ final class WidePatch {
                 if (!target.original.equals(inputHash)) {
                     // 仅路径和 SHA-256 同时匹配才允许反向处理，绝不从未知文件推测原值。
                     if (!target.legacy.equals(inputHash) && !known.contains(key)) {
+                        if (target.overlay) continue;
                         throw new IOException("版本不符或文件已修改，已保留原文件：" + target.name);
                     }
                     current.add(key);

@@ -2915,7 +2915,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             WideScreen.prepare(ctx, textures.limit) { gamePids().isEmpty() }
             // 画面切换会临时卸下功能补丁；不需要改动引擎时 prepare 会早返回，所以每次启动都在这里补装。
             if (FeaturePatch.apply(DataPack.dir(ctx))) {
-                DdLog.i(ctx, "feature", "已启用小镇角色面板连续切换")
+                DdLog.i(ctx, "feature", "已启用小镇角色面板连续切换与战后战利品显示修复")
             }
             textures.record(ctx)
             stage("画面")
