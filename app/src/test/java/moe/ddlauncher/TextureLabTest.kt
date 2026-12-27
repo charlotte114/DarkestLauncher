@@ -231,6 +231,48 @@ class TextureLabTest {
         assertFalse(WidePatch.restoreBattleImage(ByteArray(0xa0), table.readBytes(), WideGeometry(2400, 1080)))
     }
 
+    @Test fun verifiedWideLaunchIsReadOnlyAndDetectsChanges() {
+        val source = System.getenv("DD_TEST_NX")?.let(::File)
+        org.junit.Assume.assumeTrue(source?.isDirectory == true)
+        val files = table.readLines().filter { it.startsWith('@') }.map {
+            val name = it.drop(1).substringBefore(' ')
+            File(source!!, name).copyTo(File(tmp.root, name))
+        }
+        val wide = WideGeometry(2400, 1080)
+        assertTrue(apply(6, wide))
+        fun verified() = WidePatch.reuseVerified(tmp.root, table.readBytes(), wide, known, wide.profile(), wide.layer())
+        assertFalse(verified()) // 尚未启用功能补丁。
+        assertTrue(FeaturePatch.apply(tmp.root))
+        assertTrue(verified())
+        // 开屏补丁是可逆的可选状态，启用、关闭或再次启用都不应让宽屏核验误判或改写文件。
+        assertTrue(FeaturePatch.apply(tmp.root, true))
+        assertTrue(verified())
+        assertTrue(FeaturePatch.apply(tmp.root, false))
+        assertTrue(verified())
+        assertTrue(FeaturePatch.apply(tmp.root, true))
+        assertTrue(verified())
+        val before = files.map { AstcTexture.key(it) to it.lastModified() }
+        assertTrue(verified())
+        assertTrue(verified())
+        assertEquals(before, files.map { AstcTexture.key(it) to it.lastModified() })
+
+        val layout = files.drop(1).first { AstcTexture.key(it) != AstcTexture.key(File(source, it.relativeTo(tmp.root).path)) }
+        val edited = layout.readBytes()
+        File(source, layout.relativeTo(tmp.root).path).copyTo(layout, overwrite = true)
+        assertFalse(verified()) // 仅一份布局被外部恢复。
+        layout.writeBytes(edited)
+        assertTrue(verified())
+        val engine = files.first()
+        val bytes = engine.readBytes()
+        bytes[bytes.lastIndex] = bytes.last().inc()
+        engine.writeBytes(bytes)
+        assertFalse(verified()) // 代码段以外也要比对。
+        bytes[0x108] = bytes[0x108].inc()
+        engine.writeBytes(bytes)
+        assertFalse(verified()) // 摘要不符的引擎不能进入反向还原。
+        assertArrayEquals(bytes, engine.readBytes())
+    }
+
     // 仅检查本地副本的补丁合成与可逆性，不代表运行时的 MOD 兼容性。
     @Test fun wideAndTexturesCanBeRestoredIndependently() {
         val source = System.getenv("DD_TEST_NX")?.let(::File)

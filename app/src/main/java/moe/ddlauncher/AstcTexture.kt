@@ -7,7 +7,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
 
 /** 原包的 DXT1 外壳：128 字节 DDS 头 + 带 16 字节头的 ASTC 6×6，剩下的空间补零。 */
 internal data class AstcTexture(val width: Int, val height: Int) {
@@ -68,18 +67,7 @@ internal data class AstcTexture(val width: Int, val height: Int) {
             }
         }
 
-        fun key(file: File): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    digest.update(buf, 0, n)
-                }
-            }
-            return digest.digest().joinToString("") { "%02x".format(it) }
-        }
+        fun key(file: File): String = file.sha256Hex()
     }
 }
 

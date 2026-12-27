@@ -2590,7 +2590,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val options: List<GameOptions.Option> = emptyList(),
         val introSkipAvailable: Boolean = false,
         val introSkipEnabled: Boolean = false,
-        val introSkipPath: String = "",
         val font: GameFont.Status = GameFont.Status(),
         val fontBusy: Boolean = false,
         val fontMessage: String? = null,
@@ -2610,7 +2609,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val ctx = getApplication<Application>()
             val loaded = withContext(Dispatchers.IO) { GameOptions.load(ctx) }
             val backups = withContext(Dispatchers.IO) { GameOptions.listBackups() }
-            val intro = withContext(Dispatchers.IO) { IntroSkip.status(ctx) }
+            val installed = withContext(Dispatchers.IO) { DataPack.isInstalled(ctx) }
             val font = withContext(Dispatchers.IO) { GameFont.status(ctx) }
             _opts.update {
                 it.copy(
@@ -2619,9 +2618,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     raw = loaded.raw,
                     modifiedAt = loaded.modifiedAt,
                     options = loaded.options,
-                    introSkipAvailable = intro.available,
-                    introSkipEnabled = intro.enabled,
-                    introSkipPath = intro.path,
+                    introSkipAvailable = installed,
+                    introSkipEnabled = IntroSkip.enabled(ctx),
                     font = font,
                     error = loaded.error,
                     backups = backups,
@@ -2640,11 +2638,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val err = withContext(Dispatchers.IO) { IntroSkip.setEnabled(ctx, enabled) }
             _opts.update { it.copy(saving = false) }
             if (err == null) {
-                note(if (enabled) "已设置跳过开屏动画，下次启动游戏生效" else "已恢复开屏动画")
-                optsLoad()
-                _opts.update {
-                    it.copy(message = if (enabled) "开屏动画已跳过，下次启动游戏生效" else "开屏动画已恢复")
-                }
+                val msg = if (enabled) "下次启动游戏时直接进入标题页" else "下次启动游戏时恢复开屏动画"
+                note(msg)
+                _opts.update { it.copy(introSkipEnabled = enabled, message = msg) }
             } else {
                 _opts.update { it.copy(message = err) }
             }
@@ -2886,9 +2882,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             stage("旧进程")
             // 必须在旧 :nx 退出后、创建新进程前发布，避免跨进程复用旧的偏好缓存。
             FrameRate.logSelection(ctx)
-            runCatching { IntroSkip.applySavedPreference(ctx) }
-                .onFailure { DdLog.e(ctx, "introskip", it) }
-                .getOrThrow()?.let { error(it) }
+            val skipIntro = IntroSkip.enabled(ctx)
+            IntroSkip.restoreLegacy(ctx)
             stage("帧率和片头")
             val enabled = current.enabled
             if (enabled.isNotEmpty() && ModPreconvert.available()) {
@@ -2912,10 +2907,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             stage("贴图")
             // 转换后的 DDS 大小才是实际的读取需求。两项共用 exefs/main，必须一起校验、
             // 还原并写入；失败时不得把镜像或不匹配的布局交给游戏进程。
-            WideScreen.prepare(ctx, textures.limit) { gamePids().isEmpty() }
+            WideScreen.prepare(ctx, textures.limit, skipIntro) { gamePids().isEmpty() }
             // 画面切换会临时卸下功能补丁；不需要改动引擎时 prepare 会早返回，所以每次启动都在这里补装。
-            if (FeaturePatch.apply(DataPack.dir(ctx))) {
-                DdLog.i(ctx, "feature", "已启用小镇角色面板连续切换与战后战利品显示修复")
+            if (FeaturePatch.apply(DataPack.dir(ctx), skipIntro)) {
+                DdLog.i(ctx, "feature", "已更新角色面板、战利品与开屏设置，直接进入标题页=$skipIntro")
             }
             textures.record(ctx)
             stage("画面")

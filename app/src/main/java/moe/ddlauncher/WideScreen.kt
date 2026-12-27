@@ -49,7 +49,7 @@ object WideScreen {
     }
 
     @Synchronized
-    internal fun prepare(ctx: Context, textureMiB: Int, gameStopped: () -> Boolean) {
+    internal fun prepare(ctx: Context, textureMiB: Int, skipIntro: Boolean, gameStopped: () -> Boolean) {
         PictureSnapshot.invalidateForScreen(ctx)
         val p = prefs(ctx)
         val restore = p.contains(ACTIVE) || p.contains(PENDING) || p.contains(PROFILE)
@@ -87,7 +87,7 @@ object WideScreen {
             failure = t
             throw t
         } finally {
-            try { FeaturePatch.apply(root) }
+            try { FeaturePatch.apply(root, skipIntro) }
             catch (t: Throwable) {
                 if (failure != null) failure.addSuppressed(t) else throw t
             }

@@ -240,7 +240,7 @@ fun GameSettingsScreen(
                     SettingsDivider()
                     SwitchRow(
                         title = "跳过开屏动画",
-                        subtitle = if (!state.introSkipAvailable) "需要先导入数据包" else null,
+                        subtitle = if (!state.introSkipAvailable) "需要先导入数据包" else "下次启动直接进入标题页，保留新战役剧情",
                         checked = state.introSkipEnabled,
                         enabled = state.introSkipAvailable && !state.saving,
                         onCheckedChange = onSetIntroSkip,

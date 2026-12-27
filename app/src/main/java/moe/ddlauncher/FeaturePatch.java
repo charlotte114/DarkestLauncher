@@ -13,6 +13,7 @@ import java.util.Arrays;
 /**
  * 普通和宽屏共用的 2.2.1 修复。仅识别原版、仅含小镇修复的旧版和完整新版。
  * 同一次原子替换写入所有修改，混合或未知字节拒绝改动。
+ * 开屏开关是独立选项：保留前端读取语言和战役的阶段，只跳过展示。
  * 宽屏补丁会校验原版引擎哈希，因此它写引擎前必须先 detach()，结束后再 apply()。
  */
 final class FeaturePatch {
@@ -24,6 +25,7 @@ final class FeaturePatch {
     private static final int CODE_START = 0x108;
     private static final int CODE_END = 0xE67038;
     private enum Version { ORIGINAL, TOWN_ONLY, CURRENT, UNKNOWN }
+    private enum IntroState { ORIGINAL, SKIP, LEGACY, UNKNOWN }
 
     private static final class Edit {
         final int offset;
@@ -54,6 +56,23 @@ final class FeaturePatch {
                 "0820201e34008052740200b901010054e8e296d2281aa7f2088108aa68ca00f9e8e29652281aa772689a01b9",
                 "49937bb93f110071c08eff540820201e34008052740200b9a10000548886ff18088108aa68ca00f9689a01b9")
     };
+    // 以下是可选的开屏补丁，与上面的功能补丁表分开识别，可独立开关。
+    // 初始化 VA 0x949024。模式 1 已在前一分支处理，0x949058 的 b.ls 让普通启动
+    // 与模式 2 一样把当前和目标状态都设为 3，保留等待存储就绪、读取设置和枚举战役。
+    private static final int INTRO_OFFSET = 0x94912C;
+    private static final String END_LOG = "e02c00f000602991212d00b021e41891032d009063c40991026b805258aafd97";
+    private static final String DISPATCH = "288a5890084943b91f050071800100541f090071";
+    private static final byte[] INTRO = hex(END_LOG + DISPATCH + "c0000054");
+    // 旧直达版从初始化直接跳到 5，漏读语言和战役。仅用于识别、迁移或关闭。
+    private static final byte[] LEGACY_DIRECT = hex("288a5890084943b908010035a800805268aa1bb9e00313aa8516009417000014"
+            + DISPATCH + "c0000054");
+    private static final byte[] DIRECT = hex(END_LOG + DISPATCH + "c9000054");
+    // ProgressForwardInternal 的状态 3 分支（VA 0x94F424），在 0x949D5C 读档返回后执行。
+    // 不进入预告片，把当前和目标状态都置为 5，复用原版离开 PREAMBLE 的逻辑进入 START。
+    // mov w8,#5; str w8,[x19,#0x1ba8]; str w8,[x19,#0x1bd0]; b 0x94f800
+    private static final int LOADED_OFFSET = 0x94F52C;
+    private static final byte[] LOADED = hex("8800805269e25bb9ea7f60b268d21bb9");
+    private static final byte[] AFTER_LOAD = hex("a800805268aa1bb968d21bb9f4000014");
     private static final String TMP_SUFFIX = ".ddfeature.tmp";
 
     private FeaturePatch() {
@@ -61,31 +80,38 @@ final class FeaturePatch {
 
     /** 返回是否实际改写了引擎文件；已经启用时直接返回 false。 */
     static boolean apply(File root) throws IOException {
-        return set(root, true);
+        return set(root, true, false);
+    }
+
+    /** 功能补丁开启时，按本次选择安装或卸下开屏补丁。 */
+    static boolean apply(File root, boolean skipIntro) throws IOException {
+        return set(root, true, skipIntro);
     }
 
     /** 还原为未启用功能层时的字节，供宽屏补丁校验原版或已知宽屏哈希。 */
     static boolean detach(File root) throws IOException {
-        return set(root, false);
+        return set(root, false, false);
     }
 
-    private static boolean set(File root, boolean enabled) throws IOException {
+    private static boolean set(File root, boolean enabled, boolean skipIntro) throws IOException {
         File file = new File(root, ENGINE);
         if (!file.isFile() || file.length() != ENGINE_SIZE) {
             throw new IOException("未找到匹配的 2.2.1 引擎文件：" + ENGINE);
         }
         Version current = version(file);
-        if (current == Version.UNKNOWN) {
+        IntroState currentIntro = introState(file);
+        if (current == Version.UNKNOWN || currentIntro == IntroState.UNKNOWN) {
             throw new IOException("版本不符或引擎文件已修改，已保留原文件：" + ENGINE);
         }
         Version expected = enabled ? Version.CURRENT : Version.ORIGINAL;
-        if (current == expected) return false;
+        IntroState expectedIntro = enabled && skipIntro ? IntroState.SKIP : IntroState.ORIGINAL;
+        if (current == expected && currentIntro == expectedIntro) return false;
 
         byte[] data = Files.readAllBytes(file.toPath());
         if (data.length != ENGINE_SIZE) {
             throw new IOException("引擎文件大小不符，已保留原文件：" + ENGINE);
         }
-        if (version(data) != current) {
+        if (version(data) != current || introState(data) != currentIntro) {
             throw new IOException("引擎文件在检查期间发生变化，已保留原文件：" + ENGINE);
         }
         byte[] storedHash = Arrays.copyOfRange(data, HASH_OFFSET, HASH_OFFSET + HASH_SIZE);
@@ -93,19 +119,20 @@ final class FeaturePatch {
             throw new IOException("引擎校验失败，已保留原文件：" + ENGINE);
         }
 
-        replace(data, enabled);
+        replace(data, enabled, skipIntro);
         System.arraycopy(codeHash(data), 0, data, HASH_OFFSET, HASH_SIZE);
-        write(file, expected, data);
+        write(file, expected, expectedIntro, data);
         return true;
     }
 
     // 宽屏记录的是装入功能补丁之前的指纹。只在内存副本中撤下完整新版，供逐文件核对。
     static boolean restoreCurrentImage(byte[] data) {
         if (data.length != ENGINE_SIZE || version(data) != Version.CURRENT ||
+                introState(data) == IntroState.UNKNOWN ||
                 !MessageDigest.isEqual(codeHash(data), Arrays.copyOfRange(data, HASH_OFFSET, HASH_OFFSET + HASH_SIZE))) {
             return false;
         }
-        replace(data, false);
+        replace(data, false, false);
         System.arraycopy(codeHash(data), 0, data, HASH_OFFSET, HASH_SIZE);
         return true;
     }
@@ -123,19 +150,52 @@ final class FeaturePatch {
         if (data.length != ENGINE_SIZE || !MessageDigest.isEqual(codeHash(data),
                 Arrays.copyOfRange(data, HASH_OFFSET, HASH_OFFSET + HASH_SIZE))) return false;
         TextureReadLimit.patch(data, TextureReadLimit.STOCK);
-        if (version(data) == Version.UNKNOWN) return false;
-        replace(data, false);
+        if (version(data) == Version.UNKNOWN || introState(data) == IntroState.UNKNOWN) return false;
+        replace(data, false, false);
         System.arraycopy(codeHash(data), 0, data, HASH_OFFSET, HASH_SIZE);
         if (wide != null && (patch == null || !WidePatch.restoreBattleImage(data, patch, wide))) return false;
         return MessageDigest.isEqual(sha256().digest(data),
                 hex("4f8e01a518ead95457aa153bf58977581e7066f1fa8df6eb80c2f427e71d0760"));
     }
 
-    private static void replace(byte[] data, boolean enabled) {
+    private static void replace(byte[] data, boolean enabled, boolean skipIntro) {
         for (Edit edit : EDITS) {
             byte[] bytes = enabled ? edit.enabled : edit.original;
             System.arraycopy(bytes, 0, data, edit.offset, bytes.length);
         }
+        byte[] entry = skipIntro ? DIRECT : INTRO;
+        byte[] loaded = skipIntro ? AFTER_LOAD : LOADED;
+        System.arraycopy(entry, 0, data, INTRO_OFFSET, entry.length);
+        System.arraycopy(loaded, 0, data, LOADED_OFFSET, loaded.length);
+    }
+
+    private static IntroState introState(byte[] entry, byte[] loaded) {
+        if (Arrays.equals(entry, DIRECT)) {
+            return Arrays.equals(loaded, AFTER_LOAD) ? IntroState.SKIP : IntroState.UNKNOWN;
+        }
+        if (!Arrays.equals(loaded, LOADED)) return IntroState.UNKNOWN;
+        if (Arrays.equals(entry, INTRO)) return IntroState.ORIGINAL;
+        if (Arrays.equals(entry, LEGACY_DIRECT)) return IntroState.LEGACY;
+        return IntroState.UNKNOWN;
+    }
+
+    private static IntroState introState(byte[] data) {
+        return introState(
+                Arrays.copyOfRange(data, INTRO_OFFSET, INTRO_OFFSET + INTRO.length),
+                Arrays.copyOfRange(data, LOADED_OFFSET, LOADED_OFFSET + LOADED.length));
+    }
+
+    // 普通模式重复启动时同样只读开屏补丁涉及的两段小片段。
+    private static IntroState introState(File file) throws IOException {
+        byte[] entry = new byte[INTRO.length];
+        byte[] loaded = new byte[LOADED.length];
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            raf.seek(INTRO_OFFSET);
+            raf.readFully(entry);
+            raf.seek(LOADED_OFFSET);
+            raf.readFully(loaded);
+        }
+        return introState(entry, loaded);
     }
 
     private static Version version(byte[][] words) {
@@ -174,7 +234,7 @@ final class FeaturePatch {
         return version(words);
     }
 
-    private static void write(File file, Version expected, byte[] data) throws IOException {
+    private static void write(File file, Version expected, IntroState expectedIntro, byte[] data) throws IOException {
         Path target = file.toPath();
         Path tmp = target.resolveSibling("." + target.getFileName() + TMP_SUFFIX);
         try {
@@ -187,7 +247,8 @@ final class FeaturePatch {
                 raf.seek(HASH_OFFSET);
                 raf.readFully(writtenHash);
             }
-            if (version(tmp.toFile()) != expected || !MessageDigest.isEqual(writtenHash, codeHash(tmp))) {
+            if (version(tmp.toFile()) != expected || introState(tmp.toFile()) != expectedIntro ||
+                    !MessageDigest.isEqual(writtenHash, codeHash(tmp))) {
                 throw new IOException("引擎写入校验失败：" + ENGINE);
             }
             Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
