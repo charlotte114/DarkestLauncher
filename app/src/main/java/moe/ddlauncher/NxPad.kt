@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
+import moe.ddlauncher.battle.BattleLayout
 import java.lang.reflect.Method
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -299,16 +300,22 @@ class NxPadProvider : ContentProvider() {
     private var sidebar: BattleSidebar? = null
 
     private fun updateSidebar() {
-        val activity = gameActivity?.takeIf {
-            !attachRequested && it.intent.getBooleanExtra(BattleSidebar.EXTRA, false)
-        }
-        if (sidebar?.activity === activity) return
+        val activity = gameActivity?.takeUnless { attachRequested }
+        val mode = activity?.let { BattleSidebar.selected(it.intent) }
+        if (sidebar?.activity === activity && sidebar?.mode == mode) return
         sidebar?.close()
         sidebar = null
-        if (activity == null) return
+        if (activity == null || mode == null || mode == BattleLayout.OFF) return
         runCatching {
             val layer = findLayerView(activity.window.decorView) ?: return
-            sidebar = BattleSidebar(activity, layer).also { it.attach() }
+            // 和 LayerView 以相同阈值区分宽屏与取偶后的普通档位。画布宽度用启动时的物理比例。
+            val w = staticInt("LAYER_W")
+            val h = staticInt("LAYER_H")
+            val wide = if (h > 0 && w * 9L > h * 16L + 16) {
+                val (sw, sh) = WideScreen.landscapeSize(activity) ?: return
+                WideGeometry(sw, sh)
+            } else null
+            sidebar = BattleSidebar(activity, layer, wide, mode).also { it.attach() }
         }.onFailure { DdLog.e(activity, "battle", it) }
     }
 

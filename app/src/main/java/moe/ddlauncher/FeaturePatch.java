@@ -99,8 +99,12 @@ final class FeaturePatch {
                 Arrays.copyOfRange(data, PATCH_OFFSET, PATCH_OFFSET + ENABLED.length), ENABLED);
     }
 
-    /** 侧栏只识别实测引擎。在内存副本上撤销已知的两个可选补丁，不触碰磁盘。 */
     static boolean supportsBattle(File root) throws IOException {
+        return supportsBattle(root, null, null);
+    }
+
+    /** 在内存副本上核对并还原已知补丁，最后仍要求完整的原版指纹。 */
+    static boolean supportsBattle(File root, WideGeometry wide, byte[] patch) throws IOException {
         File file = new File(root, ENGINE);
         if (file.length() != ENGINE_SIZE) return false;
         byte[] data = Files.readAllBytes(file.toPath());
@@ -108,6 +112,7 @@ final class FeaturePatch {
                 Arrays.copyOfRange(data, HASH_OFFSET, HASH_OFFSET + HASH_SIZE))) return false;
         TextureReadLimit.patch(data, TextureReadLimit.STOCK);
         if (isMarked(data)) System.arraycopy(ORIGINAL, 0, data, PATCH_OFFSET, ORIGINAL.length);
+        if (wide != null && (patch == null || !WidePatch.restoreBattleImage(data, patch, wide))) return false;
         System.arraycopy(codeHash(data), 0, data, HASH_OFFSET, HASH_SIZE);
         return MessageDigest.isEqual(sha256().digest(data),
                 hex("4f8e01a518ead95457aa153bf58977581e7066f1fa8df6eb80c2f427e71d0760"));

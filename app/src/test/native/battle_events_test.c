@@ -127,6 +127,10 @@ static void test_hover(void) {
     assert(!JNI(hover)(NULL, NULL, v - 1, 1400, 530));
     assert(!JNI(hover)(NULL, NULL, v, 39, 530));
     assert(!JNI(hover)(NULL, NULL, v, 1400, 790));
+    assert(!JNI(hover)(NULL, NULL, v, 2553, 530));
+    assert(JNI(hover)(NULL, NULL, v, 1930, 530));
+    assert(project_cursor(&base, &real, site).x == 1930);
+    JNI(endHover)(NULL, NULL);
     assert(JNI(hover)(NULL, NULL, v, 1400, 530));
     assert(!JNI(hover)(NULL, NULL, v, 1600, 530));
     assert(*slot == (uintptr_t)on_unproject);
@@ -354,6 +358,14 @@ int main(void) {
         log_event(128, ready, 1.0);
     }
     assert(eventfd_read(events, &count) == 0 && count == 4);
+    uint32_t request = atomic_load(&serial);
+    notify(); // 选技期间原版先切换状态
+    notify_event(true, request);
+    assert((uint32_t)JNI(selectionSource)(NULL, NULL, request + 2) == request);
+    assert((uint32_t)JNI(selectionSource)(NULL, NULL, request + 1) == request + 1);
+    notify(); // 后来的事件即便还在同一技能，也不能接管快划
+    assert((uint32_t)JNI(selectionSource)(NULL, NULL, request + 3) == request + 3);
+    assert(eventfd_read(events, &count) == 0 && count == 3);
     test_slots();
     test_dim();
     test_update();

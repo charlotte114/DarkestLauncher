@@ -38,6 +38,10 @@ final class WidePatch {
             rule = parts[2];
         }
 
+        byte[] instruction(WideGeometry geometry) {
+            return rule.startsWith("$") ? geometry.instruction(rule.substring(1)) : hexBytes(rule);
+        }
+
         static byte[] hexBytes(String value) {
             byte[] result = new byte[value.length() / 2];
             for (int i = 0; i < result.length; i++) {
@@ -68,8 +72,7 @@ final class WidePatch {
                 byte[] value = edit.original;
                 if (geometry != null) {
                     if (edit.rule.equals("$codeHash")) continue;
-                    value = edit.rule.startsWith("$")
-                            ? geometry.instruction(edit.rule.substring(1)) : Edit.hexBytes(edit.rule);
+                    value = edit.instruction(geometry);
                 }
                 if (value.length != edit.original.length) throw new IOException("引擎指令长度不符");
                 System.arraycopy(value, 0, data, edit.offset, value.length);
@@ -226,6 +229,22 @@ final class WidePatch {
         // Keep only the exact feature-enabled engine, without detaching it for a read check.
         File engine = new File(root, "exefs/main");
         return engine.isFile() && FeaturePatch.isMarked(Files.readAllBytes(engine.toPath()));
+    }
+
+    // 侧栏启动时只读校验。必须整套指令都与当前屏幕计算结果一致，不能直接覆盖未知字节再验原版。
+    static boolean restoreBattleImage(byte[] image, byte[] patch, WideGeometry geometry) throws IOException {
+        List<Target> files = readTargets(patch);
+        if (files.isEmpty() || !files.get(0).binary) return false;
+        for (Edit edit : files.get(0).changes) {
+            if (edit.rule.equals("$codeHash")) continue; // FeaturePatch 已核对实际代码段摘要
+            byte[] expected = edit.instruction(geometry);
+            if (expected.length != edit.original.length) return false;
+            for (int i = 0; i < expected.length; i++) {
+                if (image[edit.offset + i] != expected[i]) return false;
+            }
+            System.arraycopy(edit.original, 0, image, edit.offset, expected.length);
+        }
+        return true;
     }
 
     private static List<Target> readTargets(byte[] patch) throws IOException {

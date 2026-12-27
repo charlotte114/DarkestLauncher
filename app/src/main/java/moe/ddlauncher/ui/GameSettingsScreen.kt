@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import moe.ddlauncher.AntiAliasing
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.BattleSidebar
+import moe.ddlauncher.battle.BattleLayout
 import moe.ddlauncher.FrameRate
 import moe.ddlauncher.GameFont
 import moe.ddlauncher.GameOptions
@@ -100,7 +101,7 @@ fun GameSettingsScreen(
     val frameSupport = remember(ctx, LocalConfiguration.current) { FrameRate.support(ctx) }
     var targetFps by remember(ctx) { mutableStateOf(FrameRate.selected(ctx)) }
     var wide by remember(ctx) { mutableStateOf(WideScreen.enabled(ctx)) }
-    var sidebar by remember(ctx) { mutableStateOf(BattleSidebar.enabled(ctx)) }
+    var battleLayout by remember(ctx) { mutableStateOf(BattleSidebar.selected(ctx)) }
     var effects by remember(ctx) { mutableStateOf(RenderOptions.selected(ctx)) }
     val useWide = wide && unavailable == null
     val presets = remember(size) {
@@ -179,17 +180,21 @@ fun GameSettingsScreen(
                         },
                     )
                     SettingsDivider()
-                    SwitchRow(
-                        title = "副本侧栏（实验）",
-                        subtitle = if (useWide && !sidebar) "先关闭全屏适配"
-                            else "关闭虚拟手柄后可在两侧黑边操作。战斗时长按目标上下滑动，松手确认。",
-                        checked = sidebar,
-                        enabled = !useWide || sidebar,
-                        onCheckedChange = {
-                            BattleSidebar.select(ctx, it)
-                            sidebar = it
+                    EffectPicker(
+                        title = "副本操作（实验）",
+                        selected = battleLayout,
+                        choices = BattleLayout.entries,
+                        label = { it.label },
+                        subtitle = when (battleLayout) {
+                            BattleLayout.OFF -> "关闭虚拟手柄后，可使用双侧栏或单手技能轮盘。"
+                            BattleLayout.SIDEBAR -> if (useWide) "双侧栏需要两侧黑边。全屏时建议选择技能轮盘。"
+                                else "关闭虚拟手柄后，在两侧黑边操作探索、扎营和战斗。"
+                            else -> "关闭虚拟手柄后，从技能向屏幕内滑动，松手施放，回拉取消。原地长按查看详情。"
                         },
-                    )
+                    ) {
+                        BattleSidebar.select(ctx, it)
+                        battleLayout = it
+                    }
                     SettingsDivider()
                     EffectPicker("抗锯齿", effects.aa, AntiAliasing.entries, { it.label }) {
                         effects = effects.copy(aa = it)

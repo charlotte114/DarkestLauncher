@@ -33,6 +33,7 @@ class BattleReaderTest {
         0xb1a539f0L to 0x3c400, 0xb18585a4L to 0x3c410, 0xb1a1c230L to 0x3c420,
         0xb19fdc48L to 0x40000, 0xb1a7d368L to 0x40010, 0xb1a6cb38L to 0x40040,
         0xb1963588L to 0x40050, 0xb1a7d61cL to 0x40060,
+        0xb1a8bd8bL to flags + 11, 0xb1a53940L to 0x40070, 0xb1a53928L to 0x40080,
     )
     private var appState = 8
     private var pendingState = 8
@@ -114,6 +115,32 @@ class BattleReaderTest {
     private fun select(index: Int, address: Int = skill + index * 0x530) {
         mem.putInt(battle + 0x4ac0, 30).putInt(hero + 0x13a0, index)
         ptr(hero + 0x8e0, address)
+    }
+
+    @Test fun skillInfoReadsOnlyTheCurrentRecordAndDoesNotSelectDisabledSkills() {
+        val clsNode = 0x41000
+        val node = 0x42000
+        val records = 0x43000
+        mem.put(flags + 11, 1)
+        mem.putInt(heroClass + 0xd4, -2)
+        ptr(0x40070, clsNode - 128)
+        ptr(clsNode - 128 + 8, clsNode) // 按无符号键查找，-2 在右边
+        mem.putInt(clsNode + 0x20, -2)
+        ptr(clsNode + 0x48, node)
+        mem.putInt(node + 0x20, 55)
+        vector(node + 0x28, records, 0x618 * 2)
+        mem.putInt(skill + 0x48, 1).putInt(skill + 0x3a4, 4).putInt(skill + 0x3a8, 0x103)
+        string(records + 0x400, "wrong level")
+        string(records + 0x618 + 0x400, "<c>FF0044命中</c> 85%\n击退 1")
+        val s = reader.snapshot(8)!!
+        assertEquals(-1, s.selected)
+        assertFalse(s.skills.first().enabled)
+        assertEquals(SkillInfo(1, 4, "敌方群体 1 · 2", "命中 85%\n击退 1"), s.skills.first().info)
+        mem.putInt(skill + 0x48, 2).putFloat(skill + 0x380, .85f).putFloat(skill + 0x43c, -.25f)
+        assertEquals("基础命中 85%\n伤害修正 -25%", reader.snapshot(9)!!.skills.first().info?.text)
+        ptr(node + 0x30, records + 7) // 非法长度，说明缺失仍保留技能和次序
+        mem.put(skill + 0x90, 1).putInt(skill + 0x364, 3).putInt(skill + 0x368, 5)
+        assertEquals("治疗 3 – 5", reader.snapshot(10)!!.skills.first().info?.text)
     }
 
     @Test fun raidLifetimeIsIndependentOfTheHeroSelectionWindow() {
@@ -615,7 +642,9 @@ class BattleReaderTest {
         assertTrue(first.canCancel)
         assertTrue(first.allows(BattleAction.Cancel))
         mem.putInt(display + 0x3590, 1)
-        assertFalse((reader.raidState(2) as BattleSnapshot).canCancel)
+        val blocked = reader.raidState(2) as BattleSnapshot
+        assertFalse(blocked.canCancel)
+        assertFalse(blocked.controlsReady)
         mem.putInt(display + 0x3590, 0).putFloat(battle + 0x5e94, 0f)
         select(7, heroClass + 0xbf0)
         assertTrue((reader.raidState(3) as BattleSnapshot).allows(BattleAction.Cancel))
@@ -629,6 +658,7 @@ class BattleReaderTest {
         assertTrue(cleared.targets.isEmpty())
         assertNotNull(cleared.details)
         assertFalse(cleared.canCancel)
+        assertTrue(cleared.controlsReady)
         assertFalse(cleared.allows(BattleAction.Cancel))
         assertTrue(cleared.allows(BattleAction.Skill(0)))
     }

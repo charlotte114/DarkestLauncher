@@ -2949,7 +2949,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             putExtra("moe.ddlauncher.START_MS", started)
             if (prep.textureMirror) putExtra(TextureLab.EXTRA, true)
             RenderOptions.selected(ctx).publish(this)
-            putExtra(BattleSidebar.EXTRA, BattleSidebar.enabled(ctx))
+            putExtra(BattleSidebar.EXTRA, BattleSidebar.selected(ctx).name)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         ctx.startActivity(intent)

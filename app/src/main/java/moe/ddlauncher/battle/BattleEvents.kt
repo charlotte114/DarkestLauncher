@@ -17,6 +17,7 @@ internal object BattleEvents {
     external fun descriptor(): Int
     external fun uninstall()
     external fun version(): Int
+    external fun selectionSource(version: Int): Int
     external fun dim(version: Int): Boolean
     external fun hover(version: Int, x: Int, y: Int): Boolean
     external fun endHover()
@@ -30,6 +31,7 @@ internal object BattleEvents {
 
 internal class BattleSubscription(
     private val app: Context,
+    private val wheel: Boolean,
     private val supported: () -> Boolean,
     private val update: (RaidState) -> Unit,
 ) {
@@ -89,7 +91,7 @@ internal class BattleSubscription(
             }
             check(base > 0) { "运行时未加载或回调指纹不匹配 ($base)" }
             installed = true
-            reader = BattleReader(base) { addr, bytes -> checkNotNull(BattleEvents.copy(addr, bytes)) }
+            reader = BattleReader(base, wheel) { addr, bytes -> checkNotNull(BattleEvents.copy(addr, bytes)) }
             val fd = ParcelFileDescriptor.adoptFd(BattleEvents.descriptor().also { check(it >= 0) })
             signal = fd
             val count = ByteArray(8)
@@ -97,9 +99,11 @@ internal class BattleSubscription(
                 if (closed) return@addOnFileDescriptorEventListener 0
                 try {
                     check(events == EVENT_INPUT && Os.read(file, count, 0, 8) == 8)
-                    // 状态通知发生在引擎写入之前；等同一输入的目标高亮写完，突发事件只读一次。
+                    // 选技的完成通知在 Update 之后，给本帧的目标高亮留出时间即可。
+                    // 其余状态通知可能早于字段写入，仍合并突发事件。
                     cancelRefresh()
-                    worker.postDelayed(refresh, 65)
+                    val version = BattleEvents.version()
+                    worker.postDelayed(refresh, if (wheel && BattleEvents.selectionSource(version) != version) 16L else 65L)
                     EVENT_INPUT
                 } catch (e: Exception) {
                     fail(e)
@@ -117,7 +121,7 @@ internal class BattleSubscription(
             val state = source.raidState(version)
             inRaid = state != RaidState.Outside
             if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "event=$version state=${state.javaClass.simpleName}")
-            state
+            if (wheel && state is BattleSnapshot) state.copy(selectionSource = BattleEvents.selectionSource(version)) else state
         } catch (e: Exception) {
             // 单次短读不能伪装成退出副本，也不能让上一份快照继续可点击。
             Log.w(TAG, "忽略不完整的战斗快照", e)

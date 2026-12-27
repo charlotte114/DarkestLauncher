@@ -12,7 +12,11 @@ internal data class BattleUnit(
     val monsterClass: Long = 0, // 同一 GUID 可能在原地变为尸体，只用于比对
 )
 
-internal data class BattleSkill(val id: String, val icon: String, val enabled: Boolean, val key: Int = 0)
+internal data class BattleSkill(
+    val id: String, val icon: String, val enabled: Boolean, val key: Int = 0, val info: SkillInfo? = null,
+)
+
+internal data class Opponent(val guid: Int, val rank: Int, val size: Int, val type: Long, val corpse: Boolean)
 
 /** 副本内只允许对当前已确认的 RaidInput 操作；加载、演出和读不到队伍时保留面板。 */
 internal sealed interface RaidState {
@@ -43,6 +47,8 @@ internal data class BattleSnapshot(
     val friendly: Boolean, val area: Boolean, val round: Int, val turn: Int, override val version: Int,
     override val torch: TorchState? = null, override val details: HeroDetails? = null,
     val canCancel: Boolean = false, val mode: Int = 0, val party: List<Int> = emptyList(),
+    val controlsReady: Boolean = true, val selectionSource: Int = version,
+    val opponents: List<Opponent> = emptyList(),
 ) : RaidInput
 
 internal sealed interface BattleAction {
@@ -68,7 +74,9 @@ internal fun ByteBuffer.string(i: Int, max: Int = 64): String {
 }
 
 /** 仅由事件线程调用。未完成的 vector、无效角色或短读一律废弃整份快照，绝不压紧错误槽位。 */
-internal class BattleReader(private val base: Long, private val read: (Long, Int) -> ByteArray) {
+internal class BattleReader(
+    private val base: Long, wheel: Boolean = true, private val read: (Long, Int) -> ByteArray,
+) {
     private var lastBattle = 0L
     private var lastRound = 0
     private val living = mutableMapOf<Int, String>()
@@ -78,6 +86,7 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
     }
     private val controls = RaidControls(base, ::block)
     private val details = HeroDetailsReader(base, ::block)
+    private val skillInfo = if (wheel) SkillInfoReader(base, ::block) else null
     private val campReader = CampReader(base, ::block)
 
     // 姿态集合和计数表都以无符号 ID 为键。只读查找，不能在事件线程调用引擎的分配器。
@@ -121,7 +130,9 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
         val uses by lazy(LazyThreadSafetyMode.NONE) { turnUses(battle) }
         val mode = hero.getInt(0x11b0)
         val levels = hero.vector(0x1358, 4, 256)
-        val groups = block(hero.ptr(0x1298) + 0xbd8, 24).vector(0, 24, 256)
+        val cls = hero.ptr(0x1298)
+        val groups = block(cls + 0xbd8, 24).vector(0, 24, 256)
+        val info = if (battle.getInt(0x4ac0) != 0) skillInfo?.forHero(cls) else null
         return hero.vector(0x1340, 4, MAX_NATIVE_SKILLS).mapNotNull { index ->
             val idx = block(index, 4).getInt(0)
             val level = block(levels[idx], 4).getInt(0)
@@ -136,7 +147,8 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
                 (perTurn == 0 || (uses[key] ?: 0) < perTurn) && meetsLimits(hero, s, key)
             // +0x90 是当前技能选择友方的分支；+0x481 在炉光等群攻中也可能为 0。
             val friendly = s.get(0x90).toInt() == 1
-            Slot(addr, BattleSkill(s.string(8), s.string(0x4d0), usable, key), s.getInt(0x3a8), friendly,
+            val skill = BattleSkill(s.string(8), s.string(0x4d0), usable, key, info?.invoke(s, level))
+            Slot(addr, skill, s.getInt(0x3a8), friendly,
                 selfOnly = s.get(0x3ae).toInt() and 1 != 0, allowsSelf = s.get(0x3af).toInt() and 1 != 0)
         }
     }
@@ -327,6 +339,7 @@ internal class BattleReader(private val base: Long, private val read: (Long, Int
         return BattleSnapshot(actor, slots.map { it.skill }, selected, targets,
             moveEnabled = heroes.size > 1, passEnabled = block(battle + 0x4f68, 4).getInt(0) == -1,
             friendly, ((skill?.mask ?: 0) and 0x100) != 0, round, turn, version, details = sheet,
-            mode = hero.getInt(0x11b0), party = party)
+            mode = hero.getInt(0x11b0), party = party,
+            opponents = enemies.map { Opponent(it.guid, it.rank, it.size, it.monsterClass, it.corpse) })
     }
 }

@@ -60,8 +60,9 @@ internal class RaidControls(private val base: Long, private val block: (Long, In
         val actor = block(raid + 0x4920, 8).ptr(0)
         val d = if (actor != 0L) display() else null
         val ready = d != null && permitted(d, false)
-        val cancel = ready && s.selected >= 0 && block(raid + 0x3e8, 8).ptr(0) == actor
-        return s.copy(torch = torch(raid, ready && block(actor + 0x1020, 4).getFloat(0) <= 0f), canCancel = cancel)
+        val controls = ready && block(raid + 0x3e8, 8).ptr(0) == actor
+        return s.copy(torch = torch(raid, ready && block(actor + 0x1020, 4).getFloat(0) <= 0f),
+            controlsReady = controls, canCancel = controls && s.selected >= 0)
     }
 
     // Overlay_Camp::Update。镜像阶段可能滞后；进出场移动、技能栏淡出、上一个目标尚未消费时都不能点。

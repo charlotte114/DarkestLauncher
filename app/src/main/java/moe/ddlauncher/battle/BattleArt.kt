@@ -28,6 +28,9 @@ internal enum class RaidOrnament(val directory: String, val stem: String) {
     TORCH("panels/icons_equip/supply", "inv_supply+torch"),
     HAND("scrolls", "byhand"),
     CANCEL("shared/progression", "progression_close"),
+    FOLD("shared/widgets", "scrollbar_leftarrow"),
+    SCROLL_PIP("shared/widgets", "scrollpip"),
+    MOVE_NAME("overlays", "movename_frame"),
     VIRTUE("overlays", "tray_virtued"),
     STRESS("panels/icons_curio_tracker", "stress.curio_tracker"),
     MEAL("scrolls", "eat"),
@@ -197,7 +200,10 @@ private class BattleFiles(context: Context) {
                 else Rect(w * 35 / 124, h * 7 / 69, w * 89 / 124, h * 61 / 69)
             return source.cutout(src, rgb = 0f, alpha = 3f, bias = -510f)
         }
-        return if (key == RaidOrnament.SENTINEL) source.thumbnail(360) else source.thumbnail()
+        return when (key) {
+            RaidOrnament.SENTINEL, RaidOrnament.MOVE_NAME -> source.thumbnail(360)
+            else -> source.thumbnail()
+        }
     }
 
     // 保留原色，只调整透明度；入缓存后仍可在绘制时统一置灰。
