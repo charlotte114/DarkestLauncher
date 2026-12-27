@@ -183,6 +183,7 @@ class BattleReaderTest {
         mem.put(settings + 0x101, 1).putFloat(battle + 0x5e94, 94f)
         mem.putInt(hero + 0x13a0, -1).putFloat(hero + 0xa64, 780f).putFloat(hero + 0xa70, 1f)
         mem.putLong(display, base + 0x1186fe8).putInt(display + 0x3b90, 2)
+        vector(display + 0x13e0, 0x37000, 9 * 24)
         mem.putLong(controller, base + 0x114d1d8).put(controller + 0x162, 1).putInt(controller + 0x178, -1)
         mem.putInt(area + 0x1c, 1)
         vector(area, tiles, 0xc8 * 3)
@@ -679,6 +680,87 @@ class BattleReaderTest {
         mem.putInt(controller + 0x178, 2).putLong(display + 0x2e10, 1)
         assertNull(exploring().interaction)
         mem.putLong(display + 0x2e10, 0).put(prop + 0x10, 0)
+        assertNull(exploring().interaction)
+    }
+
+    @Test fun pauseAndMenuTransitionsHideAnOtherwiseActiveCurio() {
+        corridor()
+        mem.put(prop + 0x121, 1)
+        for (layer in 5..8) {
+            vector(0x37000 + layer * 24, 0x37100, 16)
+            ptr(0x37100, 0x37200)
+            ptr(0x37108, 0x37300)
+            for (state in listOf(2, 4, 6)) {
+                mem.putInt(0x37300 + 0x50, state)
+                assertNull(exploring().interaction)
+            }
+            mem.putInt(0x37300 + 0x50, 0)
+            assertTrue(exploring().allows(BattleAction.Interact))
+        }
+        vector(display + 0x13e0, 0x37000, 8 * 24)
+        assertNull(exploring().interaction)
+    }
+
+    @Test fun interactionOnlyDoesNotReadBattleSkills() {
+        intercept = { check(it != skill.toLong() && it != heroClass + 0xbd8L) }
+        assertEquals(RaidState.Waiting, reader.raidState(3, BattleLayout.OFF))
+        corridor()
+        mem.put(prop + 0x121, 1)
+        mem.putFloat(hero + 0xa70, -1f).putFloat(prop + 0xe0, 200f)
+        for (layout in listOf(BattleLayout.OFF, BattleLayout.WHEEL_RIGHT, BattleLayout.WHEEL_LEFT)) {
+            val walk = reader.raidState(4, layout) as ExploreSnapshot
+            assertEquals(RaidInteraction(prop.toLong(), PropKind.CURIO, onLeft = true), walk.interaction)
+            assertEquals(RaidOperation.INTERACT, walk.command(BattleAction.Interact)?.operation)
+            assertFalse(walk.canMove)
+            assertNull(walk.details)
+        }
+        mem.putInt(hero + 0x13a0, 7)
+        ptr(hero + 0x8e0, heroClass + 0xbf0)
+        assertNull((reader.raidState(5, BattleLayout.OFF) as ExploreSnapshot).interaction)
+        mem.putInt(battle + 0x5098, MEAL_PHASE)
+        assertEquals(RaidState.Exploring, reader.raidState(6, BattleLayout.OFF))
+    }
+
+    @Test fun roomIdolAfterVictoryRetainsTheLastSkillButDoesNotAllowReordering() {
+        corridor()
+        mem.putInt(area + 0x1c, 0)
+        vector(area, tiles, 0xc8)
+        mem.putInt(tiles + 0xa0, 7).put(prop + 0x121, 1).putFloat(prop + 0xe0, 1035f)
+        val chosen = skill + 0x530
+        select(1, chosen)
+        assertTrue(reader.raidState(1) is BattleSnapshot)
+        mem.putInt(battle + 0x4ac0, 0)
+        for (overlay in 1..3) {
+            mem.putInt(display + 0x2b70, overlay)
+            assertNull(exploring().interaction)
+        }
+        mem.putInt(display + 0x2b70, 0)
+        for (layout in BattleLayout.entries) {
+            val walk = reader.raidState(5, layout) as ExploreSnapshot
+            assertNotNull(InteractionButton.place(walk, 1920f, 240, 0, 2160, 1080))
+            val request = walk.command(BattleAction.Interact)!!
+            assertEquals(hero, request.actor)
+            assertEquals(1, request.selected)
+            assertEquals(56, request.key)
+            assertEquals(prop.toLong(), request.prop)
+            assertFalse(walk.allows(BattleAction.Move))
+            assertFalse(walk.allows(BattleAction.Hero(other)))
+        }
+        val retained = exploring()
+        ptr(hero + 0x8e0, skill)
+        assertNull(retained.confirmed(exploring()))
+        mem.put(skill + 0x521, 1)
+        assertNull(exploring().interaction)
+        mem.put(skill + 0x521, 0).putInt(prop + 0xc, 2)
+        assertNull(exploring().interaction)
+        mem.putInt(prop + 0xc, 1).putLong(prop, base + 0x116caf8)
+        assertEquals(PropKind.DOOR, exploring().interaction?.kind)
+        mem.putInt(hero + 0x13a0, MAX_NATIVE_SKILLS)
+        assertNull(exploring().interaction)
+        mem.putInt(hero + 0x13a0, 1)
+        ptr(hero + 0x8e0, 0x37500) // 无效的当前技能，装备列表仍完整
+        assertNull(exploring().interaction)
+        ptr(hero + 0x8e0, 0)
         assertNull(exploring().interaction)
     }
 

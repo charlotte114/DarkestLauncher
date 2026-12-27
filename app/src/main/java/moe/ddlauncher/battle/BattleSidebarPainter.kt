@@ -28,6 +28,10 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
     private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val muted = tint(.86f, .85f)
     private val dim = tint(.12f, .43f)
+    private val doorTint = ColorMatrixColorFilter(ColorMatrix().apply {
+        setSaturation(0f)
+        postConcat(ColorMatrix().apply { setScale(2.5f, 2.1f, 1.38f, 1f) })
+    })
     private val letters = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
@@ -775,21 +779,48 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
         restoreToCount(saved)
     }
 
+    private fun Canvas.hand(enabled: Boolean) {
+        val hand = art.ornament(RaidOrnament.HAND)
+        if (hand != null) image(hand, 94f, 94f, if (enabled) null else dim)
+        else shape(if (enabled) BONE else 0x514e48) {
+            moveTo(-40f, -40f); lineTo(-10f, -40f); lineTo(22f, -11f)
+            lineTo(40f, 32f); lineTo(32f, 37f); lineTo(12f, 6f)
+            lineTo(8f, 23f); lineTo(-5f, 18f); lineTo(-13f, 33f)
+            lineTo(-24f, 24f); lineTo(-19f, 6f); lineTo(-27f, -17f)
+        }
+    }
+
     private fun Canvas.interact(enabled: Boolean, pressed: Boolean) {
         plaque(0f, INTERACT_Y, enabled, pressed) {
-            val hand = art.ornament(RaidOrnament.HAND)
-            if (hand != null) image(hand, 94f, 94f, if (enabled) null else dim)
-            else {
-                // 缺图时也保留伸手的轮廓，不用文字占位。
-                shape(if (enabled) BONE else 0x514e48) {
-                    moveTo(-40f, -40f); lineTo(-10f, -40f); lineTo(22f, -11f)
-                    lineTo(40f, 32f); lineTo(32f, 37f); lineTo(12f, 6f)
-                    lineTo(8f, 23f); lineTo(-5f, 18f); lineTo(-13f, 33f)
-                    lineTo(-24f, 24f); lineTo(-19f, 6f); lineTo(-27f, -17f)
-                }
-            }
+            hand(enabled)
             if (enabled && half >= 93f) pointers(74f, BRASS)
         }
+    }
+
+    fun interactionButton(canvas: Canvas, button: InteractionButton, pressed: Boolean) = with(canvas) {
+        val saved = save()
+        translate(button.x, button.y)
+        val size = button.scale * if (pressed) .93f else 1f
+        scale(size, size)
+        val rim = if (pressed) 0xffdf88 else BRASS
+        drawCircle(0f, 0f, 65f, ink(INK))
+        drawCircle(0f, 0f, 58f, ink(if (pressed) 0x561807 else 0x17100b))
+        drawCircle(0f, 0f, 59f, ink(rim, 4.5f))
+        drawCircle(0f, 0f, 52f, ink(0x694623, 2f))
+        for (d in signs) {
+            line(51f * d, -31f, 44f * d, -28f, INK, 5f)
+            shape(INK) { moveTo(55f * d, -12f); lineTo(78f * d, 0f); lineTo(55f * d, 12f) }
+            shape(rim) { moveTo(57f * d, -6f); lineTo(70f * d, 0f); lineTo(57f * d, 6f) }
+        }
+        shape(INK) { moveTo(-28f, 48f); lineTo(0f, 82f); lineTo(28f, 48f); lineTo(0f, 55f) }
+        shape(rim) { moveTo(-18f, 55f); lineTo(0f, 75f); lineTo(18f, 55f); lineTo(0f, 62f) }
+        val door = if (button.kind == PropKind.DOOR) art.ornament(RaidOrnament.DOOR) else null
+        if (door != null) image(door, 76f, 76f, doorTint)
+        else {
+            scale(.86f, .86f)
+            hand(true)
+        }
+        restoreToCount(saved)
     }
 
     private fun Canvas.cancelAim(pressed: Boolean) {

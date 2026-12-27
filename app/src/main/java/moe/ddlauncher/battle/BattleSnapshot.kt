@@ -8,7 +8,7 @@ import kotlin.math.roundToInt
 internal data class BattleUnit(
     val guid: Int, val id: String, val rank: Int, val size: Int,
     val hp: Int, val maxHp: Int, val enabled: Boolean, val corpse: Boolean,
-    val x: Int, // 仅供怪物预览使用，无法投影时为 0
+    val x: Int, // 逻辑画布上的位置，仅用于探索按钮和怪物预览，无法投影时为 0
     val monsterClass: Long = 0, // 同一 GUID 可能在原地变为尸体，只用于比对
 )
 
@@ -206,7 +206,7 @@ internal class BattleReader(
 
     // 0x8efd98 提交应用状态；0x11488f0 的第 8 项是 as_raid_update。Battle 对象在探索中
     // 也存在，不能靠非空指针判定战斗，更不能靠有没有可操作的英雄判定是否在副本。
-    fun raidState(version: Int): RaidState {
+    fun raidState(version: Int, layout: BattleLayout = BattleLayout.SIDEBAR): RaidState {
         val app = block(base + 0xb1a8cde4L, 8)
         val entering = app.getInt(0) == 8
         val active = app.getInt(4) == 8
@@ -217,14 +217,15 @@ internal class BattleReader(
         return when (block(battle + 0x4ac0, 4).getInt(0)) {
             0 -> {
                 reset(RaidState.Exploring)
-                exploration(version, battle) ?: RaidState.Exploring
+                exploration(version, battle, sidebar = layout == BattleLayout.SIDEBAR) ?: RaidState.Exploring
             }
-            29, 30 -> snapshot(version, battle)?.let { controls.battle(battle, it) } ?: RaidState.Waiting
+            29, 30 -> if (layout == BattleLayout.OFF) RaidState.Waiting else
+                snapshot(version, battle)?.let { controls.battle(battle, it) } ?: RaidState.Waiting
             else -> RaidState.Waiting
         }
     }
 
-    private fun exploration(version: Int, raid: Long): ExploreSnapshot? {
+    private fun exploration(version: Int, raid: Long, sidebar: Boolean): ExploreSnapshot? {
         val b = block(raid, 0x4ac4)
         val area = block(raid + 0x5560, 8).ptr(0)
         if (area == 0L || b.getInt(0x4ac0) != 0) return null
@@ -235,12 +236,15 @@ internal class BattleReader(
         val actor = actors[index]
         val header = block(raid + 0x5098, 24)
         val phase = header.getInt(0)
+        if (!sidebar && phase != 0) return null
         val party = actors.mapIndexed { i, h -> unit(h, true, i + 1, moving = phase == 0) }
         check(party.distinctBy { it.guid }.size == party.size)
-        // 探索时移动槽跟在战斗技能之后，营地有独立的技能表和选择。
-        val slot = if (phase == 0) skills(actor, party[index], b).size else 0
-        val moving = phase == 0 && actor.ptr(0x8e0) == actor.ptr(0x1298) + 0xbf0
-        val validSelection = actor.getInt(0x13a0) == (if (moving) slot else -1)
+        // 只有双侧栏要知道换位槽在第几项。门和奇物不依赖 MOD 技能表。
+        val slot = if (sidebar && phase == 0) skills(actor, party[index], b).size else 0
+        val chosen = actor.ptr(0x8e0)
+        val moving = phase == 0 && chosen == actor.ptr(0x1298) + 0xbf0
+        val selected = actor.getInt(0x13a0)
+        val validSelection = selected == (if (moving) slot else -1)
         val status = if (phase == 0) controls.explore(raid, area, b.getFloat(0x294), actors.first(), moving)
             else controls.camp(phase)
         val camp = if (phase == 0) null else campReader.read(header, b, actors, index, status.ready)
@@ -252,16 +256,27 @@ internal class BattleReader(
             unit.copy(enabled = enabled)
         }
         val canMove = ready && party.size > 1 && slot in 1..MAX_NATIVE_SKILLS
-        val sheet = if (camp == null) details.read(actor, raid, inBattle = false) else null
+        val interaction = status.interaction?.let { interactionAfterBattle(it, selected, chosen) }
+        val sheet = if (sidebar && camp == null) details.read(actor, raid, inBattle = false) else null
         val after = block(raid + 0x10, 24)
         if (block(base + 0xb1a23990L, 8).ptr(0) != raid || block(raid + 0x4ac0, 4).getInt(0) != 0 ||
             block(raid + 0x5560, 8).ptr(0) != area || block(raid + 0x3e8, 8).ptr(0) != heroes[index] ||
             after.vector(0, 8, ROWS).map { block(it, 8).ptr(0) } != heroes ||
             block(raid + 0x5098, 8).getLong(0) != header.getLong(0) ||
-            block(heroes[index] + 0x13a0, 8).getLong(0) != actor.getLong(0x13a0)) return null
+            block(heroes[index] + 0x13a0, 8).getLong(0) != actor.getLong(0x13a0) ||
+            interaction != null && block(heroes[index] + 0x8e0, 8).ptr(0) != chosen) return null
         return ExploreSnapshot(members, party[index].guid, moving, canMove, slot, area,
-            status.interaction.takeIf { ready }, status.torch, version, status.animationMs, sheet, camp,
+            interaction, status.torch, version, status.animationMs, sheet, camp,
             mode = actor.getInt(0x11b0))
+    }
+
+    // 最后一击后英雄可能仍选着战斗技能。原版允许操作门和奇物，保留槽和键供游戏线程复核。
+    private fun interactionAfterBattle(prop: RaidInteraction, selected: Int, chosen: Long): RaidInteraction? {
+        if (selected == -1) return prop
+        if (prop.kind == PropKind.TRAP || selected !in 0 until MAX_NATIVE_SKILLS || chosen == 0L) return null
+        val skill = block(chosen, 0x522)
+        if (skill.ptr(0) != base + 0x1159988 || skill.get(0x521).toInt() != 0) return null
+        return prop.copy(retainedSlot = selected, retainedKey = skill.getInt(0x4c))
     }
 
     private fun reset(state: RaidState): RaidState {

@@ -27,6 +27,7 @@ internal enum class RaidOrnament(val directory: String, val stem: String) {
     WHEEL("overlays", "torch"),
     TORCH("panels/icons_equip/supply", "inv_supply+torch"),
     HAND("scrolls", "byhand"),
+    DOOR("panels/icons_map", "room_entrance"),
     CANCEL("shared/progression", "progression_close"),
     FOLD("shared/widgets", "scrollbar_leftarrow"),
     SCROLL_PIP("shared/widgets", "scrollpip"),
@@ -181,6 +182,10 @@ private class BattleFiles(context: Context) {
         // 只裁原版布局及其等比例替换；其他比例的 MOD 图标保持完整。
         val w = source.width
         val h = source.height
+        if (key == RaidOrnament.DOOR && w == h && w >= 64) {
+            val inset = w / 8
+            return Bitmap.createBitmap(source, inset, inset, w - 2 * inset, h - 2 * inset).thumbnail()
+        }
         if (key == RaidOrnament.TORCH && h == w * 2 && w >= 36) {
             // 去掉补给栏自带的小格边框，按亮度淡去火把周围的深灰渐变底。
             val inset = w / 9

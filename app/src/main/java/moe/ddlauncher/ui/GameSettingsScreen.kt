@@ -101,7 +101,7 @@ fun GameSettingsScreen(
     val frameSupport = remember(ctx, LocalConfiguration.current) { FrameRate.support(ctx) }
     var targetFps by remember(ctx) { mutableStateOf(FrameRate.selected(ctx)) }
     var wide by remember(ctx) { mutableStateOf(WideScreen.enabled(ctx)) }
-    var battleLayout by remember(ctx) { mutableStateOf(BattleSidebar.selected(ctx)) }
+    var raid by remember(ctx) { mutableStateOf(BattleSidebar.selected(ctx)) }
     var padEnabled by remember(ctx) { mutableStateOf(GamePadOverlay.isEnabled(ctx)) }
     var effects by remember(ctx) { mutableStateOf(RenderOptions.selected(ctx)) }
     val useWide = wide && unavailable == null
@@ -183,18 +183,27 @@ fun GameSettingsScreen(
                     SettingsDivider()
                     EffectPicker(
                         title = "副本操作（实验）",
-                        selected = battleLayout,
+                        selected = raid.layout,
                         choices = BattleLayout.entries,
                         label = { it.label },
                         subtitle = when {
-                            padEnabled && battleLayout != BattleLayout.OFF -> "虚拟手柄已开启，副本操作已隐藏"
-                            useWide && battleLayout == BattleLayout.SIDEBAR -> "全屏下无法使用双侧栏"
+                            padEnabled && raid.enabled -> "虚拟手柄已开启，副本操作已隐藏"
+                            useWide && raid.layout == BattleLayout.SIDEBAR -> "全屏下无法使用双侧栏"
                             else -> null
                         },
                     ) {
-                        BattleSidebar.select(ctx, it)
-                        battleLayout = it
+                        raid = raid.copy(layout = it)
+                        BattleSidebar.select(ctx, raid)
                     }
+                    SettingsDivider()
+                    SwitchRow(
+                        title = "门与奇物交互按钮",
+                        checked = raid.interaction,
+                        onCheckedChange = {
+                            raid = raid.copy(interaction = it)
+                            BattleSidebar.select(ctx, raid)
+                        },
+                    )
                     SettingsDivider()
                     EffectPicker("抗锯齿", effects.aa, AntiAliasing.entries, { it.label }) {
                         effects = effects.copy(aa = it)

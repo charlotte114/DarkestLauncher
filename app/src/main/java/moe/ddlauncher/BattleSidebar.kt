@@ -16,16 +16,17 @@ import moe.ddlauncher.battle.BattleSidebarView
 import moe.ddlauncher.battle.BattleSnapshot
 import moe.ddlauncher.battle.BattleSubscription
 import moe.ddlauncher.battle.RaidInput
+import moe.ddlauncher.battle.RaidOptions
 import moe.ddlauncher.battle.RaidState
 import moe.ddlauncher.battle.command
 import moe.ddlauncher.battle.previewX
 
-/** 与 LayerView 同级，只接管从可见侧栏或浮动技能列开始的触摸。 */
+/** 与 LayerView 同级，只接管从可见的副本控件开始的触摸。 */
 internal class BattleSidebar(
-    val activity: Activity, private val layer: View, private val wide: WideGeometry?, val mode: BattleLayout,
+    val activity: Activity, private val layer: View, private val wide: WideGeometry?, val options: RaidOptions,
 ) {
     private val host = layer.parent as ViewGroup
-    private val view = BattleSidebarView(activity, mode, ::perform, ::preview, ::available)
+    private val view = BattleSidebarView(activity, options, wide?.canvas ?: 1920f, ::perform, ::preview, ::available)
     private val handler = Handler(Looper.getMainLooper())
     private var subscription: BattleSubscription? = null
     private var shown: RaidInput? = null
@@ -60,6 +61,7 @@ internal class BattleSidebar(
             if (!hasFocus) {
                 centralTouch = false
                 interruptInput()
+                view.hideInteraction()
             }
             original.onWindowFocusChanged(hasFocus)
             if (hasFocus && inRaid) subscription?.sync(180L)
@@ -82,7 +84,10 @@ internal class BattleSidebar(
                 MotionEvent.ACTION_DOWN -> {
                     view.getLocationInWindow(position)
                     centralTouch = !view.captures(event.x - position[0], event.y - position[1])
-                    if (centralTouch) interruptInput()
+                    if (centralTouch) {
+                        interruptInput()
+                        view.hideInteraction()
+                    }
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     centralTouch = true // 两指可能由不同的 View 分别接收，整组触摸结束前不转发。
@@ -116,14 +121,13 @@ internal class BattleSidebar(
         val left = layer.left
         val right = host.width - layer.right
         val height = layer.height
-        view.margins(left, right)
-        val usable = height > 0 && layer.width > 0 && host.width >= host.height &&
-            (mode.wheel || minOf(left, right) * 1080L >= height * 144L)
+        view.setGameBounds(layer.left, layer.top, layer.right, layer.bottom)
+        val usable = height > 0 && layer.width > 0 && host.width >= host.height && options.fits(left, right, height)
         if (!usable) {
             stop()
         } else if (subscription == null) {
             val app = activity.applicationContext
-            subscription = BattleSubscription(app, mode.wheel, {
+            subscription = BattleSubscription(app, options.layout, {
                 val patch = wide?.let { app.assets.open("widescreen.patch").use { it.readBytes() } }
                 FeaturePatch.supportsBattle(DataPack.dir(app), wide, patch)
             }, ::display).also { it.start() }
@@ -136,7 +140,7 @@ internal class BattleSidebar(
         if (state !is RaidInput || shown?.version != state.version) clearPending()
         inRaid = state != RaidState.Outside
         shown = state as? RaidInput
-        view.show(state)
+        view.show(state, allowInteraction = !centralTouch && layer.hasWindowFocus())
     }
 
     private fun available(snapshot: RaidInput) = !busy && !centralTouch &&
@@ -186,23 +190,34 @@ internal class BattleSidebar(
     }
 
     companion object {
-        const val EXTRA = "moe.ddlauncher.BATTLE_LAYOUT"
+        private const val EXTRA = "moe.ddlauncher.BATTLE_LAYOUT"
+        private const val EXTRA_INTERACTION = "moe.ddlauncher.INTERACTION_BUTTON"
         private const val KEY = "battle_sidebar"
+        private const val INTERACTION = "interaction_button"
         private const val LEGACY_EXTRA = "moe.ddlauncher.BATTLE_SIDEBAR"
 
-        fun selected(ctx: Context): BattleLayout {
+        fun selected(ctx: Context): RaidOptions {
             val prefs = ctx.getSharedPreferences(KEY, Context.MODE_PRIVATE)
             val legacy = if (prefs.contains(KEY)) prefs.getBoolean(KEY, false) else null
-            return BattleLayout.resolve(prefs.getString("layout", null), legacy)
+            val defaults = RaidOptions(BattleLayout.resolve(prefs.getString("layout", null), legacy))
+            return defaults.copy(interaction = prefs.getBoolean(INTERACTION, defaults.interaction))
         }
 
-        fun selected(intent: Intent): BattleLayout {
+        fun selected(intent: Intent): RaidOptions {
             val legacy = if (intent.hasExtra(LEGACY_EXTRA)) intent.getBooleanExtra(LEGACY_EXTRA, false) else null
-            return BattleLayout.resolve(intent.getStringExtra(EXTRA), legacy)
+            val defaults = RaidOptions(BattleLayout.resolve(intent.getStringExtra(EXTRA), legacy))
+            return defaults.copy(interaction = intent.getBooleanExtra(EXTRA_INTERACTION, defaults.interaction))
         }
 
-        fun select(ctx: Context, value: BattleLayout) {
-            ctx.getSharedPreferences(KEY, Context.MODE_PRIVATE).edit().putString("layout", value.name).apply()
+        fun publish(ctx: Context, intent: Intent) {
+            val options = selected(ctx)
+            intent.putExtra(EXTRA, options.layout.name)
+            intent.putExtra(EXTRA_INTERACTION, options.interaction)
+        }
+
+        fun select(ctx: Context, value: RaidOptions) {
+            ctx.getSharedPreferences(KEY, Context.MODE_PRIVATE).edit()
+                .putString("layout", value.layout.name).putBoolean(INTERACTION, value.interaction).apply()
         }
     }
 }

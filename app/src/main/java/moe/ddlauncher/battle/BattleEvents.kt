@@ -31,10 +31,11 @@ internal object BattleEvents {
 
 internal class BattleSubscription(
     private val app: Context,
-    private val wheel: Boolean,
+    private val layout: BattleLayout,
     private val supported: () -> Boolean,
     private val update: (RaidState) -> Unit,
 ) {
+    private val wheel = layout.wheel
     private val ui = Handler(Looper.getMainLooper())
     private val worker = BattleEvents.handler
     private var signal: ParcelFileDescriptor? = null
@@ -118,7 +119,7 @@ internal class BattleSubscription(
     private fun read(version: Int): RaidState {
         val source = reader ?: return RaidState.Outside
         return try {
-            val state = source.raidState(version)
+            val state = source.raidState(version, layout)
             inRaid = state != RaidState.Outside
             if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "event=$version state=${state.javaClass.simpleName}")
             if (wheel && state is BattleSnapshot) state.copy(selectionSource = BattleEvents.selectionSource(version)) else state

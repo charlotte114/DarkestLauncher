@@ -18,6 +18,14 @@ internal enum class BattleLayout(val label: String) {
     }
 }
 
+/** 首次升级沿用以前的总关闭选择。之后两个设置分别生效。 */
+internal data class RaidOptions(val layout: BattleLayout, val interaction: Boolean = layout != BattleLayout.OFF) {
+    val enabled get() = interaction || layout != BattleLayout.OFF
+
+    fun fits(left: Int, right: Int, height: Int) = interaction || layout.wheel ||
+        layout == BattleLayout.SIDEBAR && minOf(left, right) * 1080L >= height * 144L
+}
+
 /** 左右共用从屏幕外缘向内递增的坐标。只有箭头和扇面镜像，文字和图标保持正向。 */
 internal object SkillPanel {
     const val VISIBLE = 5

@@ -193,6 +193,39 @@ static bool inspect_camp(uintptr_t b, unsigned vtable, unsigned call, void *clos
     return true;
 }
 
+static void test_interaction_selection(void) {
+    uint8_t data[0x530] = {0};
+    uintptr_t chosen = (uintptr_t)data;
+    Raid raid = {.base = 0x10000};
+    Request q = {.action = INTERACT, .selected = -1, .slot = 2};
+    assert(interaction_selection(&raid, &q, 0));
+    data[0x521] = 1;
+    assert(!interaction_selection(&raid, &q, chosen));
+    data[0x521] = 0;
+    uintptr_t vtable = raid.base + 0x1159988;
+    memcpy(data, &vtable, sizeof(vtable));
+    q.selected = 1;
+    q.key = -843138423;
+    memcpy(data + 0x4c, &q.key, sizeof(q.key));
+    assert(!interaction_selection(&raid, &q, chosen)); // 陷阱
+    q.slot = 1;
+    assert(interaction_selection(&raid, &q, chosen));
+    q.slot = 0;
+    assert(interaction_selection(&raid, &q, chosen));
+    assert(!interaction_selection(&raid, &q, 0));
+    ++q.key;
+    assert(!interaction_selection(&raid, &q, chosen));
+    --q.key;
+    data[0x521] = 1;
+    assert(!interaction_selection(&raid, &q, chosen));
+    data[0x521] = 0;
+    q.selected = 64;
+    assert(!interaction_selection(&raid, &q, chosen));
+    q.selected = 1;
+    data[0] ^= 1;
+    assert(!interaction_selection(&raid, &q, chosen));
+}
+
 static void test_update(void) {
     const size_t size = 0xb1a8d000;
     void *image = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -368,6 +401,7 @@ int main(void) {
     assert(eventfd_read(events, &count) == 0 && count == 3);
     test_slots();
     test_dim();
+    test_interaction_selection();
     test_update();
     test_hover();
     close(events);

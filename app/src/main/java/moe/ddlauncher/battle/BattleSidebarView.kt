@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.os.SystemClock
@@ -18,7 +19,8 @@ import kotlin.math.roundToInt
 /** 两栏和浮动技能列共用 1080 高的设计坐标，轮盘单独以手指按下点为原点。 */
 internal class BattleSidebarView(
     context: Context,
-    private val mode: BattleLayout,
+    private val options: RaidOptions,
+    private val canvasWidth: Float,
     private val action: (RaidInput, BattleAction) -> Unit,
     private val preview: (BattleSnapshot, BattleAction.Target) -> (() -> Unit)?,
     private val available: (RaidInput) -> Boolean,
@@ -28,6 +30,10 @@ internal class BattleSidebarView(
     private val skills = Side(true)
     private val targets = Side(false)
     private val panels = RaidPanels()
+    private val mode = options.layout
+    private val game = Rect()
+    private var interaction: InteractionButton? = null
+    private val pressingInteraction get() = pressed == BattleAction.Interact && interaction?.hit(downX, downY) == true
     private var closed = false
     private var scale = 0f
     private var panelEdge = 0f
@@ -59,7 +65,6 @@ internal class BattleSidebarView(
     }
 
     private inner class Side(val left: Boolean) {
-        var margin = 0
         val bounds = RectF()
 
         fun draw(canvas: Canvas) {
@@ -68,7 +73,8 @@ internal class BattleSidebarView(
             canvas.clipRect(bounds)
             canvas.translate(bounds.centerX(), bounds.top)
             canvas.scale(scale, scale)
-            painter.draw(canvas, panels, left, bounds.width() / scale, scroll, pressed, monster, passReady)
+            painter.draw(canvas, panels, left, bounds.width() / scale, scroll,
+                if (pressingInteraction) null else pressed, monster, passReady)
             canvas.restoreToCount(save)
         }
 
@@ -86,6 +92,7 @@ internal class BattleSidebarView(
                     else -> null
                 }
             }
+            if (!left && interaction?.hit(x, y) == true) return BattleAction.Interact
             if (!bounds.contains(x, y)) return null
             val dx = (x - bounds.centerX()) / scale
             val py = (y - bounds.top) / scale
@@ -115,13 +122,14 @@ internal class BattleSidebarView(
     }
 
     // Window 和 View 共用按下热区。收起后不在旧的位置留下透明按钮。
-    fun captures(x: Float, y: Float) = panels.visible && (panelHit(x, y) != null ||
+    fun captures(x: Float, y: Float) = panels.visible && (interaction?.hit(x, y) == true || panelHit(x, y) != null ||
         skills.bounds.contains(x, y) || targets.bounds.contains(x, y))
 
     override fun onDraw(canvas: Canvas) {
         if (!panels.visible || scale <= 0f) return
         skills.draw(canvas)
         targets.draw(canvas)
+        interaction?.let { painter.interactionButton(canvas, it, pressingInteraction) }
         val battle = battle ?: return
         val panel = canvas.save()
         canvas.translate(panelEdge, panelTop)
@@ -140,11 +148,23 @@ internal class BattleSidebarView(
         canvas.restoreToCount(save)
     }
 
-    fun margins(left: Int, right: Int) {
-        if (skills.margin == left && targets.margin == right) return
-        skills.margin = left
-        targets.margin = right
+    fun setGameBounds(left: Int, top: Int, right: Int, bottom: Int) {
+        if (game.left == left && game.top == top && game.right == right && game.bottom == bottom) return
+        cancelGesture()
+        game.set(left, top, right, bottom)
+        if (interaction != null) updateInteraction(panels.state)
         layoutSides(rootWindowInsets)
+    }
+
+    // 开始走动或打开原版菜单时立即让出按钮，等抬手后的新快照再显示。
+    fun hideInteraction() = updateInteraction(RaidState.Outside)
+
+    private fun updateInteraction(state: RaidState) {
+        if (!options.interaction) return
+        val next = InteractionButton.place(state, canvasWidth, game.left, game.top, game.right, game.bottom)
+        if (next == interaction) return
+        interaction = next
+        invalidate()
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -173,8 +193,8 @@ internal class BattleSidebarView(
             }
         }
         val unit = (bottom - top) / 1080f
-        val leftEnd = minOf(skills.margin, width / 2)
-        val rightStart = maxOf(width - targets.margin, width / 2)
+        val leftEnd = minOf(game.left, width / 2)
+        val rightStart = maxOf(game.right, width / 2)
         val full = mode == BattleLayout.SIDEBAR && minOf(leftEnd - left, right - rightStart) >= 144 * unit
         val cutout = if (Build.VERSION.SDK_INT >= 28) insets?.displayCutout else null
         val start = if (mode == BattleLayout.WHEEL_RIGHT) {
@@ -201,8 +221,10 @@ internal class BattleSidebarView(
         place(targets, rightStart, if (full) right else rightStart)
     }
 
-    fun show(state: RaidState) {
-        if (closed || state == panels.state) return
+    fun show(state: RaidState, allowInteraction: Boolean = true) {
+        if (closed) return
+        updateInteraction(if (allowInteraction) state else RaidState.Outside)
+        if (state == panels.state) return
         val active = wheel
         val waiting = active?.pending == true
         if (active?.accept(state) != true) cancelGesture()
@@ -298,9 +320,10 @@ internal class BattleSidebarView(
     private fun move(s: RaidInput, x: Float, y: Float) {
         val dx = abs(x - downX)
         val dy = abs(y - downY)
-        // 即使只越过移动和跳过的分界线几像素，滑回也不能补确认。
-        val leftPass = pressed == BattleAction.Pass && tracking?.hit(s, x, y) != BattleAction.Pass
-        if (!dragging && (leftPass || maxOf(dx, dy) > slop)) {
+        // 即使只滑出按钮几像素，滑回也不能补确认。
+        val leftButton = (pressed == BattleAction.Pass || pressed == BattleAction.Interact) &&
+            tracking?.hit(s, x, y) != pressed
+        if (!dragging && (leftButton || maxOf(dx, dy) > slop)) {
             removeCallbacks(held)
             passReady = false
             pressed = null
