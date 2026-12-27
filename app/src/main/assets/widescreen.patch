@@ -466,3 +466,8 @@
 
 @romfs/shared/tutorial_popup/tutorial_popup.layout.darkest c71449ee22e354fc0adaa3137196117e7863e6c10a5a17126a507e3f05d42ea0 1148af4992981eb3933ec82d27084fca285d4b2e4e73ccc5af199ee976954d9e
 35 220 center
+
+# Spine 2.1.27 的 root.scaleX 为大端 float，覆盖命中、暴击和未命中的战斗叠加动画。
+# attack_overlay_pos 已居中，只扩展局部 X。保持纵向、动画时间轴、人物和触点不变。
+@romfs/fx/attack_overlay/attack_overlay.sprite.skel dd7ec9846925cf60f5019b235061e57f3edb39cff21f369d78e601abc3910fd2 -
+0x3B 3f800000 $attackScaleX

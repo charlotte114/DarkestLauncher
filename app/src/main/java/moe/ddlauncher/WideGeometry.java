@@ -56,6 +56,20 @@ public final class WideGeometry {
         margin = 240 - (int) Math.round(extra * 57.0 / 483);
     }
 
+    String layer() { return layerW + "x" + layerH; }
+
+    String profile() {
+        return "v14:" + GeometryKey.INSTANCE.geometry(displayW, displayH, TextureReadLimit.STOCK) + ":" + layer();
+    }
+
+    // 2.2.1 的三个攻击网格从原点向外延伸 959.49 到 960.50。用最短半径向下取整，
+    // 同时覆盖取整布局中心到浮点画布两端的距离，镜像受击时左侧也不露缝。
+    byte[] attackScaleX() {
+        float center = width / 2f;
+        float radius = Math.max(center, canvas - center);
+        return ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putFloat(radius / 959f).array();
+    }
+
     /** 只在最终写回布局时取整。半像素中心要保留，否则奇数宽度会偏半格。 */
     byte[] layout(String rule, String original) {
         double x = Double.parseDouble(original);
@@ -112,6 +126,8 @@ public final class WideGeometry {
     byte[] instruction(String rule) {
         int word;
         switch (rule) {
+            // Spine 文件中的缩放为大端浮点数，不能用 NSO 的小端指令格式编码。
+            case "attackScaleX": return attackScaleX();
             case "canvasHi": word = high(9, canvas); break;
             case "canvasLo": word = low(9, canvas); break;
             case "canvasInt": word = mov(4, width); break;

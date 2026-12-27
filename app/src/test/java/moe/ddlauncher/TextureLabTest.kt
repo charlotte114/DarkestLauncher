@@ -231,10 +231,13 @@ class TextureLabTest {
     @Test fun wideAndTexturesCanBeRestoredIndependently() {
         val source = System.getenv("DD_TEST_NX")?.let(::File)
         org.junit.Assume.assumeTrue(source?.isDirectory == true)
-        val originals = table.readLines().filter { it.startsWith('@') }.associate { line ->
+        val originals = table.readLines().filter { it.startsWith('@') }.mapNotNull { line ->
             val (name, sha) = line.drop(1).split(' ')
-            File(source, name).copyTo(File(tmp.root, name)) to sha
-        }
+            val file = File(source, name)
+            // 旧版的 23 文件测试副本没有可选攻击动画，仍可验证引擎、布局和贴图容量。
+            if (name.endsWith(".skel") && !file.isFile) return@mapNotNull null
+            file.copyTo(File(tmp.root, name)) to sha
+        }.toMap()
         val file = File(tmp.root, "exefs/main")
         val wide = WideGeometry(2400, 1080)
         assertTrue(apply(6, wide))
