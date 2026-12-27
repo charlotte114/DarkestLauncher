@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import moe.ddlauncher.AntiAliasing
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.BattleSidebar
+import moe.ddlauncher.battle.BattleLayout
 import moe.ddlauncher.FrameRate
 import moe.ddlauncher.GameFont
 import moe.ddlauncher.GameOptions
@@ -100,7 +101,8 @@ fun GameSettingsScreen(
     val frameSupport = remember(ctx, LocalConfiguration.current) { FrameRate.support(ctx) }
     var targetFps by remember(ctx) { mutableStateOf(FrameRate.selected(ctx)) }
     var wide by remember(ctx) { mutableStateOf(WideScreen.enabled(ctx)) }
-    var sidebar by remember(ctx) { mutableStateOf(BattleSidebar.enabled(ctx)) }
+    var raid by remember(ctx) { mutableStateOf(BattleSidebar.selected(ctx)) }
+    var padEnabled by remember(ctx) { mutableStateOf(GamePadOverlay.isEnabled(ctx)) }
     var effects by remember(ctx) { mutableStateOf(RenderOptions.selected(ctx)) }
     val useWide = wide && unavailable == null
     val presets = remember(size) {
@@ -179,15 +181,27 @@ fun GameSettingsScreen(
                         },
                     )
                     SettingsDivider()
+                    EffectPicker(
+                        title = "副本操作（实验）",
+                        selected = raid.layout,
+                        choices = BattleLayout.entries,
+                        label = { it.label },
+                        subtitle = when {
+                            padEnabled && raid.enabled -> "虚拟手柄已开启，副本操作已隐藏"
+                            useWide && raid.layout == BattleLayout.SIDEBAR -> "全屏下无法使用双侧栏"
+                            else -> null
+                        },
+                    ) {
+                        raid = raid.copy(layout = it)
+                        BattleSidebar.select(ctx, raid)
+                    }
+                    SettingsDivider()
                     SwitchRow(
-                        title = "副本侧栏（实验）",
-                        subtitle = if (useWide && !sidebar) "先关闭全屏适配"
-                            else "关闭虚拟手柄后可在两侧黑边操作。战斗时长按目标上下滑动，松手确认。",
-                        checked = sidebar,
-                        enabled = !useWide || sidebar,
+                        title = "门与奇物交互按钮",
+                        checked = raid.interaction,
                         onCheckedChange = {
-                            BattleSidebar.select(ctx, it)
-                            sidebar = it
+                            raid = raid.copy(interaction = it)
+                            BattleSidebar.select(ctx, raid)
                         },
                     )
                     SettingsDivider()
@@ -234,7 +248,10 @@ fun GameSettingsScreen(
                     SettingsDivider()
                     FontBlock(state = state, onSetFont = onSetFont)
                     SettingsDivider()
-                    GamePadSettings()
+                    GamePadSettings(padEnabled) {
+                        padEnabled = it
+                        GamePadOverlay.setEnabled(ctx, it)
+                    }
                 }
             }
             item { TextureCard(useWide) }
@@ -291,9 +308,8 @@ fun GameSettingsScreen(
  * 手柄直接画在游戏窗口里，不需要悬浮窗权限。
  */
 @Composable
-private fun GamePadSettings() {
+private fun GamePadSettings(on: Boolean, onToggle: (Boolean) -> Unit) {
     val ctx = LocalContext.current
-    var on by remember { mutableStateOf(GamePadOverlay.isEnabled(ctx)) }
     var stick by remember { mutableStateOf(GamePadOverlay.dpadOn(ctx)) }
     var face by remember { mutableStateOf(GamePadOverlay.faceOn(ctx)) }
     var shoulder by remember { mutableStateOf(GamePadOverlay.shoulderOn(ctx)) }
@@ -302,10 +318,7 @@ private fun GamePadSettings() {
     SwitchRow(
         title = "虚拟手柄",
         checked = on,
-        onCheckedChange = {
-            on = it
-            GamePadOverlay.setEnabled(ctx, it)
-        },
+        onCheckedChange = onToggle,
     )
     if (!on) return
     SettingsDivider()

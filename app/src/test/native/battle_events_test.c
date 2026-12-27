@@ -127,6 +127,10 @@ static void test_hover(void) {
     assert(!JNI(hover)(NULL, NULL, v - 1, 1400, 530));
     assert(!JNI(hover)(NULL, NULL, v, 39, 530));
     assert(!JNI(hover)(NULL, NULL, v, 1400, 790));
+    assert(!JNI(hover)(NULL, NULL, v, 2553, 530));
+    assert(JNI(hover)(NULL, NULL, v, 1930, 530));
+    assert(project_cursor(&base, &real, site).x == 1930);
+    JNI(endHover)(NULL, NULL);
     assert(JNI(hover)(NULL, NULL, v, 1400, 530));
     assert(!JNI(hover)(NULL, NULL, v, 1600, 530));
     assert(*slot == (uintptr_t)on_unproject);
@@ -187,6 +191,39 @@ static bool inspect_camp(uintptr_t b, unsigned vtable, unsigned call, void *clos
     assert(!pthread_join(worker, NULL));
     assert(atomic_load(&pending_state) == CLAIMED && updates == 1);
     return true;
+}
+
+static void test_interaction_selection(void) {
+    uint8_t data[0x530] = {0};
+    uintptr_t chosen = (uintptr_t)data;
+    Raid raid = {.base = 0x10000};
+    Request q = {.action = INTERACT, .selected = -1, .slot = 2};
+    assert(interaction_selection(&raid, &q, 0));
+    data[0x521] = 1;
+    assert(!interaction_selection(&raid, &q, chosen));
+    data[0x521] = 0;
+    uintptr_t vtable = raid.base + 0x1159988;
+    memcpy(data, &vtable, sizeof(vtable));
+    q.selected = 1;
+    q.key = -843138423;
+    memcpy(data + 0x4c, &q.key, sizeof(q.key));
+    assert(!interaction_selection(&raid, &q, chosen)); // 陷阱
+    q.slot = 1;
+    assert(interaction_selection(&raid, &q, chosen));
+    q.slot = 0;
+    assert(interaction_selection(&raid, &q, chosen));
+    assert(!interaction_selection(&raid, &q, 0));
+    ++q.key;
+    assert(!interaction_selection(&raid, &q, chosen));
+    --q.key;
+    data[0x521] = 1;
+    assert(!interaction_selection(&raid, &q, chosen));
+    data[0x521] = 0;
+    q.selected = 64;
+    assert(!interaction_selection(&raid, &q, chosen));
+    q.selected = 1;
+    data[0] ^= 1;
+    assert(!interaction_selection(&raid, &q, chosen));
 }
 
 static void test_update(void) {
@@ -354,8 +391,17 @@ int main(void) {
         log_event(128, ready, 1.0);
     }
     assert(eventfd_read(events, &count) == 0 && count == 4);
+    uint32_t request = atomic_load(&serial);
+    notify(); // 选技期间原版先切换状态
+    notify_event(true, request);
+    assert((uint32_t)JNI(selectionSource)(NULL, NULL, request + 2) == request);
+    assert((uint32_t)JNI(selectionSource)(NULL, NULL, request + 1) == request + 1);
+    notify(); // 后来的事件即便还在同一技能，也不能接管快划
+    assert((uint32_t)JNI(selectionSource)(NULL, NULL, request + 3) == request + 3);
+    assert(eventfd_read(events, &count) == 0 && count == 3);
     test_slots();
     test_dim();
+    test_interaction_selection();
     test_update();
     test_hover();
     close(events);

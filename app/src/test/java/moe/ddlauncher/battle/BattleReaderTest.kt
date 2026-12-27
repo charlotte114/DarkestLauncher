@@ -33,6 +33,7 @@ class BattleReaderTest {
         0xb1a539f0L to 0x3c400, 0xb18585a4L to 0x3c410, 0xb1a1c230L to 0x3c420,
         0xb19fdc48L to 0x40000, 0xb1a7d368L to 0x40010, 0xb1a6cb38L to 0x40040,
         0xb1963588L to 0x40050, 0xb1a7d61cL to 0x40060,
+        0xb1a8bd8bL to flags + 11, 0xb1a53940L to 0x40070, 0xb1a53928L to 0x40080,
     )
     private var appState = 8
     private var pendingState = 8
@@ -116,6 +117,32 @@ class BattleReaderTest {
         ptr(hero + 0x8e0, address)
     }
 
+    @Test fun skillInfoReadsOnlyTheCurrentRecordAndDoesNotSelectDisabledSkills() {
+        val clsNode = 0x41000
+        val node = 0x42000
+        val records = 0x43000
+        mem.put(flags + 11, 1)
+        mem.putInt(heroClass + 0xd4, -2)
+        ptr(0x40070, clsNode - 128)
+        ptr(clsNode - 128 + 8, clsNode) // 按无符号键查找，-2 在右边
+        mem.putInt(clsNode + 0x20, -2)
+        ptr(clsNode + 0x48, node)
+        mem.putInt(node + 0x20, 55)
+        vector(node + 0x28, records, 0x618 * 2)
+        mem.putInt(skill + 0x48, 1).putInt(skill + 0x3a4, 4).putInt(skill + 0x3a8, 0x103)
+        string(records + 0x400, "wrong level")
+        string(records + 0x618 + 0x400, "<c>FF0044命中</c> 85%\n击退 1")
+        val s = reader.snapshot(8)!!
+        assertEquals(-1, s.selected)
+        assertFalse(s.skills.first().enabled)
+        assertEquals(SkillInfo(1, 4, "敌方群体 1 · 2", "命中 85%\n击退 1"), s.skills.first().info)
+        mem.putInt(skill + 0x48, 2).putFloat(skill + 0x380, .85f).putFloat(skill + 0x43c, -.25f)
+        assertEquals("基础命中 85%\n伤害修正 -25%", reader.snapshot(9)!!.skills.first().info?.text)
+        ptr(node + 0x30, records + 7) // 非法长度，说明缺失仍保留技能和次序
+        mem.put(skill + 0x90, 1).putInt(skill + 0x364, 3).putInt(skill + 0x368, 5)
+        assertEquals("治疗 3 – 5", reader.snapshot(10)!!.skills.first().info?.text)
+    }
+
     @Test fun raidLifetimeIsIndependentOfTheHeroSelectionWindow() {
         for (scene in listOf(0, 2, 5, 6, 7, 9, 11, 19, 23, 25)) {
             appState = scene
@@ -156,6 +183,7 @@ class BattleReaderTest {
         mem.put(settings + 0x101, 1).putFloat(battle + 0x5e94, 94f)
         mem.putInt(hero + 0x13a0, -1).putFloat(hero + 0xa64, 780f).putFloat(hero + 0xa70, 1f)
         mem.putLong(display, base + 0x1186fe8).putInt(display + 0x3b90, 2)
+        vector(display + 0x13e0, 0x37000, 9 * 24)
         mem.putLong(controller, base + 0x114d1d8).put(controller + 0x162, 1).putInt(controller + 0x178, -1)
         mem.putInt(area + 0x1c, 1)
         vector(area, tiles, 0xc8 * 3)
@@ -615,7 +643,9 @@ class BattleReaderTest {
         assertTrue(first.canCancel)
         assertTrue(first.allows(BattleAction.Cancel))
         mem.putInt(display + 0x3590, 1)
-        assertFalse((reader.raidState(2) as BattleSnapshot).canCancel)
+        val blocked = reader.raidState(2) as BattleSnapshot
+        assertFalse(blocked.canCancel)
+        assertFalse(blocked.controlsReady)
         mem.putInt(display + 0x3590, 0).putFloat(battle + 0x5e94, 0f)
         select(7, heroClass + 0xbf0)
         assertTrue((reader.raidState(3) as BattleSnapshot).allows(BattleAction.Cancel))
@@ -629,6 +659,7 @@ class BattleReaderTest {
         assertTrue(cleared.targets.isEmpty())
         assertNotNull(cleared.details)
         assertFalse(cleared.canCancel)
+        assertTrue(cleared.controlsReady)
         assertFalse(cleared.allows(BattleAction.Cancel))
         assertTrue(cleared.allows(BattleAction.Skill(0)))
     }
@@ -649,6 +680,87 @@ class BattleReaderTest {
         mem.putInt(controller + 0x178, 2).putLong(display + 0x2e10, 1)
         assertNull(exploring().interaction)
         mem.putLong(display + 0x2e10, 0).put(prop + 0x10, 0)
+        assertNull(exploring().interaction)
+    }
+
+    @Test fun pauseAndMenuTransitionsHideAnOtherwiseActiveCurio() {
+        corridor()
+        mem.put(prop + 0x121, 1)
+        for (layer in 5..8) {
+            vector(0x37000 + layer * 24, 0x37100, 16)
+            ptr(0x37100, 0x37200)
+            ptr(0x37108, 0x37300)
+            for (state in listOf(2, 4, 6)) {
+                mem.putInt(0x37300 + 0x50, state)
+                assertNull(exploring().interaction)
+            }
+            mem.putInt(0x37300 + 0x50, 0)
+            assertTrue(exploring().allows(BattleAction.Interact))
+        }
+        vector(display + 0x13e0, 0x37000, 8 * 24)
+        assertNull(exploring().interaction)
+    }
+
+    @Test fun interactionOnlyDoesNotReadBattleSkills() {
+        intercept = { check(it != skill.toLong() && it != heroClass + 0xbd8L) }
+        assertEquals(RaidState.Waiting, reader.raidState(3, BattleLayout.OFF))
+        corridor()
+        mem.put(prop + 0x121, 1)
+        mem.putFloat(hero + 0xa70, -1f).putFloat(prop + 0xe0, 200f)
+        for (layout in listOf(BattleLayout.OFF, BattleLayout.WHEEL_RIGHT, BattleLayout.WHEEL_LEFT)) {
+            val walk = reader.raidState(4, layout) as ExploreSnapshot
+            assertEquals(RaidInteraction(prop.toLong(), PropKind.CURIO, onLeft = true), walk.interaction)
+            assertEquals(RaidOperation.INTERACT, walk.command(BattleAction.Interact)?.operation)
+            assertFalse(walk.canMove)
+            assertNull(walk.details)
+        }
+        mem.putInt(hero + 0x13a0, 7)
+        ptr(hero + 0x8e0, heroClass + 0xbf0)
+        assertNull((reader.raidState(5, BattleLayout.OFF) as ExploreSnapshot).interaction)
+        mem.putInt(battle + 0x5098, MEAL_PHASE)
+        assertEquals(RaidState.Exploring, reader.raidState(6, BattleLayout.OFF))
+    }
+
+    @Test fun roomIdolAfterVictoryRetainsTheLastSkillButDoesNotAllowReordering() {
+        corridor()
+        mem.putInt(area + 0x1c, 0)
+        vector(area, tiles, 0xc8)
+        mem.putInt(tiles + 0xa0, 7).put(prop + 0x121, 1).putFloat(prop + 0xe0, 1035f)
+        val chosen = skill + 0x530
+        select(1, chosen)
+        assertTrue(reader.raidState(1) is BattleSnapshot)
+        mem.putInt(battle + 0x4ac0, 0)
+        for (overlay in 1..3) {
+            mem.putInt(display + 0x2b70, overlay)
+            assertNull(exploring().interaction)
+        }
+        mem.putInt(display + 0x2b70, 0)
+        for (layout in BattleLayout.entries) {
+            val walk = reader.raidState(5, layout) as ExploreSnapshot
+            assertNotNull(InteractionButton.place(walk, 1920f, 240, 0, 2160, 1080))
+            val request = walk.command(BattleAction.Interact)!!
+            assertEquals(hero, request.actor)
+            assertEquals(1, request.selected)
+            assertEquals(56, request.key)
+            assertEquals(prop.toLong(), request.prop)
+            assertFalse(walk.allows(BattleAction.Move))
+            assertFalse(walk.allows(BattleAction.Hero(other)))
+        }
+        val retained = exploring()
+        ptr(hero + 0x8e0, skill)
+        assertNull(retained.confirmed(exploring()))
+        mem.put(skill + 0x521, 1)
+        assertNull(exploring().interaction)
+        mem.put(skill + 0x521, 0).putInt(prop + 0xc, 2)
+        assertNull(exploring().interaction)
+        mem.putInt(prop + 0xc, 1).putLong(prop, base + 0x116caf8)
+        assertEquals(PropKind.DOOR, exploring().interaction?.kind)
+        mem.putInt(hero + 0x13a0, MAX_NATIVE_SKILLS)
+        assertNull(exploring().interaction)
+        mem.putInt(hero + 0x13a0, 1)
+        ptr(hero + 0x8e0, 0x37500) // 无效的当前技能，装备列表仍完整
+        assertNull(exploring().interaction)
+        ptr(hero + 0x8e0, 0)
         assertNull(exploring().interaction)
     }
 

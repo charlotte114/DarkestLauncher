@@ -14,7 +14,10 @@ internal fun ByteBuffer.vector(i: Int, stride: Int, limit: Int): List<Long> {
 }
 
 internal enum class PropKind { CURIO, DOOR, TRAP }
-internal data class RaidInteraction(val prop: Long, val kind: PropKind)
+internal data class RaidInteraction(
+    val prop: Long, val kind: PropKind, val onLeft: Boolean = false,
+    val retainedSlot: Int = -1, val retainedKey: Int = 0,
+)
 
 /** 只在事件或一次操作确认中读取。交互使用原版世界范围，与镜头投影和队首英雄体型无关。 */
 internal class RaidControls(private val base: Long, private val block: (Long, Int) -> ByteBuffer) {
@@ -60,8 +63,9 @@ internal class RaidControls(private val base: Long, private val block: (Long, In
         val actor = block(raid + 0x4920, 8).ptr(0)
         val d = if (actor != 0L) display() else null
         val ready = d != null && permitted(d, false)
-        val cancel = ready && s.selected >= 0 && block(raid + 0x3e8, 8).ptr(0) == actor
-        return s.copy(torch = torch(raid, ready && block(actor + 0x1020, 4).getFloat(0) <= 0f), canCancel = cancel)
+        val controls = ready && block(raid + 0x3e8, 8).ptr(0) == actor
+        return s.copy(torch = torch(raid, ready && block(actor + 0x1020, 4).getFloat(0) <= 0f),
+            controlsReady = controls, canCancel = controls && s.selected >= 0)
     }
 
     // Overlay_Camp::Update。镜像阶段可能滞后；进出场移动、技能栏淡出、上一个目标尚未消费时都不能点。
@@ -86,9 +90,24 @@ internal class RaidControls(private val base: Long, private val block: (Long, In
         // 0xce3490 先清扎营阶段再处理夜袭；0x1c46 同时排除了三种伏击格 (2/11/12)。
         val ready = !camping(raid) && d.getInt(0x3b90) == 2 && permitted(d, true) &&
             block(raid + 0x55cc, 1).get(0).toInt() == 1 &&
-            !(content in 0..12 && 0x1c46 and (1 shl content) != 0)
+            !(content in 0..12 && 0x1c46 and (1 shl content) != 0) && menusClosed(d)
         val interaction = if (ready && !moving && d.getInt(0x2aa0) == 0) candidate(a, tiles, index, x, lead) else null
         return Status(ready, interaction, torch(raid, ready), animationDelay(d))
+    }
+
+    // 0xd7f610 调用 0xe623e0。暂停菜单打开时物件仍高亮，控制器也可能保持可用。
+    // RaidDisplay 的基础层为 4（0xd540d0），上方四层的面板须全部退场，包含淡出阶段。
+    private fun menusClosed(d: ByteBuffer): Boolean {
+        val layers = d.vector(0x13e0, 24, 32)
+        if (layers.size < 9) return false
+        val menus = block(layers[5], 4 * 24)
+        for (i in 0 until 4) {
+            for (slot in menus.vector(i * 24, 8, 32)) {
+                val panel = block(slot, 8).ptr(0)
+                if (panel < 0x10000 || block(panel + 0x50, 4).getInt(0) != 0) return false
+            }
+        }
+        return true
     }
 
     // 关闭奇物弹窗、换位和光照跨档可能排入多段演出。0xd58990 每次只扣队首的
@@ -144,7 +163,7 @@ internal class RaidControls(private val base: Long, private val block: (Long, In
             // 0xd7fe60 还有独立的陷阱碰撞框检查。未侦察到或已拆除的陷阱不可操作。
             if (kind == PropKind.TRAP && (horizontal.start > p.getFloat(0x100) || horizontal.endInclusive < p.getFloat(0xfc) ||
                     vertical.start > p.getFloat(0x108) || vertical.endInclusive < p.getFloat(0x104))) return null
-            val target = RaidInteraction(addr, kind)
+            val target = RaidInteraction(addr, kind, onLeft = px < front)
             if (inReach) return target
             if (door != null) return null
             door = target

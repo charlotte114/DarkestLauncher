@@ -20,7 +20,7 @@
 - 长度：18,524,796 字节。
 - SHA-256：`4f8e01a518ead95457aa153bf58977581e7066f1fa8df6eb80c2f427e71d0760`。
 
-[FeaturePatch.supportsBattle](../app/src/main/java/moe/ddlauncher/FeaturePatch.java) 先检查长度和 NSO 头中保存的代码段摘要，再**只在内存副本中**还原已知的功能补丁和贴图读取容量补丁，更新副本的段摘要后核对整文件。宽屏版、未知改动或校验失败均不接入。不要为匹配侧栏去改磁盘上的引擎。
+[FeaturePatch.supportsBattle](../app/src/main/java/moe/ddlauncher/FeaturePatch.java) 先检查长度和 NSO 头中保存的代码段摘要，再**只在内存副本中**还原已知的功能补丁和贴图读取容量补丁。宽屏由运行时的 `LAYER_W`、`LAYER_H` 识别。[WidePatch.restoreBattleImage](../app/src/main/java/moe/ddlauncher/WidePatch.java) 按本次屏幕比例重算补丁表中的每条指令，逐项比对后还原。两种模式都要更新副本的段摘要，再核对整文件的原版指纹。遇到未知改动、尺寸不匹配或摘要错误时停止接入，侧栏不改写磁盘上的引擎。
 
 游戏在 `:nx` 进程中运行。`libddnx.so` 是移植层，加载的 `exefs/main` 才是这里说的 NSO。下文 `B` 是 NSO 的运行时基址，`RVA` 是相对 `B` 的偏移，`R` 是从 `B + 0xb1a23990` 读取的副本根指针。`R + 偏移` 是对象成员，不能再加一次 `B`。
 
@@ -98,11 +98,11 @@
 ```text
 原版回调 → 原子版本号递增 + eventfd 通知
          → 事件线程合并突发通知 → 读取并核对快照 → 主线程丢弃过期版本
-有效松手 → 事件线程重读快照 → 主线程核对版本与手势 → 发布一条动作请求
+长按选技或有效松手 → 事件线程重读快照 → 主线程核对版本与手势 → 发布一条动作请求
          → 游戏线程进入 RaidDisplay::Update → 恢复原槽 → 复核许可并至多分派一次
 ```
 
-事件有时先于字段写入和高亮更新。[BattleSubscription](../app/src/main/java/moe/ddlauncher/battle/BattleEvents.kt) 合并约 65 ms 内的突发通知。[BattleSidebar](../app/src/main/java/moe/ddlauncher/BattleSidebar.kt) 在中央触摸结束后也会同步一次。换位、光照跨档或关弹窗时，队形已更新但动画队列还没清空，且出队不一定再通知。每次事件最多追加一次过渡检查和一次已知动画结束检查。**延时只安排重读，不授予输入许可，也不重发动作。**
+事件有时先于字段写入和高亮更新。[BattleSubscription](../app/src/main/java/moe/ddlauncher/battle/BattleEvents.kt) 通常合并约 65 ms 内的突发通知。轮盘的选技和移动在原版 `Update` 完成后有独立的版本标记，这类通知只等 16 ms 再读取目标高亮。[BattleSidebar](../app/src/main/java/moe/ddlauncher/BattleSidebar.kt) 在中央触摸结束后也会同步一次。换位、光照跨档或关弹窗时，队形已更新但动画队列还没清空，且出队不一定再通知。每次事件最多追加一次过渡检查和一次已知动画结束检查。**延时只安排重读，不授予输入许可，也不重发动作。**
 
 事件版本防止旧数据覆盖新状态。窗口的 `inputEpoch` 使失焦、中央操作或多指中断前的异步确认失效。
 
@@ -125,7 +125,7 @@
 1. 按英雄 `+0x1340` 的装备索引顺序，在 `+0x1358` 取等级下标，再到职业 `+0xbd8` 查对应技能组。负等级不产生按钮。
 2. 用英雄 `+0x11b0` 的姿态键检查技能的姿态集合。同一技能可属于多个姿态。以莫德凯撒（工坊 3144299757）为例，装备 10 个技能，`Mordekaiser_A` 显示前 5 个，`Mordekaiser_B` 和 `Mordekaiser_C` 共用后 5 个。
 3. 站位、每回合及每场次数、生命门槛只影响可用性，**置灰但保留原槽**。次数取引擎记录，生命比例使用未取整的有效最大生命。图标名是资源键，不能用来确定按钮下标。
-4. 侧栏四行只是滚动窗口。当前姿态有 `N` 项技能时，原生下标为 `0..N−1`，移动槽为 `N`，对应职业 `+0xbf0`。读向量的安全上限为 64 项。跳过需在按钮上按满 500 ms 后松手。到时只切换为「松手跳过」并提示触感，不提交动作。滑开、中断或过早松手都不生效。原生入口另查 `R + 0x4f68 == -1` 并调用 `0xd012f0`，不按技能数禁用。
+4. 经典双侧栏可见四行，单侧技能轮盘可见五行。当前姿态有 `N` 项技能时，原生下标为 `0..N−1`，移动槽为 `N`，对应职业 `+0xbf0`。读向量的安全上限为 64 项。跳过需在按钮上按满 500 ms 后松手。到时只切换为「松手跳过」并提示触感，不提交动作。滑开、中断或过早松手都不生效。原生入口另查 `R + 0x4f68 == -1` 并调用 `0xd012f0`，不按技能数禁用。
 
 ### 场上名单、行动队列和可选目标是三件事
 
@@ -142,12 +142,24 @@
 
 松手时按 GUID、回合、行动者、当前槽、目标顺序、尸体状态及许可复核，忽略相机引起的横坐标变化。`player_turn()` 还要求行动队列、`R + 0x4920` 和底栏英雄一致，并检查 `0xd4b0f0(D)`。选技要通过 `0xb0e8f0` 的限制和发招站位检查，且至少有一个合法目标。提交目标前须确认技能指针未变、待提交目标向量为空，再查 `0x9cf8d0` 和效果限制。敌方、友方、移动分别调用 `0xcd7140`、`0xcd7300`、`0xcd73e0`。
 
+### 单侧技能轮盘
+
+[BattleLayout 和 SkillPanel](../app/src/main/java/moe/ddlauncher/battle/SkillPanel.kt) 将经典双侧栏、左侧轮盘和右侧轮盘分开。未设置时默认右侧轮盘。已有 `layout` 优先，旧开关的开启和关闭分别保留为经典双侧栏和关闭。启动器通过 `moe.ddlauncher.BATTLE_LAYOUT` 传入选择。双栏要求两侧黑边各有至少 144 个设计单位。轮盘独立于黑边定位，只有 `RaidControls` 确认可以操作的战斗回合才显示。上方为移动，下方为长按跳过，中间最多五行图标。小箭头只更新游戏进程的 `skill_panel` 收放偏好，保留原版选择和列表位置。`Window.Callback` 与 `BattleSidebarView` 共用按下热区，收起后把区域还给游戏。
+
+按下先锁定技能或移动槽，向内滑动超过起始容差就进入 [SkillWheel](../app/src/main/java/moe/ddlauncher/battle/SkillWheel.kt)。可滚动时，起步接近竖直的手势交给列表。原地停留 350 ms 只显示说明，置灰按钮也可查看。轻点沿用选技和移动操作。滑出时若已经选中该槽，直接校验当前快照，否则经 `RaidOperation.SKILL` 或 `MOVE` 调用 `select_slot()`。拖动期间持续记住方向，轮盘展开后目标顺序固定，除相机位移外的快照改变会中止瞄准。
+
+`on_update()` 在分派成功且原版更新结束后，把本次选技的源版本和完成版本一起发布。若松手比目标快照更早，只为明确划出的方向保留至多 150 ms，要求快照确实来自这次操作，且轮次、行动者、姿态、技能表、队伍、敌方身份和站位仍然匹配。新触摸、第二指、系统取消、失焦、布局改变和超时会丢弃方向。没有重发选技或按旧列表猜测目标的路径。
+
+`TargetFan` 使用高 1080 的设计坐标，圆心在实际按下点，扇面靠近上下边缘时转向屏内。右侧使用相反的横向位移，目标始终按原版站位从上到下排列，头像和文字保持正向。滑出 80 进入选区，回到 58 以内取消，跨分界线保留 4° 防抖。单目标也要主动划出。松手后沿用 `confirm()`、`RaidCommand` 和 `apply_target()`，游戏线程复核并调用敌方、友方或换位函数。悬停投影只用于预览，选技和施放均不生成触摸事件。
+
+[SkillInfoReader](../app/src/main/java/moe/ddlauncher/battle/SkillInfo.kt) 只读原版技能说明。`0xdf9fc0` 和 `0xdfa1c0` 查询未命中时会插入节点，因此事件线程只按 `B + 0xb1a8bd8b` 选择 `+0xb1a53940` 或 `+0xb1a53928` 的树根。两层分别用职业 `+0xd4`、技能 `+0x4c` 与节点 `+0x20` 比较无符号键，子树根位于职业节点 `+0x48`。技能节点 `+0x28` 为步长 `0x618` 的向量，技能 `+0x48` 为索引。只取记录 `+0x400` 中有界的 512 字节正文，配合技能站位、等级和次数限制显示。缓存缺失时回退到技能基础值。原版临时追加的效果和目标相关的命中预估以原版界面为准。
+
 ### 查看怪物、放弃瞄准、取消技能
 
 [BattleSidebarView](../app/src/main/java/moe/ddlauncher/battle/BattleSidebarView.kt) 和 [MonsterPress](../app/src/main/java/moe/ddlauncher/battle/BattleInput.kt) 记录手指 ID 和目标 GUID，检查每个历史采样和 `UP` 位置。
 
 - 轻点锁定按下的目标。按满 150 ms 后可在右栏上下拖动改选合法目标，友方技能和战斗移动也适用。多格怪物各格对应同一 GUID。单体取松手时的目标，群体也只提交一个目标，范围由原版结算。
-- 只有敌方悬停预览需要画面坐标。`project_cursor()` 仅在 `ScreenToWorld` 的怪物悬停调用点（返回地址 RVA `0xd5cc7c`）替换局部坐标，属性和攻击预估由原版显示。改选先关闭旧预览，预览失败则终止手势。
+- 只有敌方悬停预览需要画面坐标。`previewX()` 按当前画布宽度校验横坐标，左右各留 40。`project_cursor()` 仅在 `ScreenToWorld` 的怪物悬停调用点（返回地址 RVA `0xd5cc7c`）替换局部坐标，属性和攻击预估由原版显示。改选先关闭旧预览。预览不可用时，右栏长按瞄准会中止，单侧轮盘仍可按头像和站位选择目标。
 - 瞄准时红 ×、火把及中缝合并为取消区。经过取消区、空白或灰色目标会撤下预览，仍可滑回合法目标。在这些区域松手只放弃瞄准，保留选择，不减光。滑出右栏、多指、失焦或系统取消则立即终止，滑回也无效。
 - 单独点红 × 才提交原版战斗取消。`select_slot()` 在已选槽和技能指针匹配时，把同槽回调 `0xd00ee0` 的闭包 `+0x18` 保留标志置零。普通战斗选技保留该标志。
 
@@ -155,7 +167,7 @@
 
 ### 探索按当前队伍和原版 W 键候选分派
 
-侧栏与游戏 `LayerView` 同级，[NxPadProvider.updateSidebar()](../app/src/main/java/moe/ddlauncher/NxPad.kt) 随游戏窗口和虚拟手柄状态挂载或卸载。绘制与命中共用扣除系统栏后的黑边中心，不按摄像头开孔偏移。
+侧栏与游戏 `LayerView` 同级，[NxPadProvider.updateSidebar()](../app/src/main/java/moe/ddlauncher/NxPad.kt) 随游戏窗口和虚拟手柄状态挂载或卸载。双栏以扣除系统栏后的黑边中心为基准。单侧技能面板避开所在一侧的开孔，探索和扎营时隐藏。
 
 [RaidControls](../app/src/main/java/moe/ddlauncher/battle/RaidControls.kt) 先判定探索状态和可用对象。触屏下控制器可处于 `STATE_Null`。游戏线程的 `explore_action()` 复核区域、`0xd7f610(D)`、姿态和当前选择。
 
@@ -163,6 +175,16 @@
 - 原版 W 键分支 `0xd5aa48` 只处理首个候选。先按队首交互范围筛选，走廊端点另查门，陷阱还要检查激活和碰撞。提交时 `0xd80090()` 返回的物件须与请求一致。奇物和门走 `0xd7f910(D, p, 0, 1)`，保留主动作和距离检查。已侦察的陷阱走 `0xd7faf0(D, p)`。
 - 沉船等障碍（种类 3）即使被列为候选，也会在 `0xd5aa98` 被跳过。玩家自行走近，跨格时由原版触发。侧栏不提供障碍操作，也不发送方向输入。`0xd59208` 是更新函数内部基本块，单独调用 `0xcf4400` 只涉及面板，缺少跨格和状态交接。
 - 减光单独临时接入一次 `LightTorchOverlay::Render`。回调先恢复原槽，在原版没有其他火把输入时请求单档减光。显示值重读 `R + 0x5e94`，不自行减 25，也不触发一次性熄灭或使用火把。
+
+### 门和奇物的浮动按钮
+
+`battle_sidebar` 中的 `interaction_button` 通过 `moe.ddlauncher.INTERACTION_BUTTON` 传给游戏。第一次没有独立偏好时沿用原副本操作的开关状态。保存后两项设置独立，单开按钮不要求黑边。仅经典双侧栏在探索时读取换位槽、营地技能和英雄详情。单开按钮时战斗阶段也跳过技能读取。
+
+[InteractionButton](../app/src/main/java/moe/ddlauncher/battle/InteractionButton.kt) 只接受原版允许交互的门和奇物。用队首 `Actor + 0x60` 的屏幕横坐标定位，根据物件与队首的世界坐标决定左右。按钮向物件一侧偏移 148，中心高度 274，触摸半径 82，均按 1080 高的逻辑画布换算到 `LayerView` 的实际边界。手指从按钮外按下时立刻让出场景，抬手后重读。滑出、换目标、多指或失焦均取消，不补发动作。点击沿用 `BattleAction.Interact`，由选中的英雄执行。
+
+海湾房间 `rooG` 实测，最后出手的莫德凯撒在领完战利品后，`R + 0x4ac0` 已回到 0，`D + 0x3b90` 为 2，英雄 `+0x13a0` 仍为 1，`+0x8e0` 仍指向 `Mordekaiser_Skill_2`。此时 `0xd80090` 可以选中鱼面神像。只对门和奇物保留这一类非移动技能的槽位和键，原生入口再核对槽位、虚表、移动标记和键，不改写原版选择。换位、选人和拆陷阱仍沿用旧条件。
+
+暂停菜单打开时物件高亮可能继续存在。`0xd7f610` 调用 `0xe623e0`，对应 `D + 0x13e0` 的面板层。基础层为 4，第 5 至第 8 层中任一面板 `+0x50` 非零时，探索操作暂不可用，包含菜单进出场动画。
 
 ### 营地要看自己的阶段
 
@@ -216,7 +238,7 @@
 1. **先保持禁用。** 重新记录原始文件指纹和分段，独立核对状态名表、角色 getter、虚表及回调签名。不要只替换哈希，也不要用统一偏移量平移所有地址。
 2. **先验证读取，再验证分派。** 对照原版操作记录状态序列，特别是在 30 内换技能、取消后仍为 30、敌方回合残留英雄、收营后夜袭。确认旧地址或损坏容器不会产生可点击快照。
 3. **分别复查事件和输入。** 确认关键迁移有通知、相同激活值不会反复唤醒、安装失败能逐槽回滚。重新检查 `Update` 的调用顺序、原生闭包布局、控制器许可和悬停调用点。检查过期请求、失焦和拒绝路径都不重发。
-4. **最后用独立测试包和存档走完整流程。** 先备份，测试关闭开关、黑边不足、虚拟手柄等退出条件，再验证正向操作和取消路径。测试后停止进程、恢复存档并逐文件核对。不要把游戏文件、存档或诊断材料提交到仓库。
+4. **最后用独立测试包和存档走完整流程。** 先备份，测试开关、虚拟手柄、面板收放与收起后的原版触控，再验证正向操作和取消路径。测试后停止进程、恢复存档并逐文件核对。不要把游戏文件、存档或诊断材料提交到仓库。
 
 ### 可在仓库中复跑的测试
 
@@ -229,7 +251,7 @@
 ./gradlew :app:assembleRelease :app:testDebugUnitTest --rerun
 ```
 
-[BattleReaderTest](../app/src/test/java/moe/ddlauncher/battle/BattleReaderTest.kt) 覆盖技能、友方自身许可、障碍排除、营地和属性。[BattleInputTest](../app/src/test/java/moe/ddlauncher/battle/BattleInputTest.kt) 覆盖多格目标、滚动、拖动改选、取消和单次提交。[RaidCommandTest](../app/src/test/java/moe/ddlauncher/battle/RaidCommandTest.kt) 检查槽位、技能键、目标身份和用餐双击。[BattleArtDataTest](../app/src/test/java/moe/ddlauncher/battle/BattleArtDataTest.kt) 覆盖纹理、图集与文本索引。[TextureLabTest](../app/src/test/java/moe/ddlauncher/TextureLabTest.kt) 检查已知补丁组合和未知引擎拒绝路径。
+[BattleReaderTest](../app/src/test/java/moe/ddlauncher/battle/BattleReaderTest.kt) 覆盖技能、友方自身许可、障碍排除、营地和属性。[BattleInputTest](../app/src/test/java/moe/ddlauncher/battle/BattleInputTest.kt) 覆盖多格目标、滚动、拖动改选、取消和单次提交。[SkillWheelTest](../app/src/test/java/moe/ddlauncher/battle/SkillWheelTest.kt) 覆盖左右方向、扇面边界、回拉、快划超时、换位、跨姿态滚动和目标身份。[RaidCommandTest](../app/src/test/java/moe/ddlauncher/battle/RaidCommandTest.kt) 检查槽位、技能键、目标身份和用餐双击。[BattleArtDataTest](../app/src/test/java/moe/ddlauncher/battle/BattleArtDataTest.kt) 覆盖纹理、图集与文本索引。[TextureLabTest](../app/src/test/java/moe/ddlauncher/TextureLabTest.kt) 检查已知补丁组合和未知引擎拒绝路径。
 
 Linux 上的[原生回调测试](../app/src/test/native/battle_events_test.c) 用构造的营地队伍检查 `Update` 单次分派、过期请求、队伍变化和并发撤销。测试在调用游戏回调前截获闭包，不能证明真机 ABI 兼容。
 
@@ -252,5 +274,7 @@ Linux 上的[原生回调测试](../app/src/test/native/battle_events_test.c) �
 | 场景 | 复验要点 |
 | --- | --- |
 | 探索 | 核对选人和换位后游标，分别操作门、奇物和已侦察陷阱。确认减光时队伍不动，障碍仅由玩家走近触发。 |
+| 浮动交互 | 普通和全屏分别验证走廊门、火把和房间内的鱼面神像。把莫德凯撒放在一号位，切到另一位英雄再点手形。检查战斗、战利品、换位、暂停和奇物窗口期间按钮隐藏，取消后可再次交互。单独关闭按钮和单独关闭轮盘都应保留另一项设置。 |
+| 轮盘 | 分别用普通和宽屏检查左右布局、快划、原地长按详情、移动、跳过、回拉取消和原版悬停。莫德凯撒每种姿态的五项技能应同时可见。施放「轮回绝境」切换姿态后，用「死亡之子」核对命中目标与次数耗尽后的锁定。另用同一姿态超过五项的独立测试副本验证滚动。 |
 | 战斗 | 切换姿态后滚动选技，比较跳过的短点、滑开和长按后松手。核对自疗、禁选自身、单体、群体、多格和尸体，比较拖动放弃瞄准与单点红 × 后的选择。 |
 | 扎营 | 核对首击、换档、超时和同档双击的食物变化。比较单体取消与选人后的时间，检查长按技能、就寝和夜袭交接。 |

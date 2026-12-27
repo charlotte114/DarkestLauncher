@@ -44,9 +44,13 @@ internal fun RaidInput.command(action: BattleAction): RaidCommand? {
             monsterClass = target?.monsterClass ?: 0)
     }
     if (this !is ExploreSnapshot) return null
+    if (action == BattleAction.Interact) {
+        val target = interaction ?: return null
+        return RaidCommand(RaidOperation.INTERACT, selected, party.map { it.guid }, target.retainedSlot,
+            target.kind.ordinal, moveSlot, key = target.retainedKey, mode = mode, area = area, prop = target.prop)
+    }
     val member = (action as? BattleAction.Hero)?.let { a -> party.single { it.guid == a.guid } }
     val operation = when (action) {
-        BattleAction.Interact -> RaidOperation.INTERACT
         BattleAction.Move -> RaidOperation.MOVE
         is BattleAction.Hero -> when {
             camp != null -> RaidOperation.CAMP_HERO
@@ -64,14 +68,13 @@ internal fun RaidInput.command(action: BattleAction): RaidCommand? {
         is BattleAction.Meal -> action.index
         is BattleAction.CampSkill -> action.index
         BattleAction.Move -> moveSlot
-        BattleAction.Interact -> interaction?.kind?.ordinal ?: return null
         else -> current
     }
     val skill = camp?.skills?.getOrNull(slot)
     return RaidCommand(operation, selected, party.map { it.guid }, current, slot, camp?.skills?.size ?: moveSlot,
         member?.guid ?: 0, member?.rank ?: 0, skill?.key ?: 0,
         if (camp == null) mode else if (skill?.targeted == true) 1 else 0,
-        area = area, prop = if (action == BattleAction.Interact) interaction?.prop ?: return null else 0,
+        area = area,
         phase = camp?.phase ?: 0, points = camp?.points ?: 0, food = camp?.food ?: 0,
         amount = camp?.meals?.getOrNull(slot)?.amount ?: 0)
 }

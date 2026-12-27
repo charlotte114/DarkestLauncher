@@ -44,16 +44,17 @@ internal class RaidPanels {
     }
 }
 
-internal val RaidInput.maxScroll get() = if (this is BattleSnapshot) (skills.size - ROWS).coerceAtLeast(0) else 0
+internal fun RaidInput.maxScroll(rows: Int) = if (this is BattleSnapshot) (skills.size - rows).coerceAtLeast(0) else 0
+internal val RaidInput.maxScroll get() = maxScroll(ROWS)
 
 /** 输入、绘制都按行滚动。换人回到顶部；原生底栏选中屏外的技能时只滚动必要的行数。 */
-internal fun BattleSnapshot.scrollAfter(old: BattleSnapshot?, offset: Float): Float {
+internal fun BattleSnapshot.scrollAfter(old: BattleSnapshot?, offset: Float, rows: Int = ROWS): Float {
     val reset = old == null || old.actor.guid != actor.guid || old.mode != mode
     var top = if (reset) 0 else offset.roundToInt()
     if (selected in skills.indices && (reset || old.selected != selected)) {
-        top = top.coerceIn(selected - ROWS + 1, selected)
+        top = top.coerceIn(selected - rows + 1, selected)
     }
-    return top.coerceIn(0, maxScroll).toFloat()
+    return top.coerceIn(0, maxScroll(rows)).toFloat()
 }
 
 internal fun snapRow(start: Float, end: Float): Float {
@@ -209,8 +210,8 @@ internal fun RaidInput.allows(action: BattleAction): Boolean {
 }
 
 /** 只有怪物悬停预览需要画布坐标。原生动作按 GUID 和槽位执行。 */
-internal fun BattleSnapshot.previewX(target: BattleAction.Target): Int? {
-    if (friendly || selected !in skills.indices || !allows(target)) return null
-    if (targets.any { it.x !in 40..1880 } || targets.zipWithNext().any { (a, b) -> b.x - a.x < 64 }) return null
+internal fun BattleSnapshot.previewX(target: BattleAction.Target, canvasWidth: Int = 1920): Int? {
+    if (friendly || selected !in skills.indices || !allows(target) || canvasWidth !in 1920..2592) return null
+    if (targets.any { it.x !in 40..(canvasWidth - 40) } || targets.zipWithNext().any { (a, b) -> b.x - a.x < 64 }) return null
     return targets.single { it.guid == target.guid }.x
 }

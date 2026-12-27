@@ -375,6 +375,11 @@ class BattleInputTest {
     @Test fun targetsByGuidAndChecksProjectionOnlyForMonsterPreview() {
         assertTrue(model.allows(last))
         assertEquals(1530, model.previewX(last))
+        val wide = model.copy(targets = listOf(monster, rear.copy(x = 1930)))
+        assertNull(wide.previewX(last))
+        assertNull(wide.previewX(last, 1960))
+        assertEquals(1930, wide.previewX(last, 2592))
+        assertNull(wide.previewX(last, 2593))
         for (invalid in listOf(model.copy(selected = -1), model.copy(selected = 2),
                 model.copy(targets = listOf(monster, rear.copy(enabled = false))),
                 model.copy(targets = listOf(monster.copy(guid = 21), rear)))) {

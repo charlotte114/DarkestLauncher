@@ -64,6 +64,8 @@ static void (*set_active)(void *, int);
 static int events = -1;
 static int transfer[2];
 static atomic_uint serial;
+// 高 32 位为选技请求的源版本，低 32 位为该次 Update 完成后的通知版本。
+static atomic_uint_fast64_t selection_versions;
 static atomic_uint_fast64_t dim_request;
 static void (*update_raid)(void *, float);
 static struct { Request action; uint32_t version, start; } pending;
@@ -76,12 +78,22 @@ static WorldPoint (*unproject)(void *, const ScreenPoint *);
 static uint32_t millis(void);
 static void (*render_light)(void *, const void *, const void *, void *);
 
-static void notify(void) {
+static void notify_event(bool selected, uint32_t source) {
     int saved = errno;
-    atomic_fetch_add_explicit(&serial, 1, memory_order_release);
+    uint32_t version = atomic_fetch_add_explicit(&serial, 1, memory_order_release) + 1;
+    if (selected) atomic_store(&selection_versions, ((uint64_t)source << 32) | version);
     // 不在引擎线程调用 Java、分配对象或等待消费者。eventfd 自行合并突发通知。
     while (eventfd_write(events, 1) < 0 && errno == EINTR) {}
     errno = saved;
+}
+
+static void notify(void) { notify_event(false, 0); }
+
+// 普通通知返回传入的版本。只有本次已分派的战斗选技 / 移动能关联松手方向。
+JNIEXPORT jint JNICALL JNI(selectionSource)(JNIEnv *env, jobject self, jint version) {
+    (void)env; (void)self;
+    uint64_t pair = atomic_load(&selection_versions);
+    return (uint32_t)pair == (uint32_t)version ? (jint)(pair >> 32) : version;
 }
 
 static int on_format(char *dst, size_t size, const char *fmt, void *args) {
@@ -192,7 +204,8 @@ static void end_hover(void) {
 
 JNIEXPORT jboolean JNICALL JNI(hover)(JNIEnv *env, jobject self, jint version, jint x, jint y) {
     (void)env; (void)self;
-    if (!base || x < 40 || x > 1880 || y < 165 || y > 697 ||
+    // previewX 按实际画布校验，原生入口另限最大宽屏 1080 × 2.4，两侧各留 40。
+    if (!base || x < 40 || x > 2552 || y < 165 || y > 697 ||
         (uint32_t)version != atomic_load(&serial) ||
         __atomic_load_n((uintptr_t *)(base + PANEL_SLOT), __ATOMIC_ACQUIRE) != (uintptr_t)on_select ||
         *(const uint32_t *)(base + MONSTER_HOVER_RETURN - 4) != 0xd63f0100 || // blr x8
@@ -259,16 +272,20 @@ JNIEXPORT jboolean JNICALL JNI(dim)(JNIEnv *env, jobject self, jint version) {
 static void on_update(void *display, float dt) {
     int ready = READY;
     bool claimed = atomic_compare_exchange_strong(&pending_state, &ready, CLAIMED);
+    bool selected = false;
+    uint32_t source = 0;
     if (claimed) {
         if (swap(base + UPDATE_SLOT, (uintptr_t)on_update, (uintptr_t)update_raid) &&
             millis() - pending.start < 150 && pending.version == atomic_load(&serial) && input_idle(display) &&
             __atomic_load_n((uintptr_t *)(base + PANEL_SLOT), __ATOMIC_ACQUIRE) == (uintptr_t)on_select) {
-            dispatch_action(base, (uintptr_t)display, &pending.action);
+            source = pending.version;
+            selected = dispatch_action(base, (uintptr_t)display, &pending.action) && !pending.action.area &&
+                (pending.action.action == SKILL || pending.action.action == MOVE);
         }
         atomic_store(&pending_state, IDLE);
     }
     update_raid(display, dt);
-    if (claimed) notify(); // 选队员、取消、被拒绝等情况可能没有状态迁移。
+    if (claimed) notify_event(selected, source); // 选队员、取消、被拒绝等情况可能没有状态迁移。
 }
 
 static bool offer(uint32_t version, const Request *action) {

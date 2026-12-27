@@ -7,10 +7,13 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import moe.ddlauncher.battle.BattleSidebarView.Companion.FOOTER_Y
@@ -25,15 +28,33 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
     private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val muted = tint(.86f, .85f)
     private val dim = tint(.12f, .43f)
+    private val doorTint = ColorMatrixColorFilter(ColorMatrix().apply {
+        setSaturation(0f)
+        postConcat(ColorMatrix().apply { setScale(2.5f, 2.1f, 1.38f, 1f) })
+    })
     private val letters = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
         strokeJoin = Paint.Join.ROUND
     }
     private val textBounds = Rect()
+    private val bodyPaint = TextPaint(letters).apply {
+        textSize = 30f
+        textAlign = Paint.Align.LEFT
+        color = rgb(0xd2cab6)
+    }
+    private var lastBody: StaticLayout? = null
     private val dst = RectF()
     private val path = Path()
     private val blood = LinearGradient(0f, -9f, 0f, 9f, rgb(0xa20e06), rgb(0x270100), Shader.TileMode.CLAMP)
+    private fun sectorFill(color: Int) = RadialGradient(0f, 0f, TargetFan.RADIUS,
+        intArrayOf(rgb(0x070506), rgb(color), rgb(0x080606)), floatArrayOf(.24f, .63f, 1f), Shader.TileMode.CLAMP)
+    // 中间透出场景，两侧压暗承托铁框。背景单独调透明度，图标、描边和文字不一起淡化。
+    private val panelShade = LinearGradient(-SkillPanel.WIDTH / 2f, 0f, SkillPanel.WIDTH / 2f, 0f,
+        intArrayOf(0xff080506.toInt(), 0xb0040304.toInt(), 0xb0040304.toInt(), 0xff080506.toInt()),
+        floatArrayOf(0f, .27f, .73f, 1f), Shader.TileMode.CLAMP)
+    private val enemyFill = sectorFill(0x740e08)
+    private val allyFill = sectorFill(0x1c4546)
     private val signs = intArrayOf(-1, 1)
     private var half = 0f
 
@@ -155,15 +176,15 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
                 monster?.aiming == true -> "松手取消"
                 waiting -> "行动中"
                 moving -> "选择位置"
-                s.area -> if (team) "我方全体" else "敌方全体"
+                s.area -> if (team) "友方群体" else "敌方群体"
                 else -> "选择目标"
             }
             label(title, 0f, 150f, 30f, if (waiting) ASH else if (team) VERDIGRIS else BONE,
                 min(190f, half * 2f - 26f))
         }
-        val saved = save()
-        clipRect(-half, LIST_TOP, half, LIST_TOP + ROWS * ROW)
         if (left) {
+            val saved = save()
+            clipRect(-half, LIST_TOP, half, LIST_TOP + ROWS * ROW)
             val first = scroll.toInt()
             for (i in first until min(first + ROWS + 1, s.skills.size)) {
                 val skill = s.skills[i]
@@ -177,13 +198,7 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
                 line(x, LIST_TOP, x, LIST_TOP + ROWS * ROW, IRON, 4f)
                 line(x, LIST_TOP + scroll * step, x, LIST_TOP + (scroll + ROWS) * step, 0x78633e, 5f)
             }
-        } else {
-            for (unit in s.targets) if (unit.rank in 1..ROWS) {
-                target(unit, team, s.area, (pressed as? BattleAction.Target)?.guid == unit.guid)
-            }
-        }
-        restoreToCount(saved)
-        if (left) {
+            restoreToCount(saved)
             val gap = min(52f, (half - 8f) * .5f)
             button(-gap, 974f, art.ability(s.actor.id, "generic_move"), "移动", s.moveEnabled,
                 moving, pressed == BattleAction.Move, small = true)
@@ -194,7 +209,202 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
             }
             button(gap, 974f, art.ability(s.actor.id, "generic_pass"), pass, s.passEnabled,
                 false, pressed == BattleAction.Pass, small = true)
+        } else {
+            val saved = save()
+            clipRect(-half, LIST_TOP, half, LIST_TOP + ROWS * ROW)
+            for (unit in s.targets) if (unit.rank in 1..ROWS) {
+                target(unit, team, s.area, (pressed as? BattleAction.Target)?.guid == unit.guid)
+            }
+            restoreToCount(saved)
         }
+    }
+
+    /** 上下两个独立命令与列表一起收起，垂直滚动只改变中间的技能。 */
+    fun skillPanel(canvas: Canvas, s: BattleSnapshot, scroll: Float, pressed: BattleAction?,
+                   expanded: Boolean, openness: Float, handleDown: Boolean, interacting: Boolean,
+                   inward: Float, passReady: Boolean) = with(canvas) {
+        half = SkillPanel.WIDTH / 2f
+        if (openness > 0f) {
+            val saved = save()
+            scale(inward, 1f)
+            clipRect(SkillPanel.START - 5f, 0f, SkillPanel.START + SkillPanel.WIDTH + 6f, 1080f)
+            translate(SkillPanel.CENTER_X - SkillPanel.WIDTH * (1f - openness), SkillPanel.CENTER_Y)
+            scale(inward, 1f)
+            val h = SkillPanel.height(s.skills.size) / 2f
+            val command = SkillPanel.commandOffset(s.skills.size)
+            val move = s.selected == s.skills.size
+            button(0f, -command, art.ability(s.actor.id, "generic_move"), "", s.moveEnabled,
+                move, pressed == BattleAction.Move)
+            button(0f, command, art.ability(s.actor.id, "generic_pass"), "", s.passEnabled,
+                false, pressed == BattleAction.Pass)
+            val shade = ink(0x070506)
+            if (!interacting) shade.shader = panelShade
+            shade.alpha = if (interacting) 218 else 176
+            drawRect(-half, -h, half, h, shade)
+            shade.shader = null
+            frame(half - 6f, h + 1f, 0x443a30, false)
+            for (d in signs) {
+                line(d * (half - 14f), -h + 7, d * (half - 14f), h - 7, IRON, 3f)
+                rail(d * (h - 7f), half - 7f, 0x252122)
+                rail(d * (h + 1f), half + 4f, 0x6b5637)
+                val seal = save()
+                translate(0f, d * (h + 1f))
+                image(art.ornament(RaidOrnament.SCROLL_PIP), 29f, 29f)
+                restoreToCount(seal)
+            }
+            val rows = save()
+            clipRect(-half + 12f, -h + 9f, half - 12f, h - 9f)
+            val first = scroll.toInt()
+            val visible = SkillPanel.VISIBLE
+            for (i in first until min(first + visible + 1, s.skills.size)) {
+                val skill = s.skills[i]
+                val y = -h + (.5f + i - scroll) * SkillPanel.ROW
+                button(0f, y, art.ability(s.actor.id, skill.icon), "",
+                    skill.enabled, i == s.selected, (pressed as? BattleAction.Skill)?.index == i)
+            }
+            restoreToCount(rows)
+            if (s.skills.size > visible) {
+                val x = inward * (-half + 14f)
+                val start = -h + 26f
+                val step = -2f * start / s.skills.size
+                line(x, start, x, -start, 0x41372c, 5f)
+                line(x, start + scroll * step, x, start + (scroll + visible) * step, BRASS, 5f)
+                translate(x, start + (scroll + visible / 2f) * step)
+                image(art.ornament(RaidOrnament.SCROLL_PIP), 25f, 25f)
+            }
+            restoreToCount(saved)
+            if (passReady) {
+                label("松手跳过", inward * (SkillPanel.START + SkillPanel.WIDTH + 90f),
+                    SkillPanel.CENTER_Y + command, 30f, GOLD)
+            }
+        }
+        val handle = save()
+        scale(inward, 1f)
+        translate(SkillPanel.HANDLE / 2f, SkillPanel.CENTER_Y)
+        if (handleDown) scale(.94f, .94f)
+        foldHandle(expanded, handleDown)
+        restoreToCount(handle)
+    }
+
+    private fun Canvas.foldHandle(expanded: Boolean, down: Boolean) {
+        // 箭头指向面板将要移动的方向。只保留暗金窄边，周围的触摸余量不绘制。
+        if (!expanded) scale(-1f, 1f)
+        shape(if (down) 0x44120b else 0x0f0907) {
+            moveTo(25f, -40f); lineTo(25f, 40f); lineTo(-9f, 33f)
+            lineTo(-27f, 0f); lineTo(-9f, -33f)
+        }
+        drawPath(path, ink(INK, 10f))
+        drawPath(path, ink(if (down) GOLD else 0x89673b, 3f))
+        val icon = art.ornament(RaidOrnament.FOLD)
+        if (icon != null) image(icon, 32f, 48f)
+        else shape(GOLD) {
+            moveTo(12f, -20f); lineTo(-14f, 0f); lineTo(12f, 20f); lineTo(4f, 0f)
+        }
+    }
+
+    private fun Canvas.nameStrip(w: Float, h: Float) {
+        val strip = art.ornament(RaidOrnament.MOVE_NAME) ?: return
+        dst.set(-w / 2, -h / 2, w / 2, h / 2)
+        imagePaint.colorFilter = null
+        drawBitmap(strip, null, dst, imagePaint)
+    }
+
+    /** 详情与触点之间留出拇指的宽度，首尾技能也能看清整张卡片。 */
+    fun skillInfo(canvas: Canvas, s: BattleSnapshot, index: Int, inward: Float, y: Float) = with(canvas) {
+        val skill = s.skills[index]
+        val info = skill.info ?: return@with
+        val body = lastBody?.takeIf { it.text.toString() == info.text } ?: run {
+            StaticLayout.Builder.obtain(info.text, 0, info.text.length, bodyPaint, 622)
+                .setAlignment(Layout.Alignment.ALIGN_CENTER).setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED)
+                .setIncludePad(false).setLineSpacing(3f, 1f).setMaxLines(19).setEllipsize(TextUtils.TruncateAt.END)
+                .build().also { lastBody = it }
+        }
+        val bodyHeight = if (info.text.isEmpty()) 0f else min(760f, body.height.toFloat())
+        val h = (222f + bodyHeight + if (!skill.enabled) 44f else 0f) / 2f
+        val card = save()
+        translate(inward * (SkillPanel.CENTER_X + 521f), y.coerceIn(h + 22f, 1058f - h))
+        drawRect(-336f, -h, 336f, h, ink(0x090607).apply { alpha = 247 })
+        frame(336f, h, 0x735736, false)
+        translate(0f, 48f - h)
+        nameStrip(664f, 80f)
+        label("${art.label(s.actor.id, skill.id)}  ·  等级 ${info.level}", 0f, 0f, 38f, GOLD, 610f)
+        label("发动站位  ${SkillInfo.ranks(info.launch)}", 0f, 58f, 29f, BONE, 600f)
+        label("目标  ${info.range}", 0f, 99f, 29f, BONE, 600f)
+        rail(132f, 310f, IRON)
+        if (bodyHeight > 0) {
+            val saved = save()
+            translate(-body.width / 2f, 149f)
+            scale(1f, bodyHeight / body.height)
+            body.draw(this)
+            restoreToCount(saved)
+        }
+        if (!skill.enabled) label("当前不可用", 0f, 178f + bodyHeight, 30f, 0xd65b36, 610f)
+        restoreToCount(card)
+    }
+
+    /** 右侧模式仅反转扇面和箭头，头像、站位旗和血量保持正向。 */
+    fun wheel(canvas: Canvas, s: BattleSnapshot, active: SkillWheel, inward: Float) = with(canvas) {
+        val fan = active.fan
+        if (fan != null) {
+            val sectors = save()
+            scale(inward, 1f)
+            for (i in fan.units.indices) {
+                val start = fan.left(i)
+                val sweep = fan.right(i) - start
+                val hot = active.index == i
+                path.rewind()
+                val r = TargetFan.RADIUS
+                val inner = TargetFan.ENTER
+                path.arcTo(-r, -r, r, r, start, sweep, true)
+                path.arcTo(-inner, -inner, inner, inner, start + sweep, -sweep, false)
+                path.close()
+                val fill = ink(0x0a0707)
+                if (hot) fill.shader = if (s.friendly) allyFill else enemyFill
+                fill.alpha = if (hot) 249 else 224
+                drawPath(path, fill)
+                fill.shader = null
+                drawPath(path, ink(INK, 10f))
+                drawPath(path, ink(if (hot) BRASS else 0x554332, if (hot) 5f else 3f))
+                drawArc(-r + 9f, -r + 9f, r - 9f, r - 9f, start, sweep, false, ink(if (hot) GOLD else IRON, 3f))
+                val mark = save()
+                rotate(fan.angle(i))
+                translate(158f, 0f)
+                if (!hot) scale(.7f, .7f)
+                val arrow = art.ornament(RaidOrnament.FOLD)
+                if (arrow != null) {
+                    scale(-1f, 1f)
+                    image(arrow, 38f, 60f, if (hot) null else muted)
+                } else shape(if (hot) GOLD else BRASS) {
+                    moveTo(-16f, -19f); lineTo(20f, 0f); lineTo(-16f, 19f); lineTo(-5f, 0f)
+                }
+                restoreToCount(mark)
+            }
+            restoreToCount(sectors)
+            for ((i, unit) in fan.units.withIndex()) {
+                val cell = save()
+                translate(inward * fan.x(i), fan.y(i))
+                val hot = active.index == i
+                val r = if (hot) 55f else 49f
+                drawRect(-r, -r, r, r, ink(if (s.friendly) 0x0a1415 else 0x130a09))
+                val portrait = if (s.friendly) art.hero(unit.id) else art.monster(unit.id, unit.corpse)
+                if (portrait != null) image(portrait, 2 * r, 2 * r, if (hot) null else muted)
+                else label(unit.rankLabel, 0f, 0f, 39f, BONE, 94f)
+                frame(r, r, if (hot) GOLD else if (s.friendly) 0x376467 else 0x882e1f, hot)
+                pennant(9f - r, 17f - r, unit.rankLabel, s.friendly, true)
+                translate(0f, r)
+                scale(.84f, .84f)
+                health(unit, 0f)
+                restoreToCount(cell)
+            }
+        }
+        val target = active.target
+        drawCircle(0f, 0f, TargetFan.RETURN, ink(INK).apply { alpha = 239 })
+        image(art.ornament(RaidOrnament.WHEEL), 186f, 186f)
+        drawCircle(0f, 0f, 51f, ink(INK))
+        val cancel = art.ornament(RaidOrnament.CANCEL)
+        if (cancel != null) image(cancel, 80f, 80f, if (target == null) null else muted)
+        else for (d in signs) line(-21f, -21f * d, 21f, 21f * d, if (target == null) GOLD else ASH, 8f)
+        if (fan == null && !active.pending) label("无可用目标", inward * 210f, 0f, 29f, BONE, 180f)
     }
 
     private fun rgb(color: Int) = color or -0x1000000
@@ -420,12 +630,13 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
     ) {
         val saved = save()
         translate(x, y)
-        val scale = (if (small) min(1f, (half - 8f) / 100f) else 1f) * if (pressed) .93f else 1f
+        val scale = (if (small) min(1f, (half - 8f) / (if (x == 0f) 70f else 100f)) else 1f) * if (pressed) .93f else 1f
         scale(scale, scale)
         val r = when {
             small -> 39.5f
             tall -> 60f
             subtitle != null -> 43f
+            name.isEmpty() -> 47f
             else -> 53f
         }
         val w = if (tall) r * .5f else r
@@ -568,21 +779,48 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
         restoreToCount(saved)
     }
 
+    private fun Canvas.hand(enabled: Boolean) {
+        val hand = art.ornament(RaidOrnament.HAND)
+        if (hand != null) image(hand, 94f, 94f, if (enabled) null else dim)
+        else shape(if (enabled) BONE else 0x514e48) {
+            moveTo(-40f, -40f); lineTo(-10f, -40f); lineTo(22f, -11f)
+            lineTo(40f, 32f); lineTo(32f, 37f); lineTo(12f, 6f)
+            lineTo(8f, 23f); lineTo(-5f, 18f); lineTo(-13f, 33f)
+            lineTo(-24f, 24f); lineTo(-19f, 6f); lineTo(-27f, -17f)
+        }
+    }
+
     private fun Canvas.interact(enabled: Boolean, pressed: Boolean) {
         plaque(0f, INTERACT_Y, enabled, pressed) {
-            val hand = art.ornament(RaidOrnament.HAND)
-            if (hand != null) image(hand, 94f, 94f, if (enabled) null else dim)
-            else {
-                // 缺图时也保留伸手的轮廓，不用文字占位。
-                shape(if (enabled) BONE else 0x514e48) {
-                    moveTo(-40f, -40f); lineTo(-10f, -40f); lineTo(22f, -11f)
-                    lineTo(40f, 32f); lineTo(32f, 37f); lineTo(12f, 6f)
-                    lineTo(8f, 23f); lineTo(-5f, 18f); lineTo(-13f, 33f)
-                    lineTo(-24f, 24f); lineTo(-19f, 6f); lineTo(-27f, -17f)
-                }
-            }
+            hand(enabled)
             if (enabled && half >= 93f) pointers(74f, BRASS)
         }
+    }
+
+    fun interactionButton(canvas: Canvas, button: InteractionButton, pressed: Boolean) = with(canvas) {
+        val saved = save()
+        translate(button.x, button.y)
+        val size = button.scale * if (pressed) .93f else 1f
+        scale(size, size)
+        val rim = if (pressed) 0xffdf88 else BRASS
+        drawCircle(0f, 0f, 65f, ink(INK))
+        drawCircle(0f, 0f, 58f, ink(if (pressed) 0x561807 else 0x17100b))
+        drawCircle(0f, 0f, 59f, ink(rim, 4.5f))
+        drawCircle(0f, 0f, 52f, ink(0x694623, 2f))
+        for (d in signs) {
+            line(51f * d, -31f, 44f * d, -28f, INK, 5f)
+            shape(INK) { moveTo(55f * d, -12f); lineTo(78f * d, 0f); lineTo(55f * d, 12f) }
+            shape(rim) { moveTo(57f * d, -6f); lineTo(70f * d, 0f); lineTo(57f * d, 6f) }
+        }
+        shape(INK) { moveTo(-28f, 48f); lineTo(0f, 82f); lineTo(28f, 48f); lineTo(0f, 55f) }
+        shape(rim) { moveTo(-18f, 55f); lineTo(0f, 75f); lineTo(18f, 55f); lineTo(0f, 62f) }
+        val door = if (button.kind == PropKind.DOOR) art.ornament(RaidOrnament.DOOR) else null
+        if (door != null) image(door, 76f, 76f, doorTint)
+        else {
+            scale(.86f, .86f)
+            hand(true)
+        }
+        restoreToCount(saved)
     }
 
     private fun Canvas.cancelAim(pressed: Boolean) {

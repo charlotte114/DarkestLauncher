@@ -58,6 +58,13 @@ static bool swap_target(const Raid *r, const Request *q, uintptr_t target) {
         i32(target, 0x1018) == (1 << (q->rank - 1)) && i32(r->hero, 0x1018) == (1 << r->index);
 }
 
+// 战后可能保留最后一击的技能。只允许同一个非移动技能下的门和奇物，不清空或重选技能。
+static bool interaction_selection(const Raid *r, const Request *q, uintptr_t chosen) {
+    if (q->selected == -1) return !chosen || u8(chosen, 0x521) == 0;
+    return (q->slot == 0 || q->slot == 1) && q->selected >= 0 && q->selected < 64 && chosen &&
+        ptr(chosen, 0) == r->base + 0x1159988 && u8(chosen, 0x521) == 0 && i32(chosen, 0x4c) == q->key;
+}
+
 // 0xd5aa48 的 W 和控制器共用此分支。仅允许当下的首个候选，不提交方向或键值。
 static bool interact(const Raid *r, const Request *q) {
     if (!q->prop || q->slot < 0 || q->slot > 2 || i32(r->display, 0x2aa0)) return false;
@@ -79,9 +86,9 @@ bool explore_action(const Raid *r, const Request *q) {
         !(((Predicate)(r->base + 0xd7f610))(r->display) & 1) ||
         i32(r->hero, 0x13a0) != q->selected || i32(r->hero, 0x11b0) != q->mode) return false;
     uintptr_t chosen = ptr(r->hero, 0x8e0);
+    if (q->action == INTERACT) return interaction_selection(r, q, chosen) && interact(r, q);
     bool moving = chosen && u8(chosen, 0x521) == 1;
     if (moving ? q->selected != q->count : q->selected != -1) return false;
-    if (q->action == INTERACT) return !moving && interact(r, q);
     uintptr_t t = teammate(r, q);
     if (q->action == HERO && !moving && t && t != r->hero) {
         // 原版回调同时同步队员和 RaidDisplay 的反序游标，下一次 Update 不会跳回。

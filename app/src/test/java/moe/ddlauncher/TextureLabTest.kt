@@ -227,6 +227,10 @@ class TextureLabTest {
         assertArrayEquals(original, file.readBytes())
     }
 
+    @Test fun battleCheckRejectsTruncatedWideImage() {
+        assertFalse(WidePatch.restoreBattleImage(ByteArray(0xa0), table.readBytes(), WideGeometry(2400, 1080)))
+    }
+
     // 仅检查本地副本的补丁合成与可逆性，不代表运行时的 MOD 兼容性。
     @Test fun wideAndTexturesCanBeRestoredIndependently() {
         val source = System.getenv("DD_TEST_NX")?.let(::File)
@@ -239,9 +243,32 @@ class TextureLabTest {
         val wide = WideGeometry(2400, 1080)
         assertTrue(apply(6, wide))
         val wideHash = AstcTexture.key(file)
+        val patch = table.readBytes()
         assertFalse(FeaturePatch.supportsBattle(tmp.root))
+        assertTrue(FeaturePatch.supportsBattle(tmp.root, wide, patch))
+        assertFalse(FeaturePatch.supportsBattle(tmp.root, WideGeometry(2670, 1200), patch))
         assertTrue(apply(9, wide))
         assertFalse(apply(9, wide, reuse = true))
+        assertTrue(FeaturePatch.apply(tmp.root))
+        val combined = file.readBytes()
+        assertTrue(FeaturePatch.supportsBattle(tmp.root, wide, patch))
+        assertArrayEquals(combined, file.readBytes())
+        // 必须先验证磁盘代码段，不能让宽屏表中的原版摘要掩盖损坏的文件头。
+        val badHeader = combined.clone().apply { this[0xa0] = this[0xa0].inc() }
+        file.writeBytes(badHeader)
+        assertFalse(FeaturePatch.supportsBattle(tmp.root, wide, patch))
+        assertArrayEquals(badHeader, file.readBytes())
+        // 即使代码段摘要自洽，已知宽屏位置上的未知指令也不能被还原步骤掩盖。
+        val changed = combined.clone()
+        changed[0xd8a06c] = changed[0xd8a06c].inc()
+        val code = MessageDigest.getInstance("SHA-256")
+        code.update(changed, 0x108, 0xe67038 - 0x108)
+        code.digest().copyInto(changed, 0xa0)
+        file.writeBytes(changed)
+        assertFalse(FeaturePatch.supportsBattle(tmp.root, wide, patch))
+        assertArrayEquals(changed, file.readBytes())
+        file.writeBytes(combined)
+        assertTrue(FeaturePatch.detach(tmp.root))
         val bytes = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
         assertEquals(9, (bytes.getInt(0x8ad14c) ushr 9) and 0xfff)
         assertEquals(0x52805a08, bytes.getInt(0xd8a06c))
