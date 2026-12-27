@@ -65,7 +65,7 @@ internal class TargetFan(val units: List<BattleUnit>, y: Float) {
 }
 
 /** 第一次向内滑动就开始选技或移动。方向可先到，目标身份只能由本次原版选择确认。 */
-internal class SkillWheel(private val source: BattleSnapshot, val action: BattleAction, private val y: Float) {
+internal class SkillWheel(private val source: BattleSnapshot, private val action: BattleAction, private val y: Float) {
     val slot = when (action) {
         is BattleAction.Skill -> action.index
         BattleAction.Move -> source.skills.size

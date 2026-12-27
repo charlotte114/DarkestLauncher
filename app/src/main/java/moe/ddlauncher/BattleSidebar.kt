@@ -188,13 +188,18 @@ internal class BattleSidebar(
     companion object {
         const val EXTRA = "moe.ddlauncher.BATTLE_LAYOUT"
         private const val KEY = "battle_sidebar"
+        private const val LEGACY_EXTRA = "moe.ddlauncher.BATTLE_SIDEBAR"
+
         fun selected(ctx: Context): BattleLayout {
             val prefs = ctx.getSharedPreferences(KEY, Context.MODE_PRIVATE)
-            return BattleLayout.resolve(prefs.getString("layout", null), prefs.getBoolean(KEY, false))
+            val legacy = if (prefs.contains(KEY)) prefs.getBoolean(KEY, false) else null
+            return BattleLayout.resolve(prefs.getString("layout", null), legacy)
         }
 
-        fun selected(intent: Intent) = BattleLayout.resolve(intent.getStringExtra(EXTRA),
-            intent.getBooleanExtra("moe.ddlauncher.BATTLE_SIDEBAR", false))
+        fun selected(intent: Intent): BattleLayout {
+            val legacy = if (intent.hasExtra(LEGACY_EXTRA)) intent.getBooleanExtra(LEGACY_EXTRA, false) else null
+            return BattleLayout.resolve(intent.getStringExtra(EXTRA), legacy)
+        }
 
         fun select(ctx: Context, value: BattleLayout) {
             ctx.getSharedPreferences(KEY, Context.MODE_PRIVATE).edit().putString("layout", value.name).apply()

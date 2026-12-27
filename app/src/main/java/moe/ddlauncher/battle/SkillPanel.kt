@@ -7,9 +7,13 @@ internal enum class BattleLayout(val label: String) {
     val inward get() = if (this == WHEEL_RIGHT) -1f else 1f
 
     companion object {
-        fun resolve(value: String?, legacyEnabled: Boolean): BattleLayout {
-            if (value == null) return if (legacyEnabled) SIDEBAR else OFF
-            return entries.firstOrNull { it.name == value } ?: OFF
+        fun resolve(value: String?, legacyEnabled: Boolean?): BattleLayout {
+            if (value != null) return entries.firstOrNull { it.name == value } ?: OFF
+            return when (legacyEnabled) {
+                true -> SIDEBAR
+                false -> OFF
+                null -> WHEEL_RIGHT
+            }
         }
     }
 }

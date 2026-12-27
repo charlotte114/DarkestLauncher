@@ -229,11 +229,10 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
             val h = SkillPanel.height(s.skills.size) / 2f
             val command = SkillPanel.commandOffset(s.skills.size)
             val move = s.selected == s.skills.size
-            button(0f, -command - 15f, art.ability(s.actor.id, "generic_move"), "移动", s.moveEnabled,
-                move, pressed == BattleAction.Move, small = true)
-            val pass = if (passReady) "松手跳过" else "长按跳过"
-            button(0f, command - 15f, art.ability(s.actor.id, "generic_pass"), pass, s.passEnabled,
-                false, pressed == BattleAction.Pass, small = true)
+            button(0f, -command, art.ability(s.actor.id, "generic_move"), "", s.moveEnabled,
+                move, pressed == BattleAction.Move)
+            button(0f, command, art.ability(s.actor.id, "generic_pass"), "", s.passEnabled,
+                false, pressed == BattleAction.Pass)
             val shade = ink(0x070506)
             if (!interacting) shade.shader = panelShade
             shade.alpha = if (interacting) 218 else 176
@@ -270,6 +269,10 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
                 image(art.ornament(RaidOrnament.SCROLL_PIP), 25f, 25f)
             }
             restoreToCount(saved)
+            if (passReady) {
+                label("松手跳过", inward * (SkillPanel.START + SkillPanel.WIDTH + 90f),
+                    SkillPanel.CENTER_Y + command, 30f, GOLD)
+            }
         }
         val handle = save()
         scale(inward, 1f)
@@ -335,10 +338,9 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
         restoreToCount(card)
     }
 
-    /** 右侧模式仅反转扇面和箭头，保留头像、站位旗和文字的阅读方向。 */
-    fun wheel(canvas: Canvas, s: BattleSnapshot, active: SkillWheel, inward: Float, y: Float) = with(canvas) {
+    /** 右侧模式仅反转扇面和箭头，头像、站位旗和血量保持正向。 */
+    fun wheel(canvas: Canvas, s: BattleSnapshot, active: SkillWheel, inward: Float) = with(canvas) {
         val fan = active.fan
-        val color = if (s.friendly) VERDIGRIS else 0xd65b36
         if (fan != null) {
             val sectors = save()
             scale(inward, 1f)
@@ -398,26 +400,7 @@ internal class BattleSidebarPainter(private val art: BattleArt) {
         val cancel = art.ornament(RaidOrnament.CANCEL)
         if (cancel != null) image(cancel, 80f, 80f, if (target == null) null else muted)
         else for (d in signs) line(-21f, -21f * d, 21f, 21f * d, if (target == null) GOLD else ASH, 8f)
-        val hint = when {
-            active.pending -> "滑向目标"
-            fan == null -> "无可用目标"
-            target == null -> "滑动选择 · 回拉取消"
-            active.action == BattleAction.Move -> "松手移动"
-            s.area -> if (s.friendly) "松手群体施放" else "松手群攻"
-            else -> "松手施放"
-        }
-        val title = s.skills.getOrNull(active.slot)?.let { art.label(s.actor.id, it.id) } ?: "移动"
-        val plate = save()
-        // 底部两行瞄准时让开原版面板的命中率、伤害预估和技能槽。
-        translate(inward * 513f, y.coerceIn(72f, 612f) - y)
-        drawRect(-148f, -50f, 148f, 50f, ink(0x050404).apply { alpha = 237 })
-        frame(148f, 50f, 0x493e30, false)
-        translate(0f, -22f)
-        nameStrip(307f, 57f)
-        val tag = if (target == null) title else "${if (s.friendly) "友方" else "敌方"} ${target.rankLabel} · $title"
-        label(tag, 0f, 0f, 28f, if (target == null) BONE else color, 266f)
-        label(hint, 0f, 43f, 29f, GOLD, 270f)
-        restoreToCount(plate)
+        if (fan == null && !active.pending) label("无可用目标", inward * 210f, 0f, 29f, BONE, 180f)
     }
 
     private fun rgb(color: Int) = color or -0x1000000

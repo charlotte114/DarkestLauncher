@@ -144,7 +144,7 @@
 
 ### 单侧技能轮盘
 
-[BattleLayout 和 SkillPanel](../app/src/main/java/moe/ddlauncher/battle/SkillPanel.kt) 将经典双侧栏、左侧轮盘和右侧轮盘分开。旧偏好开启时映射到经典双侧栏，启动器通过 `moe.ddlauncher.BATTLE_LAYOUT` 传入选择。双栏要求两侧黑边各有至少 144 个设计单位。轮盘独立于黑边定位，只有 `RaidControls` 确认可以操作的战斗回合才显示。上方为移动，下方为长按跳过，中间最多五行图标。小箭头只更新游戏进程的 `skill_panel` 收放偏好，保留原版选择和列表位置。`Window.Callback` 与 `BattleSidebarView` 共用按下热区，收起后把区域还给游戏。
+[BattleLayout 和 SkillPanel](../app/src/main/java/moe/ddlauncher/battle/SkillPanel.kt) 将经典双侧栏、左侧轮盘和右侧轮盘分开。未设置时默认右侧轮盘。已有 `layout` 优先，旧开关的开启和关闭分别保留为经典双侧栏和关闭。启动器通过 `moe.ddlauncher.BATTLE_LAYOUT` 传入选择。双栏要求两侧黑边各有至少 144 个设计单位。轮盘独立于黑边定位，只有 `RaidControls` 确认可以操作的战斗回合才显示。上方为移动，下方为长按跳过，中间最多五行图标。小箭头只更新游戏进程的 `skill_panel` 收放偏好，保留原版选择和列表位置。`Window.Callback` 与 `BattleSidebarView` 共用按下热区，收起后把区域还给游戏。
 
 按下先锁定技能或移动槽，向内滑动超过起始容差就进入 [SkillWheel](../app/src/main/java/moe/ddlauncher/battle/SkillWheel.kt)。可滚动时，起步接近竖直的手势交给列表。原地停留 350 ms 只显示说明，置灰按钮也可查看。轻点沿用选技和移动操作。滑出时若已经选中该槽，直接校验当前快照，否则经 `RaidOperation.SKILL` 或 `MOVE` 调用 `select_slot()`。拖动期间持续记住方向，轮盘展开后目标顺序固定，除相机位移外的快照改变会中止瞄准。
 

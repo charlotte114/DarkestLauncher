@@ -209,14 +209,20 @@ class SkillWheelTest {
         }
     }
 
-    @Test fun layoutChoiceMigratesTheOldSwitchAndMirrorsTheGestureOnly() {
+    @Test fun defaultIsRightOnlyWhenNoChoiceWasSaved() {
+        assertEquals(BattleLayout.WHEEL_RIGHT, BattleLayout.resolve(null, null))
         assertEquals(BattleLayout.OFF, BattleLayout.resolve(null, false))
         assertEquals(BattleLayout.SIDEBAR, BattleLayout.resolve(null, true))
-        assertEquals(BattleLayout.OFF, BattleLayout.resolve("unknown", true))
+        for (legacy in listOf(null, false, true)) {
+            assertEquals(BattleLayout.OFF, BattleLayout.resolve("unknown", legacy))
+            for (mode in BattleLayout.entries) assertEquals(mode, BattleLayout.resolve(mode.name, legacy))
+        }
+    }
+
+    @Test fun layoutChoiceMirrorsTheGestureOnly() {
         assertFalse(BattleLayout.SIDEBAR.wheel)
         for (mode in listOf(BattleLayout.WHEEL_LEFT, BattleLayout.WHEEL_RIGHT)) {
             assertTrue(mode.wheel)
-            assertEquals(mode, BattleLayout.resolve(mode.name, true))
             val sign = if (mode == BattleLayout.WHEEL_LEFT) 1f else -1f
             val fan = TargetFan(enemies, 260f)
             for (i in enemies.indices) {

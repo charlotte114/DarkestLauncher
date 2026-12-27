@@ -136,7 +136,7 @@ internal class BattleSidebarView(
         val save = canvas.save()
         canvas.translate(downX, downY)
         canvas.scale(scale, scale)
-        painter.wheel(canvas, battle, active, mode.inward, (downY - panelTop) / scale)
+        painter.wheel(canvas, battle, active, mode.inward)
         canvas.restoreToCount(save)
     }
 

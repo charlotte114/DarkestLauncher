@@ -102,6 +102,7 @@ fun GameSettingsScreen(
     var targetFps by remember(ctx) { mutableStateOf(FrameRate.selected(ctx)) }
     var wide by remember(ctx) { mutableStateOf(WideScreen.enabled(ctx)) }
     var battleLayout by remember(ctx) { mutableStateOf(BattleSidebar.selected(ctx)) }
+    var padEnabled by remember(ctx) { mutableStateOf(GamePadOverlay.isEnabled(ctx)) }
     var effects by remember(ctx) { mutableStateOf(RenderOptions.selected(ctx)) }
     val useWide = wide && unavailable == null
     val presets = remember(size) {
@@ -185,11 +186,10 @@ fun GameSettingsScreen(
                         selected = battleLayout,
                         choices = BattleLayout.entries,
                         label = { it.label },
-                        subtitle = when (battleLayout) {
-                            BattleLayout.OFF -> "关闭虚拟手柄后，可使用双侧栏或单手技能轮盘。"
-                            BattleLayout.SIDEBAR -> if (useWide) "双侧栏需要两侧黑边。全屏时建议选择技能轮盘。"
-                                else "关闭虚拟手柄后，在两侧黑边操作探索、扎营和战斗。"
-                            else -> "关闭虚拟手柄后，从技能向屏幕内滑动，松手施放，回拉取消。原地长按查看详情。"
+                        subtitle = when {
+                            padEnabled && battleLayout != BattleLayout.OFF -> "虚拟手柄已开启，副本操作已隐藏"
+                            useWide && battleLayout == BattleLayout.SIDEBAR -> "全屏下无法使用双侧栏"
+                            else -> null
                         },
                     ) {
                         BattleSidebar.select(ctx, it)
@@ -239,7 +239,10 @@ fun GameSettingsScreen(
                     SettingsDivider()
                     FontBlock(state = state, onSetFont = onSetFont)
                     SettingsDivider()
-                    GamePadSettings()
+                    GamePadSettings(padEnabled) {
+                        padEnabled = it
+                        GamePadOverlay.setEnabled(ctx, it)
+                    }
                 }
             }
             item { TextureCard(useWide) }
@@ -296,9 +299,8 @@ fun GameSettingsScreen(
  * 手柄直接画在游戏窗口里，不需要悬浮窗权限。
  */
 @Composable
-private fun GamePadSettings() {
+private fun GamePadSettings(on: Boolean, onToggle: (Boolean) -> Unit) {
     val ctx = LocalContext.current
-    var on by remember { mutableStateOf(GamePadOverlay.isEnabled(ctx)) }
     var stick by remember { mutableStateOf(GamePadOverlay.dpadOn(ctx)) }
     var face by remember { mutableStateOf(GamePadOverlay.faceOn(ctx)) }
     var shoulder by remember { mutableStateOf(GamePadOverlay.shoulderOn(ctx)) }
@@ -307,10 +309,7 @@ private fun GamePadSettings() {
     SwitchRow(
         title = "虚拟手柄",
         checked = on,
-        onCheckedChange = {
-            on = it
-            GamePadOverlay.setEnabled(ctx, it)
-        },
+        onCheckedChange = onToggle,
     )
     if (!on) return
     SettingsDivider()
