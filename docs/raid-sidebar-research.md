@@ -36,6 +36,8 @@
 
 [battle_events.c](../app/src/main/jni/battle_events.c) 的 `locate()` 用本进程映射的大小、权限、段首特征和相邻可写区定位候选；`install()` 再核对状态名表、导入符号及各回调槽。不能把一次启动的绝对地址、加载器基址或一个同名符号当成 `B`。
 
+冷启动时序：`NxActivity.onCreate` 在 `dd-prepare` 线程先跑 `Saves.placeIosProfiles` 和 `NxMods.prepareAll`（解包 PVR、合并布局等，随 MOD 数量与存储速度差异很大），结束后再 `runOnUiThread` 调 `start()` → `nxStart` 映射 NSO；而 `NxPadProvider` 在 `onActivityStarted` 就挂载侧栏，远早于 NSO 映射。`BattleSubscription` 不能因冷启动未就绪而放弃：`supported()` 的明确 `false`（磁盘引擎版本不符）不重试，读取外部存储异常会重试；`install()` 返回 `0`（尚未映射）或负数（导入/槽位尚未就绪）都按退避重试（封顶 3s、不限次数，日志 30s 限频），`onActivityStopped` 关闭订阅时撤销全部重试。`install()` 拒绝原因在 C 侧按 10s 限频写入 logcat（tag `dd-battle`，随 `live-nx.log` 采集）。Intent 缺少布局 extras（如游戏自启 `RestartActivity`）时回落到 `battle_sidebar` 保存偏好；`updateSidebar()` 在 `LayerView` 或屏幕尺寸尚未就绪时按 500ms 重试挂载，并在窗口重获焦点时重新检查订阅。
+
 ### 用原版操作排除假信号
 
 `persist.raid.json` 虽然后缀是 JSON，内容却是 `0xb101` 二进制树。测试中选技能、跳过、受伤后，磁盘文件摘要仍没变；内存里还能同时找到上一回合和本回合的序列化副本。存档适合搭建可重复的起点，不能回答「现在选中了谁」。

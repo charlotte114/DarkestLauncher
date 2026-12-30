@@ -4,9 +4,13 @@ import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.MessageQueue
 import android.os.MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import moe.ddlauncher.DdLog
 
@@ -41,16 +45,66 @@ internal class BattleSubscription(
     private var signal: ParcelFileDescriptor? = null
     private var reader: BattleReader? = null
     private var installed = false
+    private var engineLoaded = false
+    private var attachAttempt = 0
+    private var lastAttachLogAt: Long? = null
     @Volatile private var closed = false
     private var inRaid = false
-    private val refresh = Runnable { publish() }
-    private val settled = Runnable { publish(afterTransition = true) }
-    private val animationEnd = Runnable { publish(afterAnimation = true) }
+    private val retryAttach = Runnable { attach() }
+    private val fdListener: MessageQueue.OnFileDescriptorEventListener = object : MessageQueue.OnFileDescriptorEventListener {
+        private val count = ByteArray(8)
+
+        override fun onFileDescriptorEvents(file: java.io.FileDescriptor, events: Int): Int {
+            if (closed) return 0
+            try {
+                if (events and EVENT_INPUT != 0) {
+                    try {
+                        Os.read(file, count, 0, 8)
+                    } catch (e: ErrnoException) {
+                        // 非阻塞 eventfd 被并发/合并消费后可能 EAGAIN；事件本意只是“有状态变化”，补一次刷新即可。
+                        if (e.errno != OsConstants.EAGAIN) Log.w(TAG, "读取事件计数失败", e)
+                    }
+                    // 选技的完成通知在 Update 之后，给本帧的目标高亮留出时间即可。
+                    // 其余状态通知可能早于字段写入，仍合并突发事件。
+                    cancelRefresh()
+                    val version = BattleEvents.version()
+                    worker.postDelayed(refresh, if (wheel && BattleEvents.selectionSource(version) != version) 16L else 65L)
+                }
+                return EVENT_INPUT
+            } catch (e: Exception) {
+                // fd 异常只移除并稍后重挂监听，不释放整个订阅或永久退出。
+                Log.w(TAG, "副本事件监听异常，重新挂载事件监听", e)
+                runCatching { worker.looper.queue.removeOnFileDescriptorEventListener(file) }
+                worker.postDelayed(relisten, 500L)
+                return 0
+            }
+        }
+    }
+    private val relisten: Runnable = Runnable {
+        val fd = signal ?: return@Runnable
+        if (!closed) runCatching {
+            worker.looper.queue.addOnFileDescriptorEventListener(fd.fileDescriptor, EVENT_INPUT, fdListener)
+            worker.post(refresh)
+        }
+    }
+    private val refresh = Runnable { safePublish() }
+    private val settled = Runnable { safePublish(afterTransition = true) }
+    private val animationEnd = Runnable { safePublish(afterAnimation = true) }
 
     private fun cancelRefresh() {
         worker.removeCallbacks(refresh)
         worker.removeCallbacks(settled)
         worker.removeCallbacks(animationEnd)
+    }
+
+    private fun cancelAttachRetry() {
+        worker.removeCallbacks(retryAttach)
+    }
+
+    private fun safePublish(afterTransition: Boolean = false, afterAnimation: Boolean = false) {
+        // worker 是与其它副本订阅共享的单线程 Looper，单次读取/回调异常绝不能中断该线程。
+        runCatching { publish(afterTransition, afterAnimation) }
+            .onFailure { Log.w(TAG, "副本快照发布失败，等待下一次通知", it) }
     }
 
     private fun publish(afterTransition: Boolean = false, afterAnimation: Boolean = false) {
@@ -72,46 +126,71 @@ internal class BattleSubscription(
         ui.post { if (!closed && version == BattleEvents.version()) update(state) }
     }
 
-    fun start() = worker.post {
-        if (closed) return@post
-        runCatching {
-            check(supported()) { "未知的游戏引擎，保留原操作" }
-            System.loadLibrary("dd_battle")
-            subscribe(0)
-        }.onFailure { fail(it) }
+    fun start() {
+        worker.post { attach() }
     }
 
-    private fun subscribe(attempt: Int) {
-        if (closed) return
-        runCatching {
+    /** 只在 worker 线程运行。冷启动未映射、重定位未就绪或存储暂不可读都按退避重试，直到 close()。 */
+    private fun attach() {
+        if (closed || reader != null) return
+        try {
+            if (!engineLoaded) {
+                val ok = try {
+                    supported()
+                } catch (e: Exception) {
+                    // 外部存储/FUSE 在 :nx 进程刚启动时偶发不可用（getExternalFilesDir 为 null 等），稍后重读。
+                    scheduleRetry("读取引擎文件失败：${e.javaClass.simpleName}")
+                    return
+                }
+                if (!ok) {
+                    fail(IllegalStateException("未知的游戏引擎，保留原操作"))
+                    return
+                }
+                try {
+                    System.loadLibrary("dd_battle")
+                } catch (e: Throwable) {
+                    fail(e)
+                    return
+                }
+                engineLoaded = true
+            }
             val base = BattleEvents.install()
-            if (base == 0L && attempt < 8) {
-                // onStart 可能早于 NSO 映射，只在冷启动有限次等待加载器，不查询战斗状态。
-                worker.postDelayed({ subscribe(attempt + 1) }, (100L shl attempt).coerceAtMost(2000L))
+            if (closed) return
+            if (base <= 0L) {
+                // install() 返回 0 表示 NSO 尚未映射完成，负数表示槽位/导入尚未就绪或瞬时不匹配。
+                // 两者在冷启动窗口内都可能自愈；只有磁盘引擎版本不受支持（supported=false）才不重试。
+                scheduleRetry("引擎副本回调尚未就绪 (base=$base)")
                 return
             }
-            check(base > 0) { "运行时未加载或回调指纹不匹配 ($base)" }
+            attachReady(base)
+        } catch (e: Throwable) {
+            fail(e)
+        }
+    }
+
+    private fun scheduleRetry(reason: String) {
+        if (closed) return
+        val attempt = attachAttempt
+        val now = SystemClock.elapsedRealtime()
+        if (BattleAttachPolicy.shouldLogRetry(attempt, lastAttachLogAt, now)) {
+            lastAttachLogAt = now
+            DdLog.i(app, "battle", "$reason，继续等待重试（第 ${attempt + 1} 次）")
+        }
+        attachAttempt = attempt + 1
+        cancelAttachRetry()
+        worker.postDelayed(retryAttach, BattleAttachPolicy.retryDelayMs(attempt))
+    }
+
+    private fun attachReady(base: Long) {
+        runCatching {
             installed = true
             reader = BattleReader(base, wheel) { addr, bytes -> checkNotNull(BattleEvents.copy(addr, bytes)) }
             val fd = ParcelFileDescriptor.adoptFd(BattleEvents.descriptor().also { check(it >= 0) })
             signal = fd
-            val count = ByteArray(8)
-            worker.looper.queue.addOnFileDescriptorEventListener(fd.fileDescriptor, EVENT_INPUT) { file, events ->
-                if (closed) return@addOnFileDescriptorEventListener 0
-                try {
-                    check(events == EVENT_INPUT && Os.read(file, count, 0, 8) == 8)
-                    // 选技的完成通知在 Update 之后，给本帧的目标高亮留出时间即可。
-                    // 其余状态通知可能早于字段写入，仍合并突发事件。
-                    cancelRefresh()
-                    val version = BattleEvents.version()
-                    worker.postDelayed(refresh, if (wheel && BattleEvents.selectionSource(version) != version) 16L else 65L)
-                    EVENT_INPUT
-                } catch (e: Exception) {
-                    fail(e)
-                    0
-                }
-            }
-            DdLog.i(app, "battle", "已接入副本、探索交互、扎营、火把及战斗事件")
+            worker.looper.queue.addOnFileDescriptorEventListener(fd.fileDescriptor, EVENT_INPUT, fdListener)
+            cancelAttachRetry()
+            if (attachAttempt == 0) DdLog.i(app, "battle", "已接入副本、探索交互、扎营、火把及战斗事件")
+            else DdLog.i(app, "battle", "等待引擎 ${attachAttempt} 次后已接入副本、探索交互、扎营、火把及战斗事件")
             worker.post(refresh) // 也覆盖 Activity 在一个回合内重建的情况
         }.onFailure { fail(it) }
     }
@@ -158,9 +237,10 @@ internal class BattleSubscription(
     }
 
     private fun fail(e: Throwable) {
-        DdLog.e(app, "battle", e)
+        runCatching { DdLog.e(app, "battle", e) }
         ui.post { if (!closed) update(RaidState.Outside) }
-        release()
+        runCatching { release() }
+            .onFailure { Log.w(TAG, "释放副本订阅失败", it) }
     }
 
     fun close() {
@@ -170,6 +250,8 @@ internal class BattleSubscription(
 
     private fun release() {
         cancelRefresh()
+        cancelAttachRetry()
+        worker.removeCallbacks(relisten)
         signal?.let {
             worker.looper.queue.removeOnFileDescriptorEventListener(it.fileDescriptor)
             runCatching { it.close() }

@@ -189,12 +189,23 @@ class NxPadProvider : ContentProvider() {
                 ensureBackDialog(a)
             }
             override fun onActivityResumed(a: android.app.Activity) {
-                if (a.javaClass.name == Game.LAUNCH_ACTIVITY) ensureBackDialog(a)
+                if (a.javaClass.name == Game.LAUNCH_ACTIVITY) {
+                    if (gameActivity !== a) gameActivity = a
+                    updateSidebar()
+                    ensureBackDialog(a)
+                }
             }
             override fun onActivityDestroyed(a: android.app.Activity) {
                 if (backActivity === a) {
                     clearBackDialog(a)
                     exitDialogShowing = false
+                }
+                if (gameActivity === a) {
+                    gameActivity = null
+                    updateSidebar()
+                } else if (sidebar?.activity === a) {
+                    sidebar?.close()
+                    sidebar = null
                 }
             }
             override fun onActivityCreated(a: android.app.Activity, state: android.os.Bundle?) = Unit
@@ -328,24 +339,67 @@ class NxPadProvider : ContentProvider() {
     private var gameActivity: android.app.Activity? = null
     private var sidebar: BattleSidebar? = null
 
-    private fun updateSidebar() {
+    private var sidebarRetryScheduled = false
+    private var sidebarAttachAttempt = 0
+    private val sidebarRetry = Runnable {
+        sidebarRetryScheduled = false
+        updateSidebar(sidebarAttachAttempt + 1)
+    }
+
+    private fun cancelSidebarRetry() {
+        mainHandler.removeCallbacks(sidebarRetry)
+        sidebarRetryScheduled = false
+    }
+
+    private fun updateSidebar(attempt: Int = 0) {
         val activity = gameActivity?.takeUnless { attachRequested }
-        val options = activity?.let { BattleSidebar.selected(it.intent) }
-        if (sidebar?.activity === activity && sidebar?.options == options) return
+        val options = activity?.let { BattleSidebar.selected(it, it.intent) }
+        if (sidebar?.activity === activity && sidebar?.options == options) {
+            cancelSidebarRetry()
+            return
+        }
+        if (activity == null || options == null || !options.enabled || activity.isFinishing || activity.isDestroyed) {
+            cancelSidebarRetry()
+            sidebar?.close()
+            sidebar = null
+            return
+        }
+        // 已有排队中的挂载重试时不重复重置计时。
+        if (sidebar == null && sidebarRetryScheduled && attempt == 0) return
+
+        cancelSidebarRetry()
         sidebar?.close()
         sidebar = null
-        if (activity == null || options == null || !options.enabled) return
         runCatching {
-            val layer = findLayerView(activity.window.decorView) ?: return
+            val layer = findLayerView(activity.window.decorView)
+            val parent = layer?.parent
             // 和 LayerView 以相同阈值区分宽屏与取偶后的普通档位。画布宽度用启动时的物理比例。
             val w = staticInt("LAYER_W")
             val h = staticInt("LAYER_H")
-            val wide = if (h > 0 && w * 9L > h * 16L + 16) {
-                val (sw, sh) = WideScreen.landscapeSize(activity) ?: return
-                WideGeometry(sw, sh)
+            val wantWide = h > 0 && w * 9L > h * 16L + 16
+            var sizeOk = true
+            val wide = if (wantWide) {
+                val size = WideScreen.landscapeSize(activity)
+                if (size != null && WideGeometry.supports(size.first, size.second)) {
+                    WideGeometry(size.first, size.second)
+                } else {
+                    // 冷启动横竖屏切换/窗口过渡期读取到瞬时屏幕尺寸，等下一轮重试而不是抛异常放弃。
+                    sizeOk = false
+                    null
+                }
             } else null
-            sidebar = BattleSidebar(activity, layer, wide, options).also { it.attach() }
-        }.onFailure { DdLog.e(activity, "battle", it) }
+            if (layer != null && parent is ViewGroup && sizeOk) {
+                sidebar = BattleSidebar(activity, layer, wide, options).also { it.attach() }
+            }
+        }.onFailure {
+            if (attempt == 0 || attempt % 20 == 0) DdLog.e(activity, "battle", it)
+        }
+        if (sidebar == null && gameActivity === activity && !activity.isFinishing && !activity.isDestroyed) {
+            if (attempt == 0) DdLog.i(activity, "battle", "游戏视图或屏幕尺寸尚未就绪，稍后重试挂载侧栏")
+            sidebarAttachAttempt = attempt
+            sidebarRetryScheduled = true
+            mainHandler.postDelayed(sidebarRetry, 500L)
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
