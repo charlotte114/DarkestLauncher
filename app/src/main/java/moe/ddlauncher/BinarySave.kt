@@ -25,6 +25,7 @@ internal object BinarySave {
     const val MAGIC = 0xB101
     private const val APPLIED = "applied_ugcs_1_0"
     private const val LOCAL_SOURCE = "mod_local_source"
+    private const val DLC_SOURCE = "dlc"
 
     sealed class Outcome {
         /** 结构不认识，没动 */
@@ -41,7 +42,45 @@ internal object BinarySave {
      * 用 [desired] 完全替换 `applied_ugcs_1_0` 的启用列表。
      * [desired] 的顺序就是启动器里的最终顺序。
      */
-    fun setApplied(bytes: ByteArray, desired: List<Want>, notes: MutableList<String>): Outcome {
+    fun setApplied(
+        bytes: ByteArray, desired: List<Want>, notes: MutableList<String>,
+        missingNames: Set<String> = emptySet(),
+    ): Outcome {
+        val target = LinkedHashMap<String, Entry>()
+        for (want in desired) {
+            val name = want.title?.takeIf { it.isNotBlank() }
+                ?: want.names.asSequence().firstOrNull { it.isNotBlank() }
+                ?: continue
+            if (target.putIfAbsent(name, Entry(name, LOCAL_SOURCE)) != null) {
+                notes.add("重复的 mod 名，只保留第一个：$name")
+            }
+        }
+        return mutateList(bytes, APPLIED, target.values.toList(), updatePersistent = true, notes = notes, missingNames = missingNames)
+    }
+
+    /**
+     * 用 [dlcIds] 完全替换根下的 `dlc`（启用 DLC）列表，每项写 `{name: <id>, source: "dlc"}`。
+     * 不动 `applied_ugcs_1_0` 和 `persistent_ugcs`（后者只用于玩家 MOD 历史）。
+     */
+    fun setDlc(bytes: ByteArray, dlcIds: List<String>, notes: MutableList<String>): Outcome {
+        val target = LinkedHashMap<String, Entry>()
+        for (id in dlcIds) {
+            val clean = id.trim()
+            if (clean.isNotEmpty() && !target.containsKey(clean)) {
+                target[clean] = Entry(clean, DLC_SOURCE)
+            }
+        }
+        return mutateList(bytes, "dlc", target.values.toList(), updatePersistent = false, notes = notes)
+    }
+
+    private fun mutateList(
+        bytes: ByteArray,
+        nodeKey: String,
+        requested: List<Entry>,
+        updatePersistent: Boolean,
+        notes: MutableList<String>,
+        missingNames: Set<String> = emptySet(),
+    ): Outcome {
         if (bytes.size < 0x40) return Outcome.Unsupported
         val d = Doc(bytes)
         if (d.aOff < 0x40 || d.countA <= 0 || d.countB <= 0 ||
@@ -86,54 +125,54 @@ internal object BinarySave {
             return Outcome.Unsupported
         }
 
-        val applied = root.children.firstOrNull { it.obj && it.key == APPLIED } ?: run {
-            notes.add("没有 $APPLIED（在根下）")
-            return Outcome.Unsupported
-        }
+        // 引擎在空列表时会直接省略节点（0 MOD 档实测无 applied_ugcs_1_0）。不存在时非空写入则新建。
+        val defaultSource = if (updatePersistent) LOCAL_SOURCE else DLC_SOURCE
+        val existingNode = root.children.firstOrNull { it.obj && it.key == nodeKey }
 
-        val old = applied.children.mapNotNull { entry ->
+        val old = existingNode?.children.orEmpty().mapNotNull { entry ->
             val name = entry.children.firstOrNull { it.key == "name" }?.value
                 ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val source = entry.children.firstOrNull { it.key == "source" }?.value?.trim()
-                .orEmpty().ifBlank { LOCAL_SOURCE }
+                .orEmpty().ifBlank { defaultSource }
             Entry(name, source)
         }
 
-        val target = LinkedHashMap<String, Entry>()
-        for (want in desired) {
-            val name = want.title?.takeIf { it.isNotBlank() }
-                ?: want.names.asSequence().firstOrNull { it.isNotBlank() }
-                ?: continue
-            if (target.putIfAbsent(name, Entry(name, LOCAL_SOURCE)) != null) {
-                notes.add("重复的 mod 名，只保留第一个：$name")
-            }
-        }
-        val wanted = target.values.toList()
-
-        val persistentApplied = root.children
-            .firstOrNull { it.obj && it.key == "persistent_ugcs" }
-            ?.children
-            ?.firstOrNull { it.obj && it.key == APPLIED }
+        val wanted = SlotMods.keepMissing(old, requested, missingNames) { it.name }
+        val persistentApplied = if (updatePersistent) {
+            root.children
+                .firstOrNull { it.obj && it.key == "persistent_ugcs" }
+                ?.children
+                ?.firstOrNull { it.obj && it.key == APPLIED }
+        } else null
         val persistentNames = persistentApplied?.children.orEmpty().mapNotNull { entry ->
             entry.children.firstOrNull { it.key == "name" }?.value?.takeIf { it.isNotBlank() }
         }.toHashSet()
-        val persistentAdd = persistentApplied?.let { p ->
-            wanted.filter { it.name !in persistentNames }
-        }.orEmpty()
+        val persistentAdd = if (updatePersistent) {
+            persistentApplied?.let { requested.filter { it.name !in persistentNames } }.orEmpty()
+        } else emptyList()
 
-        val appliedSame = old.size == wanted.size &&
-            applied.children.size == wanted.size &&
+        val same = existingNode != null && old.size == wanted.size &&
+            existingNode.children.size == wanted.size &&
             old.indices.all {
                 old[it].name == wanted[it].name && old[it].source == wanted[it].source
             }
-        if (appliedSame && persistentAdd.isEmpty()) {
-            notes.add("二进制存档里有 ${old.size} 个启用 mod，启用状态和顺序已经一致")
+        if ((same || (existingNode == null && wanted.isEmpty())) && persistentAdd.isEmpty()) {
+            notes.add("二进制存档 $nodeKey 已有 ${old.size} 项，内容和顺序已经一致")
             return Outcome.Unchanged
         }
 
-        applied.children.clear()
+        val targetNode = existingNode ?: Node(nodeKey, true, objectChunk(nodeKey), 0).also { created ->
+            if (updatePersistent) {
+                val idx = root.children.indexOfFirst { it.obj && (it.key == "persistent_ugcs" || it.key == "presented_dlc") }
+                if (idx >= 0) root.children.add(idx, created) else root.children.add(created)
+            } else {
+                root.children.add(created)
+            }
+            notes.add("存档原无 $nodeKey 节点（空列表时引擎省略该键），已新建")
+        }
+        targetNode.children.clear()
         for ((index, entry) in wanted.withIndex()) {
-            applied.children.add(entryNode(index.toString(), entry.name, entry.source))
+            targetNode.children.add(entryNode(index.toString(), entry.name, entry.source))
         }
 
         if (persistentApplied != null && persistentAdd.isNotEmpty()) {
@@ -153,16 +192,17 @@ internal object BinarySave {
             return Outcome.Unsupported
         }
 
-        val back = appliedOrder(out)
+        val back = listNames(out, nodeKey)
         if (back == null || back != wanted.map { it.name }) {
             notes.add("重建后自检失败：读回 ${back?.size ?: -1} 个，期望 ${wanted.size} 个")
             return Outcome.Unsupported
         }
 
-        val removed = old.count { it.name !in target }
+        val wantedNames = wanted.mapTo(HashSet()) { it.name }
+        val removed = old.count { it.name !in wantedNames }
         val added = wanted.count { w -> old.none { it.name == w.name } }
         notes.add(
-            "二进制存档启用列表 ${old.size} -> ${wanted.size} 个" +
+            "二进制存档 $nodeKey 列表 ${old.size} -> ${wanted.size} 个" +
                 if (added > 0 || removed > 0) "（新增 $added，移除 $removed）" else "",
         )
         if (persistentAdd.isNotEmpty()) {
@@ -171,17 +211,20 @@ internal object BinarySave {
         return if (out.contentEquals(bytes)) Outcome.Unchanged else Outcome.Changed(out)
     }
 
-    /** 按存档里的枚举顺序读出 `applied_ugcs_1_0` 的 mod 名，用于写回后自检 */
-    fun appliedOrder(bytes: ByteArray): List<String>? {
+    /** 按存档里的枚举顺序读出根下 [APPLIED] 的 mod 名，用于写回后自检 */
+    fun appliedOrder(bytes: ByteArray): List<String>? = listNames(bytes, APPLIED)
+
+    /** 读出根下名为 [nodeKey] 的子列表（只取根的直接子节点，不会误读 presented_dlc 里的嵌套 dlc） */
+    fun listNames(bytes: ByteArray, nodeKey: String): List<String>? {
         if (bytes.size < 0x40) return null
         val d = Doc(bytes)
         if (d.aOff < 0x40 || d.countA <= 0 || d.countB <= 0) return null
         val root = (0 until d.countA).firstOrNull { d.nodeParent(it) == -1 } ?: return null
-        val applied = (0 until d.countA).firstOrNull {
-            d.nodeParent(it) == root && d.keyAt(d.nodeName(it)) == APPLIED
+        val listNode = (0 until d.countA).firstOrNull {
+            d.nodeParent(it) == root && d.keyAt(d.nodeName(it)) == nodeKey
         } ?: return null
         return (0 until d.countA)
-            .filter { d.nodeParent(it) == applied }
+            .filter { d.nodeParent(it) == listNode }
             .sortedBy { d.nodeName(it) }
             .map { titleOf(d, d.nodeName(it), d.nodeSpan(it) + 1) ?: "?" }
     }

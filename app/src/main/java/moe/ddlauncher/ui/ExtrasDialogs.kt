@@ -14,15 +14,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -49,15 +56,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.ddlauncher.AppViewModel
 import moe.ddlauncher.DdLog
-import moe.ddlauncher.Game
 import moe.ddlauncher.LogSource
 import moe.ddlauncher.ModsBackup
 import moe.ddlauncher.SaveRepo
+import moe.ddlauncher.SlotSaveRepo
 
-/**
- * 存档备份面板。存档在 Android/data/<包名> 下，第三方文件管理器碰不到，
- * 所以备份/还原只能由 App 自己做（思路来自 Sts2MobileLauncher 的存档快照）。
- */
+/** [slot] 为从 0 开始的槽位编号，null 表示整库。 */
 @Composable
 fun SaveDialog(
     snapshots: List<SaveRepo.Snapshot>,
@@ -71,231 +75,216 @@ fun SaveDialog(
     onExportDefault: (String) -> Unit,
     exportNote: String?,
     onDismiss: () -> Unit,
+    slot: Int? = null,
+    hasSave: Boolean = true,
 ) {
-    var pendingRestore by remember { mutableStateOf<SaveRepo.Snapshot?>(null) }
-    var pendingWipe by remember { mutableStateOf(false) }
+    val emptySlot = slot != null && !hasSave
+    val scope = if (slot == null) "整库" else "存档 ${slot + 1}"
+    val directory = if (slot == null) SaveRepo.snapDir() else SlotSaveRepo.snapDir(slot)
+    var pending by remember(slot, snapshots, hasSave) { mutableStateOf<SaveAction?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("存档备份", fontWeight = FontWeight.SemiBold) },
+        title = { Text("$scope · 备份与还原", style = MaterialTheme.typography.titleLarge) },
         text = {
-            Column {
-                Text(
-                    "备份目录：${SaveRepo.snapDir().absolutePath.replace("/storage/emulated/0", "内部存储")}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Button(
-                        onClick = onBackup,
-                        enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        if (busy) {
-                            CircularProgressIndicator(Modifier.height(16.dp), strokeWidth = 2.dp)
-                        } else {
-                            Text("立即备份", style = MaterialTheme.typography.labelMedium)
+            val listState = rememberLazyListState()
+            LaunchedEffect(exportNote) {
+                if (!exportNote.isNullOrBlank()) listState.scrollToItem(0)
+            }
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                state = listState,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onBackup,
+                            enabled = !busy && !emptySlot,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                        ) {
+                            if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            else Text("立即备份")
                         }
-                    }
-                    OutlinedButton(
-                        onClick = onImportSave,
-                        enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("导入 zip", style = MaterialTheme.typography.labelMedium)
+                        OutlinedButton(
+                            onClick = {
+                                if (slot != null) onImportSave() else pending = SaveAction.Import
+                            },
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                        ) { Text("导入 ZIP") }
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        onClick = { snapshots.firstOrNull()?.let { onExportDefault(it.id) } },
-                        enabled = !busy && snapshots.isNotEmpty(),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f),
-                    ) { Text("导出最新", style = MaterialTheme.typography.labelSmall) }
-                    OutlinedButton(
-                        onClick = { snapshots.firstOrNull()?.let { onExport(it.id) } },
-                        enabled = !busy && snapshots.isNotEmpty(),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f),
-                    ) { Text("导出到…", style = MaterialTheme.typography.labelSmall) }
-                    OutlinedButton(
-                        onClick = { pendingWipe = true },
-                        enabled = !busy && snapshots.size >= 2,
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
+                if (emptySlot) {
+                    item {
                         Text(
-                            "清空历史",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = dangerColor(),
+                            "槽位为空，可导入 ZIP 或还原备份。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
                 if (!exportNote.isNullOrBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        exportNote,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    item {
+                        Text(
+                            exportNote,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
-                if (snapshots.isEmpty()) {
+                item {
                     Text(
-                        if (Game.saveDir().isDirectory) "还没有备份"
-                        else "还没有存档",
-                        style = MaterialTheme.typography.bodySmall,
+                        if (snapshots.isEmpty()) "暂无备份" else "备份记录 · ${snapshots.size} 份",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    Text(
+                        directory.absolutePath.removePrefix("/storage/emulated/0/"),
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                } else {
-                    val manual = snapshots.filter { it.reason == "manual" }
-                    val auto = snapshots.filter { it.reason != "manual" }
-                    LazyColumn(Modifier.heightIn(max = 300.dp)) {
-                        item(key = "section-manual") { SaveSectionHeader("手动备份", manual.size) }
-                        if (manual.isEmpty()) {
-                            item(key = "empty-manual") { SaveSectionEmpty("还没有手动备份") }
-                        } else {
-                            items(manual, key = { it.id }) { s ->
-                                SaveSnapshotRow(
-                                    s = s,
-                                    busy = busy,
-                                    onExport = onExport,
-                                    onRestore = { pendingRestore = it },
-                                    onDelete = onDelete,
-                                )
-                            }
-                        }
-                        item(key = "section-auto") { SaveSectionHeader("自动备份", auto.size) }
-                        if (auto.isEmpty()) {
-                            item(key = "empty-auto") { SaveSectionEmpty("还没有自动备份") }
-                        } else {
-                            items(auto, key = { it.id }) { s ->
-                                SaveSnapshotRow(
-                                    s = s,
-                                    busy = busy,
-                                    onExport = onExport,
-                                    onRestore = { pendingRestore = it },
-                                    onDelete = onDelete,
-                                )
-                            }
-                        }
-                    }
+                }
+                items(snapshots, key = { it.id }) { snapshot ->
+                    SaveSnapshotRow(
+                        snapshot = snapshot,
+                        busy = busy,
+                        onRestore = { pending = SaveAction.Restore(snapshot) },
+                        onExportDefault = { onExportDefault(snapshot.id) },
+                        onExport = { onExport(snapshot.id) },
+                        onDelete = { pending = SaveAction.Delete(snapshot) },
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            if (snapshots.size >= 2) {
+                TextButton(onClick = { pending = SaveAction.Wipe }, enabled = !busy) {
+                    Text("清理旧备份")
                 }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
     )
 
-    pendingRestore?.let { snap ->
-        AlertDialog(
-            onDismissRequest = { pendingRestore = null },
-            title = { Text("还原存档？") },
-            text = {
-                Text(
-                    "会用 ${snap.timeText} 的备份覆盖当前存档。",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingRestore = null
-                    onRestore(snap.id)
-                }) { Text("还原") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingRestore = null }) { Text("取消") }
-            },
-        )
-    }
-
-    if (pendingWipe) {
-        AlertDialog(
-            onDismissRequest = { pendingWipe = false },
-            title = { Text("清空备份历史？") },
-            text = {
-                Text(
-                    "会删掉 ${snapshots.size - 1} 份历史快照，只保留最新一份（${snapshots.first().timeText}）。",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingWipe = false
-                    onWipe()
-                }) { Text("删除", color = dangerColor()) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingWipe = false }) { Text("取消") }
-            },
-        )
-    }
-}
-
-@Composable
-private fun SaveSectionHeader(title: String, count: Int) {
-    Row(
-        Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(title, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-        Text(
-            "$count 份",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-@Composable
-private fun SaveSectionEmpty(text: String) {
-    Text(
-        text,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(vertical = 4.dp),
+    val action = pending ?: return
+    val target = if (slot == null) "全部存档和全局设置" else "「$scope」"
+    val overwrite = "将覆盖$target，原有数据会先自动备份。请先退出游戏。"
+    val deleting = action is SaveAction.Delete || action == SaveAction.Wipe
+    AlertDialog(
+        onDismissRequest = { pending = null },
+        title = {
+            val title = when (action) {
+                SaveAction.Import -> "导入 ZIP 到$scope？"
+                is SaveAction.Restore -> "还原到$scope？"
+                is SaveAction.Delete -> "删除这份备份？"
+                SaveAction.Wipe -> "清理${scope}的旧备份？"
+            }
+            Text(title)
+        },
+        text = {
+            val message = when (action) {
+                SaveAction.Import -> "选择 ZIP 后，$overwrite"
+                is SaveAction.Restore -> {
+                    val source = "${action.snapshot.timeText}（${action.snapshot.reasonText}）"
+                    if (emptySlot) "将把 $source 还原到空槽位。请先退出游戏。"
+                    else "还原 $source 时，$overwrite"
+                }
+                is SaveAction.Delete -> "将删除 ${action.snapshot.timeText}（${action.snapshot.reasonText}），无法撤销。"
+                SaveAction.Wipe -> "启动器生成的备份只保留最新一份。当前存档和其他 ZIP 不受影响。"
+            }
+            Text(message)
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy,
+                onClick = {
+                    pending = null
+                    when (action) {
+                        SaveAction.Import -> onImportSave()
+                        is SaveAction.Restore -> onRestore(action.snapshot.id)
+                        is SaveAction.Delete -> onDelete(action.snapshot.id)
+                        SaveAction.Wipe -> onWipe()
+                    }
+                },
+            ) {
+                if (deleting) Text("删除", color = dangerColor())
+                else Text(if (action == SaveAction.Import) "选择 ZIP" else "还原")
+            }
+        },
+        dismissButton = { TextButton(onClick = { pending = null }) { Text("取消") } },
     )
+}
+
+private sealed interface SaveAction {
+    object Import : SaveAction
+    class Restore(val snapshot: SaveRepo.Snapshot) : SaveAction
+    class Delete(val snapshot: SaveRepo.Snapshot) : SaveAction
+    object Wipe : SaveAction
 }
 
 @Composable
 private fun SaveSnapshotRow(
-    s: SaveRepo.Snapshot,
+    snapshot: SaveRepo.Snapshot,
     busy: Boolean,
-    onExport: (String) -> Unit,
-    onRestore: (SaveRepo.Snapshot) -> Unit,
-    onDelete: (String) -> Unit,
+    onRestore: () -> Unit,
+    onExportDefault: () -> Unit,
+    onExport: () -> Unit,
+    onDelete: () -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    var menuOpen by remember(snapshot.id, busy) { mutableStateOf(false) }
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Column(Modifier.weight(1f)) {
-                Text(s.timeText, style = MaterialTheme.typography.bodyMedium)
+                Text(snapshot.timeText, style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "${s.reasonText} · ${SaveRepo.sizeText(s.sizeBytes)}",
+                    "${snapshot.reasonText} · ${SaveRepo.sizeText(snapshot.sizeBytes)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             TextButton(
-                onClick = { onExport(s.id) },
+                onClick = onRestore,
                 enabled = !busy,
-                contentPadding = PaddingValues(horizontal = 4.dp),
-            ) { Text("导出", style = MaterialTheme.typography.labelSmall) }
-            TextButton(
-                onClick = { onRestore(s) },
-                enabled = !busy,
-                contentPadding = PaddingValues(horizontal = 4.dp),
-            ) { Text("还原", style = MaterialTheme.typography.labelSmall) }
-            TextButton(
-                onClick = { onDelete(s.id) },
-                enabled = !busy,
-                contentPadding = PaddingValues(horizontal = 4.dp),
-            ) {
-                Text("删除", style = MaterialTheme.typography.labelSmall, color = dangerColor())
+                contentPadding = PaddingValues(horizontal = 6.dp),
+            ) { Text("还原") }
+            Box {
+                IconButton(onClick = { menuOpen = true }, enabled = !busy) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "${snapshot.timeText} 备份的更多操作")
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("导出到默认目录") },
+                        onClick = {
+                            menuOpen = false
+                            onExportDefault()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出到指定目录…") },
+                        onClick = {
+                            menuOpen = false
+                            onExport()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("删除备份", color = dangerColor()) },
+                        onClick = {
+                            menuOpen = false
+                            onDelete()
+                        },
+                    )
+                }
             }
         }
-        HorizontalDivider()
     }
 }
 

@@ -105,7 +105,7 @@ object SaveRepo {
 
     @Synchronized
     fun delete(snapshot: Snapshot) {
-        snapshot.file.delete()
+        check(snapshot.file.delete()) { "无法删除备份，请检查文件权限。" }
     }
 
     /** 只清除启动器生成的旧快照，保留最新一份和玩家放入的其它压缩包。 */

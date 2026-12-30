@@ -7,19 +7,30 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -28,12 +39,16 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import moe.ddlauncher.ui.BusyDialog
 import moe.ddlauncher.ui.DDLTheme
 import moe.ddlauncher.ui.FirstRunNoticeDialog
 import moe.ddlauncher.ui.GameSettingsScreen
 import moe.ddlauncher.ui.ModsApp
 import moe.ddlauncher.ui.SettingsScreen
+import moe.ddlauncher.ui.ModManagementScreen
+import moe.ddlauncher.ui.rememberSlotActions
 import moe.ddlauncher.ui.SteamLoginDialog
 import moe.ddlauncher.ui.UpdatePromptDialog
 import moe.ddlauncher.ui.WorkshopScreen
@@ -59,10 +74,31 @@ class MainActivity : ComponentActivity() {
                 var showFirstRunNotice by remember {
                     mutableStateOf(FirstRunNotice.shouldShow(appCtx))
                 }
-                var showWorkshop by remember { mutableStateOf(false) }
-                var showSettings by remember { mutableStateOf(false) }
-                var showGameSettings by remember { mutableStateOf(false) }
 
+                var currentScreen by rememberSaveable { mutableStateOf(Screen.Home) }
+                var openSlot by rememberSaveable { mutableStateOf(0) }
+                var slotOrigin by rememberSaveable { mutableStateOf(Screen.Home) }
+                var workshopOrigin by rememberSaveable { mutableStateOf(Screen.Home) }
+                var settingsOrigin by rememberSaveable { mutableStateOf(Screen.Home) }
+                val slotActions = rememberSlotActions(state, vm)
+                val openWorkshop = {
+                    workshopOrigin = currentScreen
+                    currentScreen = Screen.Workshop
+                }
+                val closeWorkshop = {
+                    currentScreen = workshopOrigin
+                    vm.wsLeave()
+                    vm.refresh(reuseStats = true)
+                }
+                val openSettings = {
+                    settingsOrigin = currentScreen
+                    currentScreen = Screen.Settings
+                }
+                val showSlot: (Int) -> Unit = {
+                    slotOrigin = currentScreen
+                    openSlot = it
+                    currentScreen = Screen.SlotMods
+                }
 
                 // 启动时静默查一次启动器更新：有新版本才弹窗，忽略过的版本或没网都不打扰
                 LaunchedEffect(Unit) { vm.checkLauncherUpdate(prompt = true) }
@@ -72,31 +108,20 @@ class MainActivity : ComponentActivity() {
                     ExitOverlay.start(appCtx)
                 }
 
-                LaunchedEffect(showWorkshop) {
-                    if (showWorkshop) {
-                        vm.wsInit()
-                        vm.steamInit()
+                LaunchedEffect(currentScreen) {
+                    when (currentScreen) {
+                        Screen.Workshop -> {
+                            vm.wsInit()
+                            vm.steamInit()
+                        }
+                        Screen.GameSettings -> vm.optsLoad()
+                        Screen.Settings -> vm.settingsInit()
+                        else -> Unit
                     }
                 }
 
-                LaunchedEffect(showGameSettings) {
-                    if (showGameSettings) vm.optsLoad()
-                }
-
-                LaunchedEffect(showSettings) {
-                    // 设置页只看本地状态，不触发联网搜索
-                    if (showSettings) vm.settingsInit()
-                }
-
-                val screen = when {
-                    showGameSettings -> Screen.GameSettings
-                    showSettings -> Screen.Settings
-                    showWorkshop -> Screen.Workshop
-                    else -> Screen.Home
-                }
-
                 AnimatedContent(
-                    targetState = screen,
+                    targetState = currentScreen,
                     transitionSpec = {
                         (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.985f)) togetherWith
                             fadeOut(tween(110))
@@ -105,151 +130,205 @@ class MainActivity : ComponentActivity() {
                 ) { target ->
                     when (target) {
                         Screen.GameSettings -> {
-                            BackHandler { showGameSettings = false }
-                    GameSettingsScreen(
-                        state = opts,
-                        onBack = { showGameSettings = false },
-                        onReload = { vm.optsLoad() },
-                        onSave = { vm.optsSave(it) },
-                        onSaveRaw = { vm.optsSaveRaw(it) },
-                        onRestoreLatest = { vm.optsRestoreLatest() },
-                        onDump = { vm.optsDump() },
-                        onSetIntroSkip = { vm.optsSetIntroSkip(it) },
-                        onSetFont = { vm.optsSetFont(it) },
-                    )
+                            BackHandler { currentScreen = Screen.Home }
+                            GameSettingsScreen(
+                                state = opts,
+                                onBack = { currentScreen = Screen.Home },
+                                onReload = { vm.optsLoad() },
+                                onSave = { vm.optsSave(it) },
+                                onSaveRaw = { vm.optsSaveRaw(it) },
+                                onRestoreLatest = { vm.optsRestoreLatest() },
+                                onDump = { vm.optsDump() },
+                                onSetIntroSkip = { vm.optsSetIntroSkip(it) },
+                                onSetFont = { vm.optsSetFont(it) },
+                            )
                         }
                         Screen.Settings -> {
-
-                    BackHandler { showSettings = false }
-                    SettingsScreen(
-                        state = state,
-                        ws = ws,
-                        onBack = { showSettings = false },
-                        onRemovePack = { vm.removeDataPack() },
-                        onLogin = { vm.steamShowLogin(true) },
-                        onLogout = { vm.steamLogout() },
-                        onOpenWorkshop = {
-                            showSettings = false
-                            showWorkshop = true
-                        },
-                        onSetChunks = { vm.wsSetChunkConcurrency(it) },
-                        onClearCache = { vm.clearWorkshopCache() },
-                        onDisableSuspectMods = { vm.disableSuspectMods() },
-                        onRestoreSuspectMods = { vm.restoreSuspectMods() },
-                        onCheckLauncherUpdate = { vm.checkLauncherUpdate() },
-                        onDownloadLauncherUpdate = { vm.downloadLauncherUpdate() },
-                        onClearSkippedUpdate = { vm.clearSkippedUpdateVersion() },
-                    )
+                            BackHandler { currentScreen = settingsOrigin }
+                            SettingsScreen(
+                                state = state,
+                                ws = ws,
+                                onBack = { currentScreen = settingsOrigin },
+                                onRemovePack = { vm.removeDataPack() },
+                                onLogin = { vm.steamShowLogin(true) },
+                                onLogout = { vm.steamLogout() },
+                                onOpenWorkshop = openWorkshop,
+                                onSetChunks = { vm.wsSetChunkConcurrency(it) },
+                                onClearCache = { vm.clearWorkshopCache() },
+                                onDisableSuspectMods = { vm.disableSuspectMods() },
+                                onRestoreSuspectMods = { vm.restoreSuspectMods() },
+                                onCheckLauncherUpdate = { vm.checkLauncherUpdate() },
+                                onDownloadLauncherUpdate = { vm.downloadLauncherUpdate() },
+                                onClearSkippedUpdate = { vm.clearSkippedUpdateVersion() },
+                            )
                         }
                         Screen.Workshop -> {
-
-                    // 系统返回键：详情 -> 列表 -> 主界面，而不是直接退出 App
-                    BackHandler {
-                        if (ws.item != null) {
-                            vm.wsCloseDetail()
-                        } else {
-                            showWorkshop = false
-                            vm.wsLeave()
-                        }
-                    }
-                    WorkshopScreen(
-                        state = ws,
-                        onQueryChange = vm::wsSetQuery,
-                        onOpen = { vm.wsOpen(it) },
-                        onLookup = { vm.wsLookup() },
-                        onSetSort = { vm.wsSetSort(it) },
-                        onSetTimeWindow = { vm.wsSetTimeWindow(it) },
-                        onSetTag = { vm.wsSetTag(it) },
-                        onSetCollection = { vm.wsSetCollection(it) },
-                        onLoadMore = { vm.wsLoadMore() },
-                        // 输入框和这个按钮都走同一条「提交搜索」：先落草稿，再拉第一页
-                        onOnlineSearch = { vm.wsSubmitQuery() },
-                        onSubmitQuery = { vm.wsSubmitQuery() },
-                        onClearQuery = { vm.wsClearQuery() },
-                        onResetSource = { vm.wsResetSource() },
-                        onDownload = { vm.wsDownload() },
-                        onCloseDetail = { vm.wsCloseDetail() },
-                        onShowSettings = { vm.wsShowSettings(it) },
-                        onSaveKey = { vm.wsSaveKey(it) },
-                        onShowLogin = { vm.steamShowLogin(true) },
-                        onMySubs = { vm.wsToggleSubs() },
-                        onToggleSubscribe = { id, title, on -> vm.toggleSubscribed(id, title, on) },
-                        onLogout = { vm.steamLogout() },
-                        onSetChunks = { vm.wsSetChunkConcurrency(it) },
-                        onSelfCheck = { vm.runWorkshopSelfCheck() },
-                        onCloseSelfCheck = { vm.closeSelfCheck() },
-                        onCancelDownload = { vm.wsCancelDownload() },
-                        updates = state.updates,
-                        updateBusy = state.updateBusy,
-                        updateStatus = state.updateStatus,
-                        onCheckUpdates = { vm.checkModUpdates() },
-                        onUpdateAll = { vm.updateAllMods() },
-                        onBack = {
-                            showWorkshop = false
-                            vm.wsLeave()
-                        },
-                        groups = state.groups.groups,
-                        downloadGroup = state.groups.downloadTarget,
-                        onSetDownloadGroup = { vm.setDownloadGroup(it) },
-                        onCreateGroup = { name ->
-                            val ok = vm.createGroup(name)
-                            // 在工坊里新建的组，直接设成这次的下载目标
-                            if (ok) vm.setDownloadGroup(vm.state.value.groups.groups.lastOrNull()?.id)
-                            ok
-                        },
-                        initialScrollIndex = vm.wsListIndex,
-                        initialScrollOffset = vm.wsListOffset,
-                        onSaveScroll = { index, offset ->
-                            vm.wsListIndex = index
-                            vm.wsListOffset = offset
-                        },
-                    )
+                            // 从某个存档进入工坊后，返回时仍在同一个存档。
+                            BackHandler {
+                                if (ws.item != null) {
+                                    vm.wsCloseDetail()
+                                } else closeWorkshop()
+                            }
+                            WorkshopScreen(
+                                state = ws,
+                                onQueryChange = vm::wsSetQuery,
+                                onOpen = { vm.wsOpen(it) },
+                                onLookup = { vm.wsLookup() },
+                                onSetSort = { vm.wsSetSort(it) },
+                                onSetTimeWindow = { vm.wsSetTimeWindow(it) },
+                                onSetTag = { vm.wsSetTag(it) },
+                                onSetCollection = { vm.wsSetCollection(it) },
+                                onLoadMore = { vm.wsLoadMore() },
+                                onOnlineSearch = { vm.wsSubmitQuery() },
+                                onSubmitQuery = { vm.wsSubmitQuery() },
+                                onClearQuery = { vm.wsClearQuery() },
+                                onResetSource = { vm.wsResetSource() },
+                                onDownload = { vm.wsDownload() },
+                                onCloseDetail = { vm.wsCloseDetail() },
+                                onShowSettings = { vm.wsShowSettings(it) },
+                                onSaveKey = { vm.wsSaveKey(it) },
+                                onShowLogin = { vm.steamShowLogin(true) },
+                                onMySubs = { vm.wsToggleSubs() },
+                                onToggleSubscribe = { id, title, on -> vm.toggleSubscribed(id, title, on) },
+                                onLogout = { vm.steamLogout() },
+                                onSetChunks = { vm.wsSetChunkConcurrency(it) },
+                                onSelfCheck = { vm.runWorkshopSelfCheck() },
+                                onCloseSelfCheck = { vm.closeSelfCheck() },
+                                onCancelDownload = { vm.wsCancelDownload() },
+                                updates = state.updates,
+                                updateBusy = state.updateBusy,
+                                updateStatus = state.updateStatus,
+                                onCheckUpdates = { vm.checkModUpdates() },
+                                onUpdateAll = { vm.updateAllMods() },
+                                onBack = closeWorkshop,
+                                groups = state.groups.groups,
+                                downloadGroup = state.groups.downloadTarget,
+                                onSetDownloadGroup = { vm.setDownloadGroup(it) },
+                                onCreateGroup = { name ->
+                                    val ok = vm.createGroup(name)
+                                    if (ok) vm.setDownloadGroup(vm.state.value.groups.groups.lastOrNull()?.id)
+                                    ok
+                                },
+                                initialScrollIndex = vm.wsListIndex,
+                                initialScrollOffset = vm.wsListOffset,
+                                onSaveScroll = { index, offset ->
+                                    vm.wsListIndex = index
+                                    vm.wsListOffset = offset
+                                },
+                            )
                         }
                         Screen.Home -> {
                             ModsApp(
-                        state = state,
-                        onGrant = { askForAccess() },
-                        onRefresh = { vm.refresh() },
-                        onLaunch = { vm.launch() },
-                        onDismissLaunchError = vm::dismissLaunchError,
-                        onRepair = vm::repairAndLaunch,
-                        onToggle = { mod, on -> vm.toggle(mod, on) },
-                        onRenameMod = { id, name -> vm.renameMod(id, name) },
-                        onDelete = { vm.delete(it) },
-                        onDeleteMany = { vm.deleteMany(it) },
-                        onImport = { vm.importZips(it) },
-                        onImportPack = { uri -> vm.importDataPack(uri) },
-                        onCheckPack = { vm.checkAndImportDataPack() },
-                        onOpenWorkshop = { showWorkshop = true },
-                        onOpenSettings = { showSettings = true },
-                        onUpdateMod = { vm.updateMod(it) },
-                        onToggleAllMods = { vm.setAllMods(it) },
-                        onToggleGroupMods = { name, ids -> vm.setGroupMods(name, ids) },
-                        onLoadSnapshots = { vm.loadSnapshots() },
-                        onBackupSaves = { vm.backupSaves() },
-                        onImportSave = { vm.importSave(it) },
-                        onRestoreSave = { vm.restoreSave(it) },
-                        onDeleteSave = { vm.deleteSave(it) },
-                        onWipeSnapshots = { vm.wipeSnapshots() },
-                        onExportSave = { id, uri -> vm.exportSave(id, uri) },
-                        exportNote = state.saveNote,
-                        onLoadModsSnapshots = { vm.loadModsSnapshots() },
-                        onBackupMods = { vm.backupMods() },
-                        onRestoreModsBackup = { vm.restoreModsBackup(it) },
-                        onDeleteModsBackup = { vm.deleteModsBackup(it) },
-                        onOpenGameSettings = { showGameSettings = true },
-                        onCreateGroup = { vm.createGroup(it) },
-                        onRenameGroup = { id, name -> vm.renameGroup(id, name) },
-                        onDeleteGroup = { vm.deleteGroup(it) },
-                        onMoveGroup = { from, to -> vm.moveGroup(from, to) },
-                        onMoveModsToGroup = { ids, gid -> vm.moveModsToGroup(ids, gid) },
-                        onReorderGroup = { gid, ids -> vm.reorderGroup(gid, ids) },
-                        onForceSync = { vm.forceSyncMods() },
-                        onSelectSlot = { vm.setActiveSlot(it) },
-                        onDismissSyncReport = { vm.dismissSyncReport() },
-                    )
+                                state = state,
+                                onGrant = { askForAccess() },
+                                onRefresh = { vm.refresh() },
+                                onLaunch = { vm.launch() },
+                                onOpenWorkshop = openWorkshop,
+                                onOpenSettings = openSettings,
+                                onOpenLibrary = { currentScreen = Screen.Library },
+                                slotActions = slotActions,
+                                onImportPack = { uri -> vm.importDataPack(uri) },
+                                onCheckPack = { vm.checkAndImportDataPack() },
+                                onLoadSnapshots = { vm.loadSnapshots() },
+                                onBackupSaves = { vm.backupSaves() },
+                                onImportSave = { vm.importSave(it) },
+                                onRestoreSave = { vm.restoreSave(it) },
+                                onDeleteSave = { vm.deleteSave(it) },
+                                onWipeSnapshots = { vm.wipeSnapshots() },
+                                onExportSave = { id, uri -> vm.exportSave(id, uri) },
+                                exportNote = state.saveNote,
+                                onOpenGameSettings = { currentScreen = Screen.GameSettings },
+                                onOpenSlotMods = showSlot,
+                                onLaunchSlot = vm::launchSlot,
+                            )
+                        }
+                        Screen.Library, Screen.SlotMods -> {
+                            ModManagementScreen(
+                                slotIndex = openSlot.takeIf { target == Screen.SlotMods },
+                                state = state,
+                                slotActions = slotActions,
+                                onBack = { currentScreen = if (target == Screen.Library) Screen.Home else slotOrigin },
+                                onRefresh = { vm.refresh() },
+                                onLaunchSlot = vm::launchSlot,
+                                onOpenSlot = showSlot,
+                                onOpenWorkshop = openWorkshop,
+                                onOpenSettings = openSettings,
+                                onGrant = { askForAccess() },
+                                onImportMods = { vm.importZips(it) },
+                                onSetModsEnabled = { slot, ids, enable -> vm.setModsEnabledForSlot(slot, ids, enable) },
+                                onReorderMods = { slot, before, after -> vm.reorderModsForSlot(slot, before, after) },
+                                onToggleDlc = { slot, id, on -> vm.setDlcEnabledForSlot(slot, id, on) },
+                                onSetDlc = { slot, ids -> vm.setDlcForSlot(slot, ids) },
+                                onNewSaveNameChange = { slot, v -> vm.setNewSaveName(slot, v) },
+                                onNewSaveModeChange = { slot, v -> vm.setNewSaveMode(slot, v) },
+                                onUpdateMod = { vm.updateMod(it) },
+                                onRenameMod = { id, name -> vm.renameMod(id, name) },
+                                onDeleteMod = { vm.delete(it) },
+                                onDeleteManyMods = { vm.deleteMany(it) },
+                                onMoveModsToGroup = { ids, gid -> vm.moveModsToGroup(ids, gid) },
+                                onCreateGroup = { vm.createGroup(it) },
+                                onRenameGroup = { id, name -> vm.renameGroup(id, name) },
+                                onDeleteGroup = { vm.deleteGroup(it) },
+                                onMoveGroup = { from, to -> vm.moveGroup(from, to) },
+                                onLoadModsSnapshots = vm::loadModsSnapshots,
+                                onBackupMods = vm::backupMods,
+                                onRestoreModsBackup = vm::restoreModsBackup,
+                                onDeleteModsBackup = vm::deleteModsBackup,
+                            )
                         }
                     }
+                }
+
+                // 全局弹层：放在 AnimatedContent 外面，保证在任意页面（含直达准备中、单存档 MOD 页）都能看到反馈
+                val repairPicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocument()
+                ) { uri -> if (uri != null) vm.repairAndLaunch(uri) }
+
+                state.busy?.let { message -> BusyDialog(message) }
+
+                state.packProgress?.let { progress ->
+                    AlertDialog(
+                        onDismissRequest = {},
+                        confirmButton = {},
+                        icon = { CircularProgressIndicator(Modifier.size(22.dp)) },
+                        title = { Text("正在导入数据包") },
+                        text = {
+                            Column {
+                                Text(progress)
+                                Spacer(Modifier.height(12.dp))
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                        },
+                    )
+                }
+
+                state.launchError?.let { message ->
+                    val files = state.repairTargets
+                    val canRepair = files.isNotEmpty()
+                    AlertDialog(
+                        onDismissRequest = vm::dismissLaunchError,
+                        title = { Text("无法启动游戏") },
+                        text = {
+                            Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                                Text(message)
+                                if (canRepair) {
+                                    Text("\n请选择原版 2.2.1 游戏 APK 或 ZIP。启动器会先备份已有文件，仅恢复下列文件，保留存档和 MOD。")
+                                    if (files.any { !it.isEngine }) Text("如果你修改过这些布局，修复会替换你的改动。")
+                                    files.forEach { Text("• ${it.path}", style = androidx.compose.material3.MaterialTheme.typography.bodySmall) }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            if (canRepair) {
+                                TextButton(onClick = { repairPicker.launch(arrayOf("*/*")) }) { Text("选择原包修复并启动") }
+                            } else {
+                                TextButton(onClick = vm::dismissLaunchError) { Text("知道了") }
+                            }
+                        },
+                        dismissButton = {
+                            if (canRepair) TextButton(onClick = vm::dismissLaunchError) { Text("取消") }
+                        },
+                    )
                 }
 
                 state.operationError?.let { message ->
@@ -272,7 +351,6 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (showFirstRunNotice) {
-                    // 首次安装提醒优先于更新弹窗；确认后再显示可能存在的更新提示
                     FirstRunNoticeDialog(
                         onConfirm = {
                             FirstRunNotice.markShown(appCtx)
@@ -301,8 +379,6 @@ class MainActivity : ComponentActivity() {
         DdLog.i(applicationContext, "app", "回到前台")
         vm.refresh(reuseStats = true)
         vm.checkGameCrash()
-        // 有人先在启动器排好顺序再进游戏建存档：回到启动器时存档已存在，把顺序补进去
-        vm.flushPendingSlotOrder()
     }
 
     /** 已经在运行时再 `am start ... -e dl` 也要认，否则只能杀进程重开 */
@@ -351,18 +427,16 @@ class MainActivity : ComponentActivity() {
         val skipIntro = intent?.getStringExtra("skipintro")?.trim()?.toBooleanStrictOrNull()
         val fontPct = intent?.getStringExtra("fontpct")?.trim()?.toIntOrNull()
         val launcherCheck = intent?.getStringExtra("launchercheck") != null
-        // -e devfile /sdcard/xxx ：把外部文件塞进数据包（调试引擎用）
         val devFile = intent?.getStringExtra("devfile")?.trim()?.takeIf { it.isNotEmpty() }
         val launchGame = intent?.getStringExtra("launchgame") != null
+        val directSlot = intent?.getIntExtra("directslot", -1)?.takeIf { it >= 0 }
         val dumpSave = intent?.getStringExtra("dumpsave") != null
-        // -e optset music_volume=35 ：改一个游戏设置键（值按原类型回转）
         val optSet = intent?.getStringExtra("optset")?.trim()?.takeIf { it.contains('=') }
         if (dl == null && !check && !backup && restore == null && selftest == null && !selfcheck &&
             wsq == null && !dumpOpts && optSet == null && skipIntro == null && !launchGame &&
-            !dumpSave && fontPct == null && !launcherCheck && devFile == null
+            !dumpSave && fontPct == null && !launcherCheck && devFile == null && directSlot == null
         ) return
         DdLog.i(this, "adb", "intent dl=$dl checkupdates=$check backup=$backup restore=$restore selftest=$selftest")
-        // 等 ViewModel 起来再动手，不然沙盒还没准备好
         window.decorView.postDelayed({
             when {
                 devFile != null -> devCopy(devFile)
@@ -376,6 +450,7 @@ class MainActivity : ComponentActivity() {
                 fontPct != null -> vm.optsSetFont(fontPct)
                 launcherCheck -> vm.checkLauncherUpdate()
                 launchGame -> vm.launch()
+                directSlot != null -> vm.launchSlot(directSlot)
                 dumpSave -> vm.dumpGameSave()
                 optSet != null -> vm.optsSave(
                     mapOf(optSet.substringBefore('=') to optSet.substringAfter('='))
@@ -386,7 +461,6 @@ class MainActivity : ComponentActivity() {
         }, 1200)
     }
 
-    /** 工坊缩略图也走加速通道（图片 CDN 在 Watt 的名单里），加载不出来的就还是直连 */
     private fun configureImageLoader() {
         runCatching {
             WattAccelerator.init(this)
@@ -429,4 +503,4 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Screen { Home, Workshop, Settings, GameSettings }
+private enum class Screen { Home, Library, SlotMods, Workshop, Settings, GameSettings }

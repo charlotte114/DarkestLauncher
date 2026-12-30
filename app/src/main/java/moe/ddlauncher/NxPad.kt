@@ -166,6 +166,8 @@ class NxPadProvider : ContentProvider() {
         app?.registerActivityLifecycleCallbacks(object : android.app.Application.ActivityLifecycleCallbacks {
             override fun onActivityStarted(a: android.app.Activity) {
                 if (a.javaClass.name != Game.LAUNCH_ACTIVITY) return
+                ExitToLauncher.start(ctx)
+                DirectSave.maybeStartForActivity(a)
                 if (!launchStartLogged) {
                     launchStartLogged = true
                     TextureLab.attach(a)
@@ -270,6 +272,34 @@ class NxPadProvider : ContentProvider() {
                     postMain { detachPad(); updateSidebar() }
                 }
                 "rect" -> return Bundle().apply { putIntArray("r", gameRect()) }
+                "touch" -> {
+                    // 调试入口：按游戏逻辑层归一化坐标 (0..1, 0..1) 发一次按下+抬起（复用 NxActivity.nxTouch）
+                    val fx = extras?.getFloat("x") ?: 0.5f
+                    val fy = extras?.getFloat("y") ?: 0.5f
+                    val ms = (extras?.getLong("ms") ?: 110L).coerceIn(30L, 1000L)
+                    postMain {
+                        runCatching {
+                            val lw = staticInt("LAYER_W").takeIf { it > 0 } ?: 1920
+                            val lh = staticInt("LAYER_H").takeIf { it > 0 } ?: 1080
+                            val cls = Class.forName("ru.darkest.port.NxActivity")
+                            val m = cls.getDeclaredMethod("nxTouch", Int::class.javaPrimitiveType, FloatArray::class.java)
+                                .apply { isAccessible = true }
+                            m.invoke(null, 1, floatArrayOf(lw * fx, lh * fy))
+                            mainHandler.postDelayed({
+                                runCatching { m.invoke(null, 0, FloatArray(8)) }
+                            }, ms)
+                        }
+                    }
+                }
+                "direct" -> {
+                    val slot = extras?.getInt("slot") ?: (arg?.toIntOrNull() ?: -1)
+                    val ctx = context
+                    if (ctx != null && slot in 0..15) {
+                        DirectSave.start(ctx, slot)
+                    } else {
+                        return Bundle().apply { putString("err", "bad slot or null context") }
+                    }
+                }
                 "backDialog" -> {
                     // 必须把真实结果返回给启动器服务：Activity 还没建好时返回 false，
                     // 服务才会继续重试；不能走进下面的 ok=1，把失败当成功。
@@ -637,47 +667,21 @@ class NxPadProvider : ContentProvider() {
     }
 
     /**
-     * 确认退出：**真的结束游戏进程**，不是只把界面退到后台。
+     * 确认退出：结束 `:nx` 并回到启动器（不是退回 Android 桌面，也不是只退到后台）。
      *
-     * 之前只调 `nxBack()` + `act.finish()`，那只是把 Activity 关掉，`:nx` 进程还活着。
-     * 后果就是用户看到的：下次点「启动」重新拉起同一个 Activity 时，引擎内存里
-     * 还是上一把的状态（读档、mod 列表、battle 全部沿用），看起来像「没真的退出」。
-     *
-     * 正确顺序：
-     *  1. 先让引擎自己收尾（`nxBack()` = 游戏内的退出流程）；
-     *  2. unpatch 返回键回调，避免 `finish()` 走 onBackPressed 又弹一次；
-     *  3. 存档目录、日志收尾（标记正常退出，别把这次当成崩溃）；
-     *  4. `killProcess` 干掉 `:nx`，进程没了下次启动就是全新的引擎。
+     * 细节统一走 [ExitToLauncher.exitNow]：先 `nxBack()` 引擎收尾、撤返回键回调、
+     * 标记 `markCleanExit`，把启动器提到前台后只对 `NxActivity` 调 `finish()`
+     * （不能用 `finishAndRemoveTask()`：它和启动器在同一个 task，会把启动器也抹掉），
+     * 最后延时杀掉 `:nx` 进程，保证下次进游戏是全新引擎状态。
      */
     private fun doExit(act: android.app.Activity) {
-        val ctx = act.applicationContext
-        // 1) 引擎收尾
-        runCatching {
-            val cls = Class.forName("ru.darkest.port.NxActivity")
-            val m = cls.getDeclaredMethod("nxBack")
-            m.isAccessible = true
-            m.invoke(null)
-        }.onFailure { DdLog.e(ctx, "nxpad", it) }
-
-        // 2) 把返回键回调撤掉，避免 finish 时再弹一次
-        clearBackDialog(act)
-
-        // 3) 标记正常退出，避免下次启动被当成「上次崩溃」
-        runCatching { moe.ddlauncher.CrashLog.markCleanExit(ctx) }
-            .onFailure { DdLog.e(ctx, "nxpad", it) }
-
-        // 4) 真的把 :nx 结束掉
-        val pid = android.os.Process.myPid()
-        DdLog.i(ctx, "nxpad", "exit: kill :nx pid=$pid")
-        runCatching { act.finishAndRemoveTask() }
-        // 先让 finish 的事务提交出去，再给 :nx 中已排队的日志一次限时落盘机会。
-        // 不能在主线程等 IO，也不能把退出交给随 Activity 关闭而取消的协程。
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            Thread({
-                DdLog.flush()
-                runCatching { android.os.Process.killProcess(pid) }
-            }, "nx-exit").start()
-        }, 150L)
+        ExitToLauncher.exitNow(
+            ctx = act.applicationContext,
+            act = act,
+            reason = "back_dialog",
+            doEngineBack = true,
+            beforeFinish = { clearBackDialog(act) },
+        )
     }
 
     private val nxClass: Class<*>? by lazy {

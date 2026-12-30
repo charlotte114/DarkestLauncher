@@ -161,7 +161,10 @@ static uintptr_t locate(void) {
     uintptr_t start, end, candidate = 0, found = 0;
     while (fgets(line, sizeof(line), maps)) {
         if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s", &start, &end, perm) != 3) continue;
-        if (!strcmp(perm, "r-xp") && end - start == 0xe67000 && !strchr(line, '/') &&
+        // 真机 text 映射为 r-xp（0xe67000）；部分 native bridge 环境把 text+rodata
+        // 合并映射为 r--p（0x110a000），侧栏只改可写数据段槽位，不写代码页，两者皆可。
+        int ok_perm = !strcmp(perm, "r-xp") || !strcmp(perm, "r--p");
+        if (ok_perm && (end - start == 0xe67000 || end - start == 0x110a000) && !strchr(line, '/') &&
             !memcmp((void *)start, "\x01\0\0\0\x5c\x70\xe6\0", 8)) candidate = start;
         if (candidate && start == candidate + 0x110a000 && !strcmp(perm, "rw-p") &&
             end >= candidate + 0xb1a8cdec) {

@@ -128,8 +128,15 @@ internal class BattleArt(context: Context, private val invalidate: () -> Unit) {
 
 private class BattleFiles(context: Context) {
     private val mods = runCatching {
+        // 启动前启动器已把本存档启用的 MOD 放开到磁盘（project.xml + 非隐藏目录），
+        // 所以这里扫到的 enabled 正好就是当前战役启用的集合；覆盖优先级按该存档 persist.game.json 的 applied_ugcs 排。
         val enabled = ModRepo().scan().filter { it.enabled && !it.dir.name.startsWith('.') }
-        ModGroups(context).snapshot().loadOrderOf(enabled).map { it.dir }
+        val slot = context.getSharedPreferences("launch_state", 0).getInt("last_direct_slot", 0)
+        val file = moe.ddlauncher.SaveSlots.gameFile(slot)
+        val names = if (file.isFile) moe.ddlauncher.BinarySave.appliedOrder(file.readBytes()).orEmpty() else emptyList()
+        val orderedIds = moe.ddlauncher.SlotMods.mapNamesToIds(names, enabled)
+        val rank = orderedIds.withIndex().associate { it.value to it.index }
+        enabled.sortedBy { rank[it.id] ?: Int.MAX_VALUE }.map { it.dir }
     }.getOrDefault(emptyList())
 
     // 只展开 DLC 和 features 两个已知层级，不递归搜索资源树。
