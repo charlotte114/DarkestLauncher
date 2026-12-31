@@ -152,11 +152,6 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-/**
- * 危险操作（删除 / 退出登录 / 清空）专用强调色。
- * 低饱和品红，跟初音绿拉开距离，但仍留在冷色体系里；
- * 浅色背景上用深一档，保证文字可读。
- */
+/** 删除、清空等操作使用主题的蓝色警示色，跟随浅色和深色模式。 */
 @Composable
-fun dangerColor(): Color =
-    if (isSystemInDarkTheme()) Color(0xFFFF8FA8) else Color(0xFFD9456B)
+fun dangerColor(): Color = MaterialTheme.colorScheme.error

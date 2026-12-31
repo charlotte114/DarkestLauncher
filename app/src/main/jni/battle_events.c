@@ -5,6 +5,22 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <jni.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#else
+// 供 battle_events_test.c 在 Linux 宿主机直接编译。
+#include <stdio.h>
+#include <stdarg.h>
+#define ANDROID_LOG_WARN 5
+static int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
+    (void)prio; (void)tag;
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    return r;
+}
+#endif
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -77,6 +93,16 @@ typedef struct { float x, y, z; } WorldPoint;
 static WorldPoint (*unproject)(void *, const ScreenPoint *);
 static uint32_t millis(void);
 static void (*render_light)(void *, const void *, const void *, void *);
+
+static uint32_t reject_log_ms;
+// 拒绝原因写入 logcat（随 live-nx.log 采集）。重试期间每 10s 最多一条，接入成功后清零。
+static void log_reject(const char *reason, uintptr_t a, uintptr_t b) {
+    uint32_t now = millis();
+    if (reject_log_ms != 0 && (uint32_t)(now - reject_log_ms) < 10000u) return;
+    reject_log_ms = now;
+    __android_log_print(ANDROID_LOG_WARN, "dd-battle",
+        "battle install rejected: %s (0x%" PRIxPTR ", 0x%" PRIxPTR ")", reason, a, b);
+}
 
 static void notify_event(bool selected, uint32_t source) {
     int saved = errno;
@@ -161,7 +187,10 @@ static uintptr_t locate(void) {
     uintptr_t start, end, candidate = 0, found = 0;
     while (fgets(line, sizeof(line), maps)) {
         if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s", &start, &end, perm) != 3) continue;
-        if (!strcmp(perm, "r-xp") && end - start == 0xe67000 && !strchr(line, '/') &&
+        // 真机 text 映射为 r-xp（0xe67000）；部分 native bridge 环境把 text+rodata
+        // 合并映射为 r--p（0x110a000），侧栏只改可写数据段槽位，不写代码页，两者皆可。
+        int ok_perm = !strcmp(perm, "r-xp") || !strcmp(perm, "r--p");
+        if (ok_perm && (end - start == 0xe67000 || end - start == 0x110a000) && !strchr(line, '/') &&
             !memcmp((void *)start, "\x01\0\0\0\x5c\x70\xe6\0", 8)) candidate = start;
         if (candidate && start == candidate + 0x110a000 && !strcmp(perm, "rw-p") &&
             end >= candidate + 0xb1a8cdec) {
@@ -372,26 +401,56 @@ JNIEXPORT jlong JNICALL JNI(install)(JNIEnv *env, jobject self) {
     uintptr_t b = locate();
     if (!b) return 0;
     uintptr_t target = __atomic_load_n((uintptr_t *)(b + FORMAT_SLOT), __ATOMIC_ACQUIRE);
-    if (target < 0x10000000) return 0;
+    if (target < 0x10000000) {
+        log_reject("import-slot-unready", target, 0);
+        return 0;
+    }
     Dl_info info;
-    if ((base && b != base) || !dladdr((void *)target, &info) || !info.dli_sname ||
-        strcmp(info.dli_sname, "nx_vsnprintf") || (uintptr_t)info.dli_saddr != target ||
-        *(uintptr_t *)(b + PANEL_VTABLE + 0x18) != b + 0xd00ea0 || // 32 字节按钮回调复制器
-        *(uintptr_t *)(b + UPDATE_SLOT) != b + UPDATE_CALL ||
-        *(uintptr_t *)(b + LIGHT_SLOT) != b + LIGHT_CALL ||
-        *(uintptr_t *)(b + LIGHT_VTABLE + 0x20) != b + 0xcbbe30 ||
-        *(uintptr_t *)(b + 0x11488f0 + 8 * 8) != b + 0xeda388 || // as_raid_update
-        *(uintptr_t *)(b + 0x1166ec0) != b + 0xeb2b33 || // bs_none
-        *(uintptr_t *)(b + 0x1166ec0 + 29 * 8) != b + 0xedb4b9 ||
-        *(uintptr_t *)(b + 0x1166ec0 + 30 * 8) != b + 0xe9c505) return -1;
+    memset(&info, 0, sizeof(info));
+    int has_sym = dladdr((void *)target, &info);
+    if (base && b != base) {
+        log_reject("base-changed", b, base);
+        return -1;
+    }
+    if (!has_sym || !info.dli_sname || strcmp(info.dli_sname, "nx_vsnprintf") || (uintptr_t)info.dli_saddr != target) {
+        log_reject("vsnprintf-import", target, has_sym && info.dli_saddr ? (uintptr_t)info.dli_saddr : 0);
+        return -1;
+    }
+    static const struct { uintptr_t off, expect; } tables[] = {
+        { PANEL_VTABLE + 0x18, 0xd00ea0 }, // 32 字节按钮回调复制器
+        { UPDATE_SLOT, UPDATE_CALL },
+        { LIGHT_SLOT, LIGHT_CALL },
+        { LIGHT_VTABLE + 0x20, 0xcbbe30 },
+        { 0x11488f0 + 8 * 8, 0xeda388 }, // as_raid_update
+        { 0x1166ec0, 0xeb2b33 }, // bs_none
+        { 0x1166ec0 + 29 * 8, 0xedb4b9 },
+        { 0x1166ec0 + 30 * 8, 0xe9c505 },
+    };
+    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        uintptr_t got = __atomic_load_n((uintptr_t *)(b + tables[i].off), __ATOMIC_ACQUIRE);
+        if (got != b + tables[i].expect) {
+            log_reject("table-slot", tables[i].off, got);
+            return -1;
+        }
+    }
     for (size_t i = 0; i < HOOK_COUNT; i++) {
-        if (hooks[i].call && __atomic_load_n((uintptr_t *)(b + hooks[i].slot), __ATOMIC_ACQUIRE) != b + hooks[i].call) return -1;
+        if (!hooks[i].call) continue;
+        uintptr_t got = __atomic_load_n((uintptr_t *)(b + hooks[i].slot), __ATOMIC_ACQUIRE);
+        if (got != b + hooks[i].call) {
+            log_reject("hook-slot", hooks[i].slot, got);
+            return -1;
+        }
     }
     if (!base) {
         events = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (events < 0) return -1;
+        if (events < 0) {
+            log_reject("eventfd-failed", 0, 0);
+            return -1;
+        }
         if (pipe2(transfer, O_NONBLOCK | O_CLOEXEC) != 0) {
+            log_reject("pipe-failed", 0, 0);
             close(events);
+            events = -1;
             return -1;
         }
         base = b;
@@ -408,7 +467,11 @@ JNIEXPORT jlong JNICALL JNI(install)(JNIEnv *env, jobject self) {
         torch_modified = (void *)(b + TORCH_CALL);
         set_active = (void *)(b + PROP_CALL);
     }
-    if (target != (uintptr_t)format || !install_slots(b)) return -1;
+    if (target != (uintptr_t)format || !install_slots(b)) {
+        log_reject("install-slots", target, (uintptr_t)format);
+        return -1;
+    }
+    reject_log_ms = 0;
     return (jlong)b;
 }
 

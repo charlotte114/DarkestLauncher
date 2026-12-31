@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import moe.ddlauncher.battle.BattleAction
+import moe.ddlauncher.battle.BattleAttachPolicy
 import moe.ddlauncher.battle.BattleEvents
 import moe.ddlauncher.battle.BattleLayout
 import moe.ddlauncher.battle.BattleSidebarView
@@ -64,7 +65,11 @@ internal class BattleSidebar(
                 view.hideInteraction()
             }
             original.onWindowFocusChanged(hasFocus)
-            if (hasFocus && inRaid) subscription?.sync(180L)
+            if (hasFocus) {
+                // 窗口尺寸/系统栏在启动阶段变化后若曾进入 stop()，重获焦点时重新检查并补挂订阅。
+                resize()
+                if (inRaid) subscription?.sync(180L)
+            }
         }
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -203,11 +208,15 @@ internal class BattleSidebar(
             return defaults.copy(interaction = prefs.getBoolean(INTERACTION, defaults.interaction))
         }
 
-        fun selected(intent: Intent): RaidOptions {
-            val legacy = if (intent.hasExtra(LEGACY_EXTRA)) intent.getBooleanExtra(LEGACY_EXTRA, false) else null
-            val defaults = RaidOptions(BattleLayout.resolve(intent.getStringExtra(EXTRA), legacy))
-            return defaults.copy(interaction = intent.getBooleanExtra(EXTRA_INTERACTION, defaults.interaction))
-        }
+        fun selected(ctx: Context, intent: Intent): RaidOptions = BattleAttachPolicy.resolveOptions(
+            saved = selected(ctx),
+            extraLayout = intent.getStringExtra(EXTRA),
+            hasLayoutExtra = intent.hasExtra(EXTRA),
+            legacyEnabled = if (intent.hasExtra(LEGACY_EXTRA)) intent.getBooleanExtra(LEGACY_EXTRA, false) else null,
+            hasLegacyExtra = intent.hasExtra(LEGACY_EXTRA),
+            extraInteraction = intent.getBooleanExtra(EXTRA_INTERACTION, false),
+            hasInteractionExtra = intent.hasExtra(EXTRA_INTERACTION),
+        )
 
         fun publish(ctx: Context, intent: Intent) {
             val options = selected(ctx)

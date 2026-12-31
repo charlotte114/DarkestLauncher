@@ -155,6 +155,7 @@ class NxPadProvider : ContentProvider() {
      */
     override fun onCreate(): Boolean {
         val ctx = context ?: return true
+        runCatching { WeekAutoBackup.init(ctx) }.onFailure { DdLog.e(ctx, "save", it) }
         // startActivity 返回只表示系统接收了请求。进程创建、加载运行库也会花时间，
         // 在游戏 Activity 进入 onStart 时再记一次，同一开机周期的单调时钟可跨进程比较。
         //
@@ -166,6 +167,10 @@ class NxPadProvider : ContentProvider() {
         app?.registerActivityLifecycleCallbacks(object : android.app.Application.ActivityLifecycleCallbacks {
             override fun onActivityStarted(a: android.app.Activity) {
                 if (a.javaClass.name != Game.LAUNCH_ACTIVITY) return
+                ExitToLauncher.start(ctx)
+                // 游戏内周自动备份：FileObserver 内核文件事件驱动（不轮询周数），跑在 :nx 内不怕主进程被杀。
+                runCatching { GameWeekWatcher.start(ctx) }.onFailure { DdLog.e(ctx, "save", it) }
+                DirectSave.maybeStartForActivity(a)
                 if (!launchStartLogged) {
                     launchStartLogged = true
                     TextureLab.attach(a)
@@ -187,12 +192,23 @@ class NxPadProvider : ContentProvider() {
                 ensureBackDialog(a)
             }
             override fun onActivityResumed(a: android.app.Activity) {
-                if (a.javaClass.name == Game.LAUNCH_ACTIVITY) ensureBackDialog(a)
+                if (a.javaClass.name == Game.LAUNCH_ACTIVITY) {
+                    if (gameActivity !== a) gameActivity = a
+                    updateSidebar()
+                    ensureBackDialog(a)
+                }
             }
             override fun onActivityDestroyed(a: android.app.Activity) {
                 if (backActivity === a) {
                     clearBackDialog(a)
                     exitDialogShowing = false
+                }
+                if (gameActivity === a) {
+                    gameActivity = null
+                    updateSidebar()
+                } else if (sidebar?.activity === a) {
+                    sidebar?.close()
+                    sidebar = null
                 }
             }
             override fun onActivityCreated(a: android.app.Activity, state: android.os.Bundle?) = Unit
@@ -270,6 +286,34 @@ class NxPadProvider : ContentProvider() {
                     postMain { detachPad(); updateSidebar() }
                 }
                 "rect" -> return Bundle().apply { putIntArray("r", gameRect()) }
+                "touch" -> {
+                    // 调试入口：按游戏逻辑层归一化坐标 (0..1, 0..1) 发一次按下+抬起（复用 NxActivity.nxTouch）
+                    val fx = extras?.getFloat("x") ?: 0.5f
+                    val fy = extras?.getFloat("y") ?: 0.5f
+                    val ms = (extras?.getLong("ms") ?: 110L).coerceIn(30L, 1000L)
+                    postMain {
+                        runCatching {
+                            val lw = staticInt("LAYER_W").takeIf { it > 0 } ?: 1920
+                            val lh = staticInt("LAYER_H").takeIf { it > 0 } ?: 1080
+                            val cls = Class.forName("ru.darkest.port.NxActivity")
+                            val m = cls.getDeclaredMethod("nxTouch", Int::class.javaPrimitiveType, FloatArray::class.java)
+                                .apply { isAccessible = true }
+                            m.invoke(null, 1, floatArrayOf(lw * fx, lh * fy))
+                            mainHandler.postDelayed({
+                                runCatching { m.invoke(null, 0, FloatArray(8)) }
+                            }, ms)
+                        }
+                    }
+                }
+                "direct" -> {
+                    val slot = extras?.getInt("slot") ?: (arg?.toIntOrNull() ?: -1)
+                    val ctx = context
+                    if (ctx != null && slot in 0..15) {
+                        DirectSave.start(ctx, slot)
+                    } else {
+                        return Bundle().apply { putString("err", "bad slot or null context") }
+                    }
+                }
                 "backDialog" -> {
                     // 必须把真实结果返回给启动器服务：Activity 还没建好时返回 false，
                     // 服务才会继续重试；不能走进下面的 ok=1，把失败当成功。
@@ -298,24 +342,67 @@ class NxPadProvider : ContentProvider() {
     private var gameActivity: android.app.Activity? = null
     private var sidebar: BattleSidebar? = null
 
-    private fun updateSidebar() {
+    private var sidebarRetryScheduled = false
+    private var sidebarAttachAttempt = 0
+    private val sidebarRetry = Runnable {
+        sidebarRetryScheduled = false
+        updateSidebar(sidebarAttachAttempt + 1)
+    }
+
+    private fun cancelSidebarRetry() {
+        mainHandler.removeCallbacks(sidebarRetry)
+        sidebarRetryScheduled = false
+    }
+
+    private fun updateSidebar(attempt: Int = 0) {
         val activity = gameActivity?.takeUnless { attachRequested }
-        val options = activity?.let { BattleSidebar.selected(it.intent) }
-        if (sidebar?.activity === activity && sidebar?.options == options) return
+        val options = activity?.let { BattleSidebar.selected(it, it.intent) }
+        if (sidebar?.activity === activity && sidebar?.options == options) {
+            cancelSidebarRetry()
+            return
+        }
+        if (activity == null || options == null || !options.enabled || activity.isFinishing || activity.isDestroyed) {
+            cancelSidebarRetry()
+            sidebar?.close()
+            sidebar = null
+            return
+        }
+        // 已有排队中的挂载重试时不重复重置计时。
+        if (sidebar == null && sidebarRetryScheduled && attempt == 0) return
+
+        cancelSidebarRetry()
         sidebar?.close()
         sidebar = null
-        if (activity == null || options == null || !options.enabled) return
         runCatching {
-            val layer = findLayerView(activity.window.decorView) ?: return
+            val layer = findLayerView(activity.window.decorView)
+            val parent = layer?.parent
             // 和 LayerView 以相同阈值区分宽屏与取偶后的普通档位。画布宽度用启动时的物理比例。
             val w = staticInt("LAYER_W")
             val h = staticInt("LAYER_H")
-            val wide = if (h > 0 && w * 9L > h * 16L + 16) {
-                val (sw, sh) = WideScreen.landscapeSize(activity) ?: return
-                WideGeometry(sw, sh)
+            val wantWide = h > 0 && w * 9L > h * 16L + 16
+            var sizeOk = true
+            val wide = if (wantWide) {
+                val size = WideScreen.landscapeSize(activity)
+                if (size != null && WideGeometry.supports(size.first, size.second)) {
+                    WideGeometry(size.first, size.second)
+                } else {
+                    // 冷启动横竖屏切换/窗口过渡期读取到瞬时屏幕尺寸，等下一轮重试而不是抛异常放弃。
+                    sizeOk = false
+                    null
+                }
             } else null
-            sidebar = BattleSidebar(activity, layer, wide, options).also { it.attach() }
-        }.onFailure { DdLog.e(activity, "battle", it) }
+            if (layer != null && parent is ViewGroup && sizeOk) {
+                sidebar = BattleSidebar(activity, layer, wide, options).also { it.attach() }
+            }
+        }.onFailure {
+            if (attempt == 0 || attempt % 20 == 0) DdLog.e(activity, "battle", it)
+        }
+        if (sidebar == null && gameActivity === activity && !activity.isFinishing && !activity.isDestroyed) {
+            if (attempt == 0) DdLog.i(activity, "battle", "游戏视图或屏幕尺寸尚未就绪，稍后重试挂载侧栏")
+            sidebarAttachAttempt = attempt
+            sidebarRetryScheduled = true
+            mainHandler.postDelayed(sidebarRetry, 500L)
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -637,47 +724,21 @@ class NxPadProvider : ContentProvider() {
     }
 
     /**
-     * 确认退出：**真的结束游戏进程**，不是只把界面退到后台。
+     * 确认退出：结束 `:nx` 并回到启动器（不是退回 Android 桌面，也不是只退到后台）。
      *
-     * 之前只调 `nxBack()` + `act.finish()`，那只是把 Activity 关掉，`:nx` 进程还活着。
-     * 后果就是用户看到的：下次点「启动」重新拉起同一个 Activity 时，引擎内存里
-     * 还是上一把的状态（读档、mod 列表、battle 全部沿用），看起来像「没真的退出」。
-     *
-     * 正确顺序：
-     *  1. 先让引擎自己收尾（`nxBack()` = 游戏内的退出流程）；
-     *  2. unpatch 返回键回调，避免 `finish()` 走 onBackPressed 又弹一次；
-     *  3. 存档目录、日志收尾（标记正常退出，别把这次当成崩溃）；
-     *  4. `killProcess` 干掉 `:nx`，进程没了下次启动就是全新的引擎。
+     * 细节统一走 [ExitToLauncher.exitNow]：先 `nxBack()` 引擎收尾、撤返回键回调、
+     * 标记 `markCleanExit`，把启动器提到前台后只对 `NxActivity` 调 `finish()`
+     * （不能用 `finishAndRemoveTask()`：它和启动器在同一个 task，会把启动器也抹掉），
+     * 最后延时杀掉 `:nx` 进程，保证下次进游戏是全新引擎状态。
      */
     private fun doExit(act: android.app.Activity) {
-        val ctx = act.applicationContext
-        // 1) 引擎收尾
-        runCatching {
-            val cls = Class.forName("ru.darkest.port.NxActivity")
-            val m = cls.getDeclaredMethod("nxBack")
-            m.isAccessible = true
-            m.invoke(null)
-        }.onFailure { DdLog.e(ctx, "nxpad", it) }
-
-        // 2) 把返回键回调撤掉，避免 finish 时再弹一次
-        clearBackDialog(act)
-
-        // 3) 标记正常退出，避免下次启动被当成「上次崩溃」
-        runCatching { moe.ddlauncher.CrashLog.markCleanExit(ctx) }
-            .onFailure { DdLog.e(ctx, "nxpad", it) }
-
-        // 4) 真的把 :nx 结束掉
-        val pid = android.os.Process.myPid()
-        DdLog.i(ctx, "nxpad", "exit: kill :nx pid=$pid")
-        runCatching { act.finishAndRemoveTask() }
-        // 先让 finish 的事务提交出去，再给 :nx 中已排队的日志一次限时落盘机会。
-        // 不能在主线程等 IO，也不能把退出交给随 Activity 关闭而取消的协程。
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            Thread({
-                DdLog.flush()
-                runCatching { android.os.Process.killProcess(pid) }
-            }, "nx-exit").start()
-        }, 150L)
+        ExitToLauncher.exitNow(
+            ctx = act.applicationContext,
+            act = act,
+            reason = "back_dialog",
+            doEngineBack = true,
+            beforeFinish = { clearBackDialog(act) },
+        )
     }
 
     private val nxClass: Class<*>? by lazy {

@@ -132,33 +132,116 @@ class SnapshotStoreTest {
         }
     }
 
-    @Test fun distinctSnapshotsAndRetentionOnlyAffectLauncherOwnedZips() {
+    @Test fun distinctSnapshotsAndPoolsNeverEvictManualOrExternalZips() {
         val s = store()
         val data = write(game, "first")
-        val first = s.create()
+        val first = s.create("manual")
         data.writeText("second")
-        val second = s.create()
+        val second = s.create("manual")
         assertNotEquals(first, second)
         ZipFile(first).use { zip ->
             assertEquals("first", zip.getInputStream(zip.getEntry(game)).bufferedReader().use { it.readText() })
         }
         val custom = File(backups, "my-campaign.zip").apply { writeText("private") }
-        repeat(Kind.SAVE.keep) { s.create() }
-        assertEquals(Kind.SAVE.keep + 1, s.list().size)
-        assertEquals(Kind.SAVE.keep - 1, s.wipeHistory())
+
+        // 连续打 40 次周自动备份，手动和外部 zip 数量一个不变。
+        for (w in 1..40) s.create("week-auto", w)
+        val weekFiles = s.list().filter { it.name.contains("_week-auto-") }
+        assertEquals(SaveRetention.WEEK_AUTO_KEEP, weekFiles.size)
+        assertEquals(listOf(40, 39, 38), weekFiles.map { SaveRetention.classify(it.name).week })
+        assertEquals(2, s.list().filter { it.name.endsWith("_manual.zip") }.size)
+
+        // 再打 30 次手动备份（超过旧的 20 份上限）并配合还原产生安全包，周自动与手动仍互不挤占。
+        repeat(30) { s.create("manual") }
+        assertEquals(32, s.list().filter { it.name.endsWith("_manual.zip") }.size)
+        assertEquals(3, s.list().count { it.name.contains("_week-auto-") })
         assertEquals("private", custom.readText())
         assertEquals("second", data.readText())
-        assertEquals(2, s.list().size)
     }
 
-    @Test fun corruptedNewestSnapshotDoesNotWipeOlderHistory() {
+    @Test fun safetyPoolIncludesLegacyLaunchBackupsAndConvergesStockImmediately() {
         write(game, "old")
-        val old = store().create()
-        assertTrue(old.setLastModified(1_600_000_000_000L))
-        val damaged = File(backups, "DD-save_20250101-120000_manual.zip")
-        damaged.writeText("incomplete")
-        assertThrows(Exception::class.java) { store().wipeHistory() }
-        assertTrue(old.isFile)
-        assertTrue(damaged.isFile)
+        backups.mkdirs()
+        // 模拟升级前磁盘上的存量：手动 5 份、旧启动包 8 份、还原前安全包 6 份、外部 zip 2 份。
+        val baseTime = 1_600_000_000_000L
+        val manuals = (0 until 5).map { i ->
+            val named = File(backups, "DD-save_20240101-12000${i}_manual.zip")
+            named.writeText("m$i")
+            named.setLastModified(baseTime + i)
+            named
+        }
+        val launchLegacy = (0 until 8).map { i ->
+            val named = File(backups, "DD-save_20240201-1200${"%02d".format(i)}_before-launch.zip")
+            named.writeText("l$i")
+            named.setLastModified(baseTime + 100 + i)
+            named
+        }
+        val restoreBefore = (0 until 6).map { i ->
+            val named = File(backups, "DD-save_20240301-1200${"%02d".format(i)}_before-restore.zip")
+            named.writeText("r$i")
+            named.setLastModified(baseTime + 200 + i)
+            named
+        }
+        val external = File(backups, "external-pack.zip").apply { writeText("keep") }
+
+        store().enforceRetention()
+
+        val listed = store().list()
+        assertEquals(16, listed.size)
+        // 安全池合计 14 -> 保留最新 10（6 个 before-restore + 最新 4 个 before-launch），最旧 4 个 before-launch 被裁掉。
+        for (i in 0 until 4) assertFalse(launchLegacy[i].isFile)
+        for (i in 4 until 8) assertTrue(launchLegacy[i].isFile)
+        for (f in restoreBefore) assertTrue(f.isFile)
+        for (f in manuals) assertTrue(f.isFile)
+        assertEquals("keep", external.readText())
+
+        // 安全池满 10 后再产生 3 个安全备份，总安全包仍保持 10，手动不变。
+        repeat(3) { store().create("before-delete") }
+        assertEquals(10, store().list().count { SaveRetention.classify(it.name).pool == SnapshotPool.SAFETY })
+        assertEquals(5, store().list().count { SaveRetention.classify(it.name).pool == SnapshotPool.MANUAL })
+    }
+
+    @Test fun weekAutoPackExcludesTransactionFilesAndRequiresWeek() {
+        write(game, "persist")
+        write("profile_0/persist.raid.json.tmp", "partial")
+        write("profile_0/persist.map.json.old", "old")
+        val s = store()
+        assertThrows(IllegalArgumentException::class.java) { s.create("week-auto", null) }
+        assertThrows(IllegalArgumentException::class.java) { s.create("not-a-reason", 3) }
+
+        val zipFile = s.create("week-auto", 38)
+        assertTrue(zipFile.name.endsWith("_week-auto-w38.zip"))
+        ZipFile(zipFile).use { z ->
+            val names = z.entries().asSequence().map { it.name }.toList()
+            assertEquals(listOf(game), names)
+        }
+        val snapList = s.list().map { SaveRetention.classify(it.name) }
+        assertEquals(SnapshotPool.WEEK_AUTO, snapList.single().pool)
+        assertEquals(38, snapList.single().week)
+    }
+
+    @Test fun weekAutoPackRejectsConcurrentSourceChangeAndPublishesNothing() {
+        val f = write(game, "original-size")
+        // 在 zip 写完、发布前复核时改变源文件大小（甚至同一毫秒内 mtime 没变也能被大小差异抓住）。
+        val racing = SnapshotStore(Kind.SAVE, live, backups, onBeforeVerify = {
+            f.writeText("original-size-plus-more-bytes")
+        })
+        assertThrows(IOException::class.java) { racing.create("week-auto", 38) }
+        assertTrue(racing.list().isEmpty())
+        assertFalse(backups.listFiles().orEmpty().any { it.name.endsWith(".tmp") })
+
+        // 打包期间新增了文件同样视为源目录已变化。
+        val racingNewFile = SnapshotStore(Kind.SAVE, live, backups, onBeforeVerify = {
+            write("profile_0/persist.new.json", "{}")
+        })
+        assertThrows(IOException::class.java) { racingNewFile.create("week-auto", 38) }
+        assertTrue(racingNewFile.list().isEmpty())
+    }
+
+    @Test fun modsKeepFiveRuleUnchanged() {
+        write(disabled, "mod")
+        val s = store(Kind.MODS)
+        repeat(8) { s.create() }
+        assertEquals(5, s.list().size)
     }
 }

@@ -261,6 +261,30 @@ object GameOptions {
         return err
     }
 
+    /**
+     * 让游戏默认使用官方简体中文（`schinese.loc2` 为本体自带）：
+     * 仅当 `persist.options.json` 存在、当前 `language` 仍是 `"default"`（跟随系统）且尚未初始化过时，改为 `"schinese"`。
+     * 只做一次并记 SharedPreferences 标记——之后用户在「游戏设置 → 语言」里改回英文/跟随系统不会被覆盖。
+     * 返回日志说明（已处理过或无文件时返回 null）。
+     */
+    fun ensureChineseDefault(ctx: Context): String? {
+        val prefs = ctx.getSharedPreferences("game_defaults", 0)
+        if (prefs.getBoolean("language_cn_defaulted", false)) return null
+        val f = file()
+        if (!f.isFile) return null
+        val loaded = load(ctx)
+        if (loaded.error != null) return null
+        val cur = loaded.options.firstOrNull { it.key == "language" }?.text ?: "default"
+        if (cur == "default") {
+            val err = save(ctx, mapOf("language" to "schinese"))
+            if (err != null) return "默认中文写入失败：$err"
+            prefs.edit().putBoolean("language_cn_defaulted", true).apply()
+            return "已将游戏语言默认设为官方简体中文（schinese）"
+        }
+        prefs.edit().putBoolean("language_cn_defaulted", true).apply()
+        return "游戏语言已是 $cur，保留用户当前设置"
+    }
+
     fun saveRaw(ctx: Context, text: String): String? {
         val check = runCatching {
             val o = JSONObject(text)

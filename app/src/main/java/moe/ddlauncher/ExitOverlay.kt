@@ -51,11 +51,17 @@ class ExitOverlayService : Service() {
     /** 返回键弹窗已成功安装到哪个游戏进程 pid（进程重启后要重装）。 */
     private var backInstalledPid = 0
     private var missingSince = 0L
+    private var sawGameAlive = false
 
     private val watch = object : Runnable {
         override fun run() {
             val pids = gamePids()
             if (pids.isEmpty()) {
+                // 游戏进程从存活变为退出：触发一次游戏周自动备份漏抓核对（事件驱动，不轮询周数）。
+                if (sawGameAlive) {
+                    sawGameAlive = false
+                    runCatching { WeekAutoBackup.requestCatchUpAsync(applicationContext) }
+                }
                 // 留一点时间让 logcat 把崩溃前的最后几行吐完，再停掉持续抓日志
                 if (missingSince == 0L) missingSince = System.currentTimeMillis()
                 if (System.currentTimeMillis() - missingSince > 2500L) {
@@ -67,6 +73,7 @@ class ExitOverlayService : Service() {
                 return
             }
             missingSince = 0L
+            sawGameAlive = true
             val pid = pids.first()
             // 游戏还活着时按 pid 持续抓日志，避免长会话退出后 logcat 缓冲区已经滚掉
             runCatching { CrashLog.Live.start(this@ExitOverlayService, pid) }

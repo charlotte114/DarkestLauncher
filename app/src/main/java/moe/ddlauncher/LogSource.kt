@@ -59,14 +59,22 @@ enum class LogSource(val title: String, val empty: String, val clearHint: String
             appendLine("Darkest $title · ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(Date(now))}")
             appendLine("启动器 ${AppViewModel.LAUNCHER_VERSION} · 游戏 ${state.gameVersion ?: "未知"}")
             appendLine("设备 ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-            // 玩家可能崩溃后已经切换了存档或停用了 MOD，不能把导出时的列表当成启动时的现场。
-            appendLine("== 导出时的设置 · 存档 ${state.activeSlot + 1} ==")
+            // 玩家可能崩溃后已经调整过 MOD，导出时的各存档列表不一定等于崩溃启动时的现场（现场见会话快照）。
+            appendLine("== 导出时各存档的 MOD 配置 ==")
             if (state.loading || !state.hasAccess) {
                 appendLine("MOD 列表尚未就绪或没有读取权限。")
             } else {
-                val mods = state.mods.filter { it.enabled }
-                appendLine("启用 MOD ${mods.size} 个")
-                mods.forEach { appendLine("  ${it.originalName} [${it.id}] ${it.version}") }
+                val byId = state.mods.associateBy { it.id }
+                val existing = state.saveSlots.filter { it.hasSave }
+                if (existing.isEmpty()) appendLine("当前没有已建立的存档。")
+                for (s in existing) {
+                    val enabled = state.slotMods[s.index]?.enabledIds.orEmpty()
+                    appendLine("存档 ${s.index + 1}（${s.meta.estateName.ifBlank { "-" }}）：启用 MOD ${enabled.size} 个")
+                    enabled.forEach { id ->
+                        val m = byId[id]
+                        if (m != null) appendLine("  ${m.originalName} [${m.id}] ${m.version}") else appendLine("  $id")
+                    }
+                }
             }
             appendLine("== $title ==")
         }
