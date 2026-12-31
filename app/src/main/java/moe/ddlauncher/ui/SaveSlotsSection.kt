@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
@@ -26,6 +27,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -59,18 +61,23 @@ internal val zipTypes get() = arrayOf("application/zip", "application/x-zip-comp
 
 /** 列表和详情共用文件选择器。选择文件期间固定目标，避免返回时随第一个空位变化。 */
 class SlotActions(
-    val backup: (Int) -> Unit,
+    val backup: (Int?) -> Unit, // null 表示全部存档
     val import: (Int) -> Unit,
     val clear: (Int) -> Unit,
 )
 
 @Composable
 fun rememberSlotActions(state: AppViewModel.Ui, vm: AppViewModel): SlotActions {
-    var backup by rememberSaveable { mutableStateOf<Int?>(null) }
+    var showBackups by rememberSaveable { mutableStateOf(false) }
+    var backupSlot by rememberSaveable { mutableStateOf<Int?>(null) }
     var clearing by rememberSaveable { mutableStateOf<Int?>(null) }
     var importing by rememberSaveable { mutableStateOf<Int?>(null) }
     var pendingUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var exportSlot by rememberSaveable { mutableStateOf<Int?>(null) }
     var exportId by rememberSaveable { mutableStateOf<String?>(null) }
+    val fullImportPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.importSave(uri)
+    }
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val index = importing
         if (index != null && uri != null) {
@@ -78,35 +85,38 @@ fun rememberSlotActions(state: AppViewModel.Ui, vm: AppViewModel): SlotActions {
             else vm.importSlotSave(index, uri)
         }
     }
+    fun export(slot: Int?, id: String, uri: Uri?) {
+        if (slot == null) vm.exportSave(id, uri) else vm.exportSlotSave(slot, id, uri)
+    }
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         val id = exportId
-        val index = backup
-        if (index != null && id != null && uri != null) vm.exportSlotSave(index, id, uri)
+        if (id != null && uri != null) export(exportSlot, id, uri)
         exportId = null
     }
     val actions = SlotActions(
-        backup = { backup = it },
+        backup = { backupSlot = it; showBackups = true },
         import = { importing = it; importPicker.launch(zipTypes) },
         clear = { clearing = it },
     )
-    backup?.let { index ->
-        LaunchedEffect(index) {
-            vm.clearSlotSaveNote()
-            vm.loadSlotSnapshots(index)
-        }
-        SaveDialog(
-            slot = index,
-            hasSave = state.saveSlots.any { it.index == index && it.hasSave },
-            snapshots = if (state.slotSnapsSlot == index) state.slotSnaps else emptyList(),
-            busy = state.saveBusy,
-            exportNote = state.slotSaveNote,
-            onBackup = { vm.backupSlot(index) },
-            onImportSave = { actions.import(index) },
-            onRestore = { vm.restoreSlotSave(index, it) },
-            onExportDefault = { vm.exportSlotSave(index, it, null) },
-            onExport = { exportId = it; exportPicker.launch(null) },
-            onDelete = { vm.deleteSlotSave(index, it) },
-            onDismiss = { backup = null },
+    if (showBackups && state.hasAccess) {
+        val index = backupSlot
+        LaunchedEffect(index) { vm.openSaveBackups(index) }
+        SaveBackupSheet(
+            state = state,
+            slotIndex = index,
+            onSelectSlot = { backupSlot = it },
+            onSetWeekAutoBackup = vm::setWeekAutoBackupEnabled,
+            onBackup = { if (index == null) vm.backupSaves() else vm.backupSlot(index) },
+            onImportSave = {
+                if (index == null) {
+                    fullImportPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                } else actions.import(index)
+            },
+            onRestore = { if (index == null) vm.restoreSave(it) else vm.restoreSlotSave(index, it) },
+            onDelete = { if (index == null) vm.deleteSave(it) else vm.deleteSlotSave(index, it) },
+            onExportDefault = { export(index, it, null) },
+            onExport = { exportSlot = index; exportId = it; exportPicker.launch(null) },
+            onDismiss = { showBackups = false },
         )
     }
     val target = clearing ?: importing?.takeIf { pendingUri != null }
@@ -116,8 +126,8 @@ fun rememberSlotActions(state: AppViewModel.Ui, vm: AppViewModel): SlotActions {
         val cancel = { clearing = null; pendingUri = null }
         AlertDialog(
             onDismissRequest = cancel,
-            title = { Text("$action 存档 ${target + 1}？") },
-            text = { Text("${action}前会自动备份当前存档。") },
+            title = { Text("${action}存档 ${target + 1}？") },
+            text = { Text("操作前会自动备份。") },
             confirmButton = {
                 TextButton(enabled = !state.saveBusy, onClick = {
                     if (deleting) vm.deleteGameSlot(target) else pendingUri?.let { vm.importSlotSave(target, it) }
@@ -139,7 +149,7 @@ internal fun SlotMenu(slot: SaveSlots.Slot, actions: SlotActions, enabled: Boole
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(
-                text = { Text("备份与还原") },
+                text = { Text("备份管理") },
                 onClick = { expanded = false; actions.backup(slot.index) },
             )
             DropdownMenuItem(
@@ -162,39 +172,48 @@ fun SaveSlotsSection(
     actions: SlotActions,
     onOpenSlotMods: (Int) -> Unit,
     onLaunchSlot: (Int) -> Unit,
-    onOpenFullSaveDialog: () -> Unit,
+    onDismissWeekBackupFailure: () -> Unit,
+    onOpenWeekBackupLogs: () -> Unit,
 ) {
     val existing = state.saveSlots.filter { it.hasSave }
     val free = state.saveSlots.firstFree
     val enabled = !state.saveBusy && state.busy == null
-    var backupMenu by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (free != null) {
                 FilledTonalButton(
                     onClick = { onOpenSlotMods(free.index) }, enabled = enabled,
+                    modifier = Modifier.semantics { contentDescription = "新建存档" },
                     contentPadding = PaddingValues(horizontal = 14.dp),
                 ) {
                     Icon(Icons.Filled.Add, null, Modifier.size(20.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("新建存档")
+                    Text("新建")
                 }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { actions.import(free.index) }, enabled = enabled) { Text("导入存档") }
-            } else {
-                Text("我的存档", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f).padding(start = 4.dp))
+                TextButton(
+                    onClick = { actions.import(free.index) }, enabled = enabled,
+                    modifier = Modifier.semantics { contentDescription = "导入存档" },
+                ) { Text("导入") }
             }
-            Box {
-                TextButton(onClick = { backupMenu = true }, enabled = enabled) { Text("备份与还原") }
-                DropdownMenu(expanded = backupMenu, onDismissRequest = { backupMenu = false }) {
-                    DropdownMenuItem(text = { Text("全部存档") }, onClick = { backupMenu = false; onOpenFullSaveDialog() })
-                    // 即使有多个空槽，清空前的备份也能从这里直接找回。
-                    state.saveSlots.filter { it.hasSave || it.index in 0..2 }.forEach { slot ->
-                        DropdownMenuItem(
-                            text = { Text("${slot.name} · ${if (slot.hasSave) slot.meta.estateName.ifBlank { "未命名" } else "空"}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            onClick = { backupMenu = false; actions.backup(slot.index) },
-                        )
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { actions.backup(existing.firstOrNull()?.index) }, enabled = enabled) {
+                ToolGlyphIcon(ToolGlyph.Archive, LocalContentColor.current, 18.dp)
+                Spacer(Modifier.width(6.dp))
+                Text("备份管理")
+            }
+        }
+        state.weekBackupFailure?.let { failure ->
+            Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.errorContainer) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("第 ${failure.week} 周自动备份失败", style = MaterialTheme.typography.titleSmall)
+                        Text(failure.message, style = MaterialTheme.typography.bodySmall)
                     }
+                    TextButton(onClick = onOpenWeekBackupLogs) { Text("查看日志") }
+                    IconButton(onClick = onDismissWeekBackupFailure) { Icon(Icons.Filled.Clear, "关闭备份提示") }
                 }
             }
         }

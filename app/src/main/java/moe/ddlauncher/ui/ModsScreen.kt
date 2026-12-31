@@ -77,7 +77,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -129,7 +128,6 @@ import moe.ddlauncher.ModGroup
 import moe.ddlauncher.ModGroups
 import moe.ddlauncher.ModInfo
 import moe.ddlauncher.R
-import moe.ddlauncher.WeekFailure
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -142,40 +140,17 @@ fun ModsApp(
     onOpenSettings: () -> Unit,
     onImportPack: (Uri) -> Unit,
     onCheckPack: () -> Unit,
-    onLoadSnapshots: () -> Unit,
-    onBackupSaves: () -> Unit,
-    onImportSave: (Uri) -> Unit,
-    onRestoreSave: (String) -> Unit,
-    onDeleteSave: (String) -> Unit,
-    weekBackupFailure: WeekFailure? = null,
-    onDismissWeekBackupFailure: () -> Unit = {},
-    onOpenWeekBackupLogs: () -> Unit = {},
-    onExportSave: (String, Uri?) -> Unit,
-    exportNote: String?,
+    onDismissWeekBackupFailure: () -> Unit,
+    onOpenWeekBackupLogs: () -> Unit,
     onOpenGameSettings: () -> Unit,
     onOpenSlotMods: (Int) -> Unit,
     onLaunchSlot: (Int) -> Unit,
     slotActions: SlotActions,
     onOpenLibrary: () -> Unit,
 ) {
-    var showSaves by rememberSaveable { mutableStateOf(false) }
-    var pendingExportId by rememberSaveable { mutableStateOf<String?>(null) }
-
     val packPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) onImportPack(uri) }
-
-    val savePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) onImportSave(uri) }
-
-    val exportPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri ->
-        val id = pendingExportId
-        if (id != null && uri != null) onExportSave(id, uri)
-        pendingExportId = null
-    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -214,30 +189,6 @@ fun ModsApp(
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                weekBackupFailure?.let { failure ->
-                    item(key = "week_auto_backup_failure") {
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.errorContainer,
-                        ) {
-                            Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                                Text(
-                                    "第 ${failure.week} 周自动备份失败：${failure.message}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End,
-                                ) {
-                                    TextButton(onClick = onOpenWeekBackupLogs) { Text("查看日志") }
-                                    TextButton(onClick = onDismissWeekBackupFailure) { Text("关闭") }
-                                }
-                            }
-                        }
-                    }
-                }
-
                 if (!state.hasAccess || !state.packInstalled) {
                     item {
                         SetupGuideCard(
@@ -272,37 +223,13 @@ fun ModsApp(
                             actions = slotActions,
                             onOpenSlotMods = onOpenSlotMods,
                             onLaunchSlot = onLaunchSlot,
-                            onOpenFullSaveDialog = {
-                                onLoadSnapshots()
-                                showSaves = true
-                            },
+                            onDismissWeekBackupFailure = onDismissWeekBackupFailure,
+                            onOpenWeekBackupLogs = onOpenWeekBackupLogs,
                         )
                     }
                 }
             }
         }
-    }
-
-    if (showSaves && state.hasAccess) {
-        SaveDialog(
-            snapshots = state.snapshots,
-            busy = state.saveBusy,
-            onBackup = onBackupSaves,
-            onImportSave = {
-                savePicker.launch(
-                    arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
-                )
-            },
-            onRestore = onRestoreSave,
-            onDelete = onDeleteSave,
-            onExport = { id ->
-                pendingExportId = id
-                exportPicker.launch(null)
-            },
-            onExportDefault = { id -> onExportSave(id, null) },
-            exportNote = exportNote,
-            onDismiss = { showSaves = false },
-        )
     }
 }
 

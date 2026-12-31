@@ -73,7 +73,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val saveBusy: Boolean = false,
         val weekAutoBackupEnabled: Boolean = true,
         val weekBackupFailure: WeekFailure? = null,
-        /** 导出存档的结果，显示在存档面板里 */
+        /** 整库备份操作的结果 */
         val saveNote: String? = null,
         /** 当前打开的单槽位备份面板里的快照与槽号 */
         val slotSnaps: List<SaveRepo.Snapshot> = emptyList(),
@@ -1039,7 +1039,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------- 存档快照 ----------------
 
-    fun loadSnapshots() {
+    fun openSaveBackups(slot: Int?) {
+        _state.update { it.copy(saveNote = null, slotSaveNote = null) }
+        viewModelScope.launch { refreshWeekBackupStatus() }
+        if (slot == null) loadSnapshots() else loadSlotSnapshots(slot)
+    }
+
+    private fun loadSnapshots() {
         viewModelScope.launch {
             val list = withContext(Dispatchers.IO) {
                 runCatching { SaveRepo.enforceRetention() }
@@ -1087,10 +1093,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun backupSaves() {
         if (_state.value.saveBusy) return
         viewModelScope.launch {
-            _state.update { it.copy(saveBusy = true) }
+            _state.update { it.copy(saveBusy = true, saveNote = null) }
             toggleJob?.join()
             val r = withContext(Dispatchers.IO) { runCatching { SaveRepo.create("manual") } }
-            _state.update { it.copy(saveBusy = false) }
+            _state.update { it.copy(saveBusy = false, saveNote = if (r.isSuccess) "已备份全部存档" else null) }
             r.onSuccess { s ->
                 DdLog.i(getApplication(), "save", "backup ok ${s.file.name} ${s.sizeBytes}")
                 loadSnapshots()
@@ -1107,7 +1113,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!canReplaceFiles()) return
         viewModelScope.launch {
             val ctx = getApplication<Application>()
-            _state.update { it.copy(saveBusy = true) }
+            _state.update { it.copy(saveBusy = true, saveNote = null) }
             awaitSlotEdits()
             val r = withContext(Dispatchers.IO) {
                 runCatching {
@@ -1123,7 +1129,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            _state.update { it.copy(saveBusy = false) }
+            _state.update { it.copy(saveBusy = false, saveNote = if (r.isSuccess) "已导入全部存档" else null) }
             r.onSuccess { snap ->
                 DdLog.i(ctx, "save", "import ok ${snap.file.name} ${snap.sizeBytes}")
                 loadSnapshots()
@@ -1140,7 +1146,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!canReplaceFiles()) return
         val snap = _state.value.snapshots.firstOrNull { it.id == id } ?: return
         viewModelScope.launch {
-            _state.update { it.copy(saveBusy = true) }
+            _state.update { it.copy(saveBusy = true, saveNote = null) }
             awaitSlotEdits()
             val r = withContext(Dispatchers.IO) {
                 runCatching {
@@ -1148,7 +1154,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     SaveRepo.restore(snap)
                 }
             }
-            _state.update { it.copy(saveBusy = false) }
+            _state.update { it.copy(saveBusy = false, saveNote = if (r.isSuccess) "已还原 ${snap.timeText} 的备份" else null) }
             r.onSuccess {
                 DdLog.i(getApplication(), "save", "restore ok ${snap.file.name}")
                 loadSnapshots()
@@ -1183,8 +1189,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun clearSaveNote() = _state.update { it.copy(saveNote = null) }
-
     fun deleteSave(id: String) {
         if (_state.value.saveBusy) return
         val snap = _state.value.snapshots.firstOrNull { it.id == id } ?: return
@@ -1206,9 +1210,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(loading = false) }
     }
 
-    fun clearSlotSaveNote() = _state.update { it.copy(slotSaveNote = null) }
-
-    fun loadSlotSnapshots(slot: Int) {
+    private fun loadSlotSnapshots(slot: Int) {
         _state.update { ui -> if (ui.slotSnapsSlot == slot) ui else ui.copy(slotSnapsSlot = slot, slotSnaps = emptyList()) }
         viewModelScope.launch {
             val list = withContext(Dispatchers.IO) {
@@ -2293,7 +2295,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 打开设置页时轻量同步一次（只读本地，不联网、不拉列表） */
     fun settingsInit() {
         steamInit()
-        viewModelScope.launch { refreshWeekBackupStatus() }
         _state.update { it.copy(skipUpdateVersion = skippedVersion(), cacheNote = null) }
         _ws.update {
             it.copy(

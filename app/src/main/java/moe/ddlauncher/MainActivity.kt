@@ -163,7 +163,6 @@ class MainActivity : ComponentActivity() {
                                 onCheckLauncherUpdate = { vm.checkLauncherUpdate() },
                                 onDownloadLauncherUpdate = { vm.downloadLauncherUpdate() },
                                 onClearSkippedUpdate = { vm.clearSkippedUpdateVersion() },
-                                onSetWeekAutoBackup = { vm.setWeekAutoBackupEnabled(it) },
                             )
                         }
                         Screen.Workshop -> {
@@ -233,16 +232,8 @@ class MainActivity : ComponentActivity() {
                                 slotActions = slotActions,
                                 onImportPack = { uri -> vm.importDataPack(uri) },
                                 onCheckPack = { vm.checkAndImportDataPack() },
-                                onLoadSnapshots = { vm.loadSnapshots() },
-                                onBackupSaves = { vm.backupSaves() },
-                                onImportSave = { vm.importSave(it) },
-                                onRestoreSave = { vm.restoreSave(it) },
-                                onDeleteSave = { vm.deleteSave(it) },
-                                weekBackupFailure = state.weekBackupFailure,
-                                onDismissWeekBackupFailure = { vm.dismissWeekBackupFailure() },
+                                onDismissWeekBackupFailure = vm::dismissWeekBackupFailure,
                                 onOpenWeekBackupLogs = { showWeekBackupLogs = true },
-                                onExportSave = { id, uri -> vm.exportSave(id, uri) },
-                                exportNote = state.saveNote,
                                 onOpenGameSettings = { currentScreen = Screen.GameSettings },
                                 onOpenSlotMods = showSlot,
                                 onLaunchSlot = vm::launchSlot,

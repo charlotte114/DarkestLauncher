@@ -80,7 +80,6 @@ fun SettingsScreen(
     onCheckLauncherUpdate: () -> Unit,
     onDownloadLauncherUpdate: () -> Unit,
     onClearSkippedUpdate: () -> Unit,
-    onSetWeekAutoBackup: (Boolean) -> Unit,
 ) {
     val ctx = LocalContext.current
     var logTab by remember { mutableStateOf<LogSource?>(null) }
@@ -147,18 +146,6 @@ fun SettingsScreen(
                                 colors = ButtonDefaults.textButtonColors(contentColor = dangerColor()),
                             ) { Text("删除") }
                         },
-                    )
-                }
-            }
-
-            item { SectionHeader("存档备份") }
-            item {
-                SettingsGroup {
-                    SwitchRow(
-                        title = "游戏周自动备份",
-                        checked = state.weekAutoBackupEnabled,
-                        onCheckedChange = onSetWeekAutoBackup,
-                        subtitle = "每过一个游戏内周自动备份对应槽位，保留最近 3 次；手动备份永久保留，还原/导入前自动留安全备份（保留最近 10 份）。",
                     )
                 }
             }
