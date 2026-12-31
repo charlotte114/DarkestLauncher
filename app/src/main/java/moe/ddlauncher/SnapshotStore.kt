@@ -25,17 +25,30 @@ internal class SnapshotStore(
     private val kind: Kind,
     private val live: File,
     private val backups: File,
+    /** 单元测试可注入的打包收尾钩子（在发布前指纹复核前调用）；生产为 null。 */
+    private val onBeforeVerify: (() -> Unit)? = null,
     private val rename: (File, File) -> Boolean = File::renameTo,
 ) {
     enum class Kind(val prefix: String, val label: String, val keep: Int) {
         SAVE("DD-save", "存档", 20), MODS("DD-mods", "MOD", 5)
     }
 
-    private val reasonPattern = "manual|before-restore|before-import|imported|before-launch|before-update|before-delete"
-    private val managed = Regex(kind.prefix + """_\d{8}-\d{6}(?:-\d{3}-[0-9a-f]{32})?""" +
-        (if (kind == Kind.SAVE) "_($reasonPattern)" else "") + """\.zip""")
+    private val modsManaged = Regex(kind.prefix + """_\d{8}-\d{6}(?:-\d{3}-[0-9a-f]{32})?\.zip""")
 
-    // 可正常列出玩家放入的 ZIP，但自动清理和清空历史只能删除启动器生成的文件。
+    private val storeLockFile: File by lazy {
+        val canonical = runCatching { backups.canonicalPath }.getOrDefault(backups.absolutePath)
+        CrossProcessLock.lockFileFor("snapshot-store:$canonical", backups.parentFile ?: backups)
+    }
+
+    /** 进程内可重入 + 跨进程互斥（文件锁放内部存储，主进程与 :nx 共用）。 */
+    fun <T> withLock(block: () -> T): T = CrossProcessLock.withLock(storeLockFile, block)
+
+    private fun isManaged(file: File): Boolean = when (kind) {
+        Kind.SAVE -> SaveRetention.isManagedSaveFile(file.name)
+        Kind.MODS -> modsManaged.matches(file.name)
+    }
+
+    // 可正常列出玩家放入的 ZIP，但自动保留裁剪只处理各自池里的托管文件，手动与外部 zip 永不自动删。
     fun list(): List<File> = backups.listFiles().orEmpty()
         .filter { it.extension.equals("zip", true) && !it.name.startsWith('.') && Files.isRegularFile(it.toPath(), NOFOLLOW_LINKS) }
         .map { it to it.lastModified() }
@@ -44,18 +57,39 @@ internal class SnapshotStore(
 
     private fun prune(pinned: Set<File>) {
         runCatching {
-            val ours = list().filter { managed.matches(it.name) }
-            val ordered = ours.filter { it in pinned } + ours.filterNot { it in pinned }
-            ordered.drop(kind.keep).forEach { it.delete() }
+            val ours = list().filter(::isManaged)
+            if (kind == Kind.MODS) {
+                val ordered = ours.filter { it in pinned } + ours.filterNot { it in pinned }
+                ordered.drop(kind.keep).forEach { it.delete() }
+                return@runCatching
+            }
+            val byPool = ours.groupBy { SaveRetention.classify(it.name).pool }
+            for ((pool, keep) in listOf(
+                SnapshotPool.WEEK_AUTO to SaveRetention.WEEK_AUTO_KEEP,
+                SnapshotPool.SAFETY to SaveRetention.SAFETY_KEEP,
+            )) {
+                val inPool = byPool[pool].orEmpty()
+                val ordered = inPool.filter { it in pinned } + inPool.filterNot { it in pinned }
+                ordered.drop(keep).forEach { it.delete() }
+            }
+            // MANUAL 与 EXTERNAL 永不进入任何自动裁剪列表。
         }
     }
 
-    fun wipeHistory(): Int {
-        val ours = list().filter { managed.matches(it.name) }
-        require(ours.isNotEmpty()) { "还没有启动器生成的备份，没有历史可清" }
-        // 最新一份也可能被外部程序截断。确认可完整读取后再清理其它快照。
-        extract(ours.first(), null)
-        return ours.drop(1).count { it.delete() }
+    /** 立即按各池上限收敛存量（无需产生新备份）；顺手清理异常中断遗留的过期隐藏临时包。 */
+    fun enforceRetention() = withLock {
+        prune(emptySet())
+        runCatching {
+            val cutoff = System.currentTimeMillis() - 3_600_000L
+            backups.listFiles().orEmpty()
+                .filter { it.name.startsWith(".snapshot-") && it.name.endsWith(".tmp") && it.lastModified() < cutoff }
+                .forEach { it.delete() }
+        }
+    }
+
+    fun deleteArchive(file: File) = withLock {
+        check(file.parentFile?.canonicalFile == backups.canonicalFile) { "备份目录不匹配" }
+        check(file.delete()) { "无法删除备份，请检查文件权限。" }
     }
 
     private fun tempArchive(): File {
@@ -63,14 +97,17 @@ internal class SnapshotStore(
         return File.createTempFile(".snapshot-", ".tmp", backups)
     }
 
-    private fun publish(tmp: File, reason: String, previous: File? = null): File {
+    private fun publish(tmp: File, reason: String, week: Int? = null, previous: File? = null): File {
         val suffix = if (kind == Kind.SAVE) {
-            require(Regex(reasonPattern).matches(reason))
-            "_$reason"
+            require(SaveRetention.isAllowedReason(reason)) { "未知存档备份原因：$reason" }
+            "_${SaveRetention.tokenFor(reason, week)}"
         } else ""
         // 游戏和启动器由不同进程写入，不能共享固定的秒级临时文件名。
-        // 导入副本在覆盖前备份之前就开始写入，发布时纠正顺序，保证“导出最新”选中导入的存档。
-        val now = maxOf(System.currentTimeMillis(), (previous?.lastModified() ?: 0L) + 1L)
+        // 在目录锁内保证 mtime 严格递增，让 lastModified 排序精确反映生成先后。
+        val clockNow = System.currentTimeMillis()
+        val newestExisting = list().filter(::isManaged).map { it.lastModified() }
+            .filter { it <= clockNow + 60_000L }.maxOrNull() ?: 0L
+        val now = maxOf(clockNow, newestExisting + 1L, (previous?.lastModified() ?: 0L) + 1L)
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date(now))
         val id = UUID.randomUUID().toString().replace("-", "")
         val target = File(backups, "${kind.prefix}_$stamp-$id$suffix.zip")
@@ -79,40 +116,82 @@ internal class SnapshotStore(
         return target
     }
 
-    fun create(reason: String = "manual"): File = pack(reason).also { prune(setOf(it)) }
+    fun create(reason: String = "manual", week: Int? = null): File = withLock {
+        pack(reason, week).also { prune(setOf(it)) }
+    }
 
-    private fun pack(reason: String): File {
+    /** 存档事务期间产生的未提交临时文件/旧文件残骸不进 zip（游戏自己的 backup/ 目录仍完整保留）。 */
+    private fun isTransientSaveFile(name: String): Boolean {
+        if (kind != Kind.SAVE) return false
+        val leaf = name.substringAfterLast('/')
+        return leaf.endsWith(".tmp") || leaf.endsWith(".old")
+    }
+
+    private fun collectFingerprints(): Map<String, Pair<Long, Long>> {
+        val out = LinkedHashMap<String, Pair<Long, Long>>()
+        Files.walkFileTree(live.toPath(), object : SimpleFileVisitor<Path>() {
+            override fun visitFile(path: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val name = checkedPath(live.toPath().relativize(path).toString())
+                if (!isTransientSaveFile(name)) out[name] = attrs.size() to attrs.lastModifiedTime().toMillis()
+                return FileVisitResult.CONTINUE
+            }
+        })
+        return out
+    }
+
+    private fun pack(reason: String, week: Int? = null): File {
+        if (kind == Kind.SAVE) {
+            require(SaveRetention.isAllowedReason(reason)) { "未知存档备份原因：$reason" }
+            SaveRetention.tokenFor(reason, week)
+        }
         require(Files.isDirectory(live.toPath(), NOFOLLOW_LINKS)) { "找不到${kind.label}目录：$live" }
+        val verifyWeekPack = kind == Kind.SAVE && reason == SaveRetention.REASON_WEEK_AUTO
         val tmp = tempArchive()
         try {
             val buffer = ByteArray(64 * 1024)
             var useful = false
+            val fingerprints = HashMap<String, Pair<Long, Long>>()
             ZipOutputStream(tmp.outputStream().buffered(buffer.size)).use { zip ->
                 if (kind == Kind.MODS) zip.setLevel(1)
                 // 默认不跟随链接，目录读取失败直接终止，避免把漏文件的快照当作有效备份。
                 Files.walkFileTree(live.toPath(), object : SimpleFileVisitor<Path>() {
                     override fun visitFile(path: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        check(attrs.isRegularFile) { "无法备份非常规文件：$path" }
                         val name = checkedPath(live.toPath().relativize(path).toString())
+                        if (isTransientSaveFile(name)) return FileVisitResult.CONTINUE
+                        check(attrs.isRegularFile) { "无法备份非常规文件：$path" }
                         zip.putNextEntry(ZipEntry(name))
                         path.toFile().inputStream().use { transfer(it, zip, buffer, attrs.size()) }
                         zip.closeEntry()
+                        if (verifyWeekPack) fingerprints[name] = attrs.size() to attrs.lastModifiedTime().toMillis()
                         if (!useful) useful = isData(name, attrs.size())
                         return FileVisitResult.CONTINUE
                     }
                 })
             }
             require(useful) { "没有可备份的${kind.label}数据" }
-            // 覆盖存档前，对刚写下的唯一恢复副本做一次完整回读。
-            if (kind == Kind.SAVE && reason in setOf("before-import", "before-restore")) extract(tmp, null)
-            return publish(tmp, reason)
+            onBeforeVerify?.invoke()
+            if (verifyWeekPack) {
+                // 打包前后源文件大小与修改时间必须完全一致，杜绝游戏边写边读拼出撕裂快照。
+                if (collectFingerprints() != fingerprints) {
+                    throw IOException("打包期间源存档仍在写入，稍后重试")
+                }
+            }
+            // 覆盖存档前与周自动备份，对刚写下的恢复副本做一次完整 CRC 回读。
+            if (kind == Kind.SAVE && (reason in setOf("before-import", "before-restore") || verifyWeekPack)) {
+                extract(tmp, null)
+            }
+            return publish(tmp, reason, week)
         } finally {
             tmp.delete()
         }
     }
 
     /** 导入时先在快照目录写好副本，并校验这份副本。存档换入之后不再依赖外部包仍然可读。 */
-    fun restore(archive: File, importing: Boolean = false): File {
+    fun restore(archive: File, importing: Boolean = false): File = withLock {
+        restoreLocked(archive, importing)
+    }
+
+    private fun restoreLocked(archive: File, importing: Boolean): File {
         require(archive.isFile) { "备份文件读不到：${archive.name}" }
         require(!importing || kind == Kind.SAVE)
         val parent = requireNotNull(live.parentFile)
@@ -136,14 +215,14 @@ internal class SnapshotStore(
                     throw IOException("覆盖前备份失败，当前存档已保留：${e.message}", e)
                 }
             } else null
-            val snapshot = if (importing) publish(source, "imported", previous) else source
+            val snapshot = if (importing) publish(source, "imported", previous = previous) else source
             try {
                 replace(stage, hadLive)
             } catch (e: Exception) {
                 if (importing) snapshot.delete()
                 throw e
             }
-            prune(listOfNotNull(previous, snapshot).toSet())
+            prune(listOfNotNull(previous).toSet())
             return snapshot
         } finally {
             tmp?.delete()

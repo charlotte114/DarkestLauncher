@@ -106,7 +106,6 @@ fun rememberSlotActions(state: AppViewModel.Ui, vm: AppViewModel): SlotActions {
             onExportDefault = { vm.exportSlotSave(index, it, null) },
             onExport = { exportId = it; exportPicker.launch(null) },
             onDelete = { vm.deleteSlotSave(index, it) },
-            onWipe = { vm.wipeSlotSnapshots(index) },
             onDismiss = { backup = null },
         )
     }

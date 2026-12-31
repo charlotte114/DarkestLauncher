@@ -45,6 +45,7 @@ import moe.ddlauncher.ui.BusyDialog
 import moe.ddlauncher.ui.DDLTheme
 import moe.ddlauncher.ui.FirstRunNoticeDialog
 import moe.ddlauncher.ui.GameSettingsScreen
+import moe.ddlauncher.ui.LogDialog
 import moe.ddlauncher.ui.ModsApp
 import moe.ddlauncher.ui.SettingsScreen
 import moe.ddlauncher.ui.ModManagementScreen
@@ -59,6 +60,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WeekAutoBackup.init(applicationContext)
         DdLog.i(applicationContext, "app", "启动器 ${AppViewModel.LAUNCHER_VERSION} 创建")
         enableEdgeToEdge()
         configureImageLoader()
@@ -74,6 +76,7 @@ class MainActivity : ComponentActivity() {
                 var showFirstRunNotice by remember {
                     mutableStateOf(FirstRunNotice.shouldShow(appCtx))
                 }
+                var showWeekBackupLogs by remember { mutableStateOf(false) }
 
                 var currentScreen by rememberSaveable { mutableStateOf(Screen.Home) }
                 var openSlot by rememberSaveable { mutableStateOf(0) }
@@ -160,6 +163,7 @@ class MainActivity : ComponentActivity() {
                                 onCheckLauncherUpdate = { vm.checkLauncherUpdate() },
                                 onDownloadLauncherUpdate = { vm.downloadLauncherUpdate() },
                                 onClearSkippedUpdate = { vm.clearSkippedUpdateVersion() },
+                                onSetWeekAutoBackup = { vm.setWeekAutoBackupEnabled(it) },
                             )
                         }
                         Screen.Workshop -> {
@@ -234,7 +238,9 @@ class MainActivity : ComponentActivity() {
                                 onImportSave = { vm.importSave(it) },
                                 onRestoreSave = { vm.restoreSave(it) },
                                 onDeleteSave = { vm.deleteSave(it) },
-                                onWipeSnapshots = { vm.wipeSnapshots() },
+                                weekBackupFailure = state.weekBackupFailure,
+                                onDismissWeekBackupFailure = { vm.dismissWeekBackupFailure() },
+                                onOpenWeekBackupLogs = { showWeekBackupLogs = true },
                                 onExportSave = { id, uri -> vm.exportSave(id, uri) },
                                 exportNote = state.saveNote,
                                 onOpenGameSettings = { currentScreen = Screen.GameSettings },
@@ -283,6 +289,16 @@ class MainActivity : ComponentActivity() {
                 val repairPicker = rememberLauncherForActivityResult(
                     ActivityResultContracts.OpenDocument()
                 ) { uri -> if (uri != null) vm.repairAndLaunch(uri) }
+
+                if (showWeekBackupLogs) {
+                    LogDialog(
+                        state = state,
+                        initialTab = LogSource.Launcher,
+                        onDisableSuspects = { vm.disableSuspectMods() },
+                        onRestoreSuspects = { vm.restoreSuspectMods() },
+                        onDismiss = { showWeekBackupLogs = false },
+                    )
+                }
 
                 state.busy?.let { message -> BusyDialog(message) }
 
@@ -379,6 +395,7 @@ class MainActivity : ComponentActivity() {
         DdLog.i(applicationContext, "app", "回到前台")
         vm.refresh(reuseStats = true)
         vm.checkGameCrash()
+        vm.onLauncherForeground()
     }
 
     /** 已经在运行时再 `am start ... -e dl` 也要认，否则只能杀进程重开 */

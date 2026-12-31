@@ -149,41 +149,7 @@ object SaveMetaReader {
             playTimeSec = playTimeSec, dateTime = dateTime, modNames = modNames, dlcNames = dlcNames,
         )
 
-        var week = -1
-        val logFile = File(dir, "persist.campaign_log.json")
-        if (logFile.isFile && logFile.length() in 1..64L * 1024 * 1024) {
-            val raw = runCatching { logFile.readBytes() }.getOrNull()
-            if (raw != null && isTextJson(raw)) {
-                runCatching {
-                    val root = org.json.JSONObject(String(raw, StandardCharsets.UTF_8).removePrefix("\uFEFF").trim())
-                    val base = root.optJSONObject("base_root") ?: root
-                    val w = base.optInt("total_weeks", -1)
-                    if (w in 0..1_000_000) week = w
-                }
-            } else if (raw != null) {
-                runCatching {
-                    val tree = B101View(raw)
-                    val root = tree.rootAi
-                    if (root >= 0) {
-                        // 引擎在根节点下直接存了 total_weeks（与 chapters 平级），与界面 Week 一致
-                        val directWeek = tree.intChild(root, "total_weeks")
-                        if (directWeek != null && directWeek in 0..1_000_000) {
-                            week = directWeek
-                        } else {
-                            val chapters = tree.objChild(root, "chapters")
-                            if (chapters >= 0) {
-                                var maxWeek = -1
-                                tree.forEachChildObj(chapters) { childAi ->
-                                    val w = tree.intChild(childAi, "chapterIndex")
-                                    if (w != null && w in 1..100000 && w > maxWeek) maxWeek = w
-                                }
-                                week = maxWeek
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        val week = readWeekFromLog(File(dir, "persist.campaign_log.json"))
 
         var heroCount = -1
         val rosterFile = File(dir, "persist.roster.json")
@@ -224,6 +190,47 @@ object SaveMetaReader {
             dlcNames = dlcNames,
             sizeBytes = size,
         )
+    }
+
+    /** 只读 `persist.campaign_log.json` 的 `total_weeks`（供周自动事件触发后单次轻量查询，不解析名册等其它文件）。 */
+    fun readWeek(dir: File): Int = readWeekFromLog(File(dir, "persist.campaign_log.json"))
+
+    private fun readWeekFromLog(logFile: File): Int {
+        var week = -1
+        if (logFile.isFile && logFile.length() in 1..64L * 1024 * 1024) {
+            val raw = runCatching { logFile.readBytes() }.getOrNull()
+            if (raw != null && isTextJson(raw)) {
+                runCatching {
+                    val root = org.json.JSONObject(String(raw, StandardCharsets.UTF_8).removePrefix("\uFEFF").trim())
+                    val base = root.optJSONObject("base_root") ?: root
+                    val w = base.optInt("total_weeks", -1)
+                    if (w in 0..1_000_000) week = w
+                }
+            } else if (raw != null) {
+                runCatching {
+                    val tree = B101View(raw)
+                    val root = tree.rootAi
+                    if (root >= 0) {
+                        // 引擎在根节点下直接存了 total_weeks（与 chapters 平级），与界面 Week 一致
+                        val directWeek = tree.intChild(root, "total_weeks")
+                        if (directWeek != null && directWeek in 0..1_000_000) {
+                            week = directWeek
+                        } else {
+                            val chapters = tree.objChild(root, "chapters")
+                            if (chapters >= 0) {
+                                var maxWeek = -1
+                                tree.forEachChildObj(chapters) { childAi ->
+                                    val w = tree.intChild(childAi, "chapterIndex")
+                                    if (w != null && w in 1..100000 && w > maxWeek) maxWeek = w
+                                }
+                                week = maxWeek
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return week
     }
 
     private fun isTextJson(bytes: ByteArray): Boolean {

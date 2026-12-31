@@ -129,6 +129,7 @@ import moe.ddlauncher.ModGroup
 import moe.ddlauncher.ModGroups
 import moe.ddlauncher.ModInfo
 import moe.ddlauncher.R
+import moe.ddlauncher.WeekFailure
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -146,7 +147,9 @@ fun ModsApp(
     onImportSave: (Uri) -> Unit,
     onRestoreSave: (String) -> Unit,
     onDeleteSave: (String) -> Unit,
-    onWipeSnapshots: () -> Unit,
+    weekBackupFailure: WeekFailure? = null,
+    onDismissWeekBackupFailure: () -> Unit = {},
+    onOpenWeekBackupLogs: () -> Unit = {},
     onExportSave: (String, Uri?) -> Unit,
     exportNote: String?,
     onOpenGameSettings: () -> Unit,
@@ -211,6 +214,30 @@ fun ModsApp(
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                weekBackupFailure?.let { failure ->
+                    item(key = "week_auto_backup_failure") {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.errorContainer,
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                Text(
+                                    "第 ${failure.week} 周自动备份失败：${failure.message}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    TextButton(onClick = onOpenWeekBackupLogs) { Text("查看日志") }
+                                    TextButton(onClick = onDismissWeekBackupFailure) { Text("关闭") }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (!state.hasAccess || !state.packInstalled) {
                     item {
                         SetupGuideCard(
@@ -268,7 +295,6 @@ fun ModsApp(
             },
             onRestore = onRestoreSave,
             onDelete = onDeleteSave,
-            onWipe = onWipeSnapshots,
             onExport = { id ->
                 pendingExportId = id
                 exportPicker.launch(null)

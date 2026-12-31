@@ -155,6 +155,7 @@ class NxPadProvider : ContentProvider() {
      */
     override fun onCreate(): Boolean {
         val ctx = context ?: return true
+        runCatching { WeekAutoBackup.init(ctx) }.onFailure { DdLog.e(ctx, "save", it) }
         // startActivity 返回只表示系统接收了请求。进程创建、加载运行库也会花时间，
         // 在游戏 Activity 进入 onStart 时再记一次，同一开机周期的单调时钟可跨进程比较。
         //
@@ -167,6 +168,8 @@ class NxPadProvider : ContentProvider() {
             override fun onActivityStarted(a: android.app.Activity) {
                 if (a.javaClass.name != Game.LAUNCH_ACTIVITY) return
                 ExitToLauncher.start(ctx)
+                // 游戏内周自动备份：FileObserver 内核文件事件驱动（不轮询周数），跑在 :nx 内不怕主进程被杀。
+                runCatching { GameWeekWatcher.start(ctx) }.onFailure { DdLog.e(ctx, "save", it) }
                 DirectSave.maybeStartForActivity(a)
                 if (!launchStartLogged) {
                     launchStartLogged = true

@@ -60,6 +60,7 @@ import moe.ddlauncher.LogSource
 import moe.ddlauncher.ModsBackup
 import moe.ddlauncher.SaveRepo
 import moe.ddlauncher.SlotSaveRepo
+import moe.ddlauncher.SnapshotPool
 
 /** [slot] 为从 0 开始的槽位编号，null 表示整库。 */
 @Composable
@@ -70,7 +71,6 @@ fun SaveDialog(
     onImportSave: () -> Unit,
     onRestore: (String) -> Unit,
     onDelete: (String) -> Unit,
-    onWipe: () -> Unit,
     onExport: (String) -> Unit,
     onExportDefault: (String) -> Unit,
     exportNote: String?,
@@ -82,6 +82,11 @@ fun SaveDialog(
     val scope = if (slot == null) "整库" else "存档 ${slot + 1}"
     val directory = if (slot == null) SaveRepo.snapDir() else SlotSaveRepo.snapDir(slot)
     var pending by remember(slot, snapshots, hasSave) { mutableStateOf<SaveAction?>(null) }
+    val byPool = remember(snapshots) {
+        snapshots.groupBy { it.pool }.mapValues { (_, list) ->
+            list.sortedWith(compareByDescending<SaveRepo.Snapshot> { it.createdAt }.thenByDescending { it.id })
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -136,33 +141,50 @@ fun SaveDialog(
                     }
                 }
                 item {
-                    Text(
-                        if (snapshots.isEmpty()) "暂无备份" else "备份记录 · ${snapshots.size} 份",
-                        style = MaterialTheme.typography.titleSmall,
-                        modifier = Modifier.padding(top = 4.dp),
-                    )
+                    val manualCount = byPool[SnapshotPool.MANUAL].orEmpty().size
+                    val weekCount = byPool[SnapshotPool.WEEK_AUTO].orEmpty().size
+                    val safetyCount = byPool[SnapshotPool.SAFETY].orEmpty().size
+                    val externalCount = byPool[SnapshotPool.EXTERNAL].orEmpty().size
+                    val summary = if (snapshots.isEmpty()) {
+                        "暂无备份"
+                    } else buildString {
+                        append("手动 $manualCount · 周自动 $weekCount · 安全 $safetyCount")
+                        if (externalCount > 0) append(" · 其它 $externalCount")
+                    }
+                    val ruleLine = if (slot == null) {
+                        "手动备份永久保留 · 安全与导入备份留最近 10 份"
+                    } else {
+                        "周自动留最近 3 次 · 手动永久保留 · 安全留最近 10 份"
+                    }
+                    Text(summary, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 4.dp))
+                    Text(ruleLine, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     Text(
                         directory.absolutePath.removePrefix("/storage/emulated/0/"),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                items(snapshots, key = { it.id }) { snapshot ->
-                    SaveSnapshotRow(
-                        snapshot = snapshot,
-                        busy = busy,
-                        onRestore = { pending = SaveAction.Restore(snapshot) },
-                        onExportDefault = { onExportDefault(snapshot.id) },
-                        onExport = { onExport(snapshot.id) },
-                        onDelete = { pending = SaveAction.Delete(snapshot) },
-                    )
-                }
-            }
-        },
-        dismissButton = {
-            if (snapshots.size >= 2) {
-                TextButton(onClick = { pending = SaveAction.Wipe }, enabled = !busy) {
-                    Text("清理旧备份")
+                for ((pool, header) in poolOrder) {
+                    val itemsInPool = byPool[pool].orEmpty()
+                    if (itemsInPool.isEmpty()) continue
+                    item(key = "pool_header_${pool.name}") {
+                        Text(
+                            header,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                    items(itemsInPool, key = { it.id }) { snapshot ->
+                        SaveSnapshotRow(
+                            snapshot = snapshot,
+                            busy = busy,
+                            onRestore = { pending = SaveAction.Restore(snapshot) },
+                            onExportDefault = { onExportDefault(snapshot.id) },
+                            onExport = { onExport(snapshot.id) },
+                            onDelete = { pending = SaveAction.Delete(snapshot) },
+                        )
+                    }
                 }
             }
         },
@@ -172,7 +194,7 @@ fun SaveDialog(
     val action = pending ?: return
     val target = if (slot == null) "全部存档和全局设置" else "「$scope」"
     val overwrite = "将覆盖$target，原有数据会先自动备份。请先退出游戏。"
-    val deleting = action is SaveAction.Delete || action == SaveAction.Wipe
+    val deleting = action is SaveAction.Delete
     AlertDialog(
         onDismissRequest = { pending = null },
         title = {
@@ -180,7 +202,6 @@ fun SaveDialog(
                 SaveAction.Import -> "导入 ZIP 到$scope？"
                 is SaveAction.Restore -> "还原到$scope？"
                 is SaveAction.Delete -> "删除这份备份？"
-                SaveAction.Wipe -> "清理${scope}的旧备份？"
             }
             Text(title)
         },
@@ -192,8 +213,11 @@ fun SaveDialog(
                     if (emptySlot) "将把 $source 还原到空槽位。请先退出游戏。"
                     else "还原 $source 时，$overwrite"
                 }
-                is SaveAction.Delete -> "将删除 ${action.snapshot.timeText}（${action.snapshot.reasonText}），无法撤销。"
-                SaveAction.Wipe -> "启动器生成的备份只保留最新一份。当前存档和其他 ZIP 不受影响。"
+                is SaveAction.Delete -> {
+                    val desc = if (action.snapshot.pool == SnapshotPool.EXTERNAL) action.snapshot.file.name
+                        else "${action.snapshot.timeText}（${action.snapshot.reasonText}）"
+                    "将删除 $desc，无法撤销。"
+                }
             }
             Text(message)
         },
@@ -206,7 +230,6 @@ fun SaveDialog(
                         SaveAction.Import -> onImportSave()
                         is SaveAction.Restore -> onRestore(action.snapshot.id)
                         is SaveAction.Delete -> onDelete(action.snapshot.id)
-                        SaveAction.Wipe -> onWipe()
                     }
                 },
             ) {
@@ -218,11 +241,17 @@ fun SaveDialog(
     )
 }
 
+private val poolOrder = listOf(
+    SnapshotPool.WEEK_AUTO to "周自动备份（保留最近 3 次）",
+    SnapshotPool.MANUAL to "手动备份（永久保留）",
+    SnapshotPool.SAFETY to "安全与导入备份（保留最近 10 份）",
+    SnapshotPool.EXTERNAL to "其它 ZIP（外部放入，不自动清理）",
+)
+
 private sealed interface SaveAction {
     object Import : SaveAction
     class Restore(val snapshot: SaveRepo.Snapshot) : SaveAction
     class Delete(val snapshot: SaveRepo.Snapshot) : SaveAction
-    object Wipe : SaveAction
 }
 
 @Composable
@@ -245,8 +274,13 @@ private fun SaveSnapshotRow(
         ) {
             Column(Modifier.weight(1f)) {
                 Text(snapshot.timeText, style = MaterialTheme.typography.titleSmall)
+                val secondary = if (snapshot.pool == SnapshotPool.EXTERNAL) {
+                    "${snapshot.file.name} · ${SaveRepo.sizeText(snapshot.sizeBytes)}"
+                } else {
+                    "${snapshot.reasonText} · ${SaveRepo.sizeText(snapshot.sizeBytes)}"
+                }
                 Text(
-                    "${snapshot.reasonText} · ${SaveRepo.sizeText(snapshot.sizeBytes)}",
+                    secondary,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

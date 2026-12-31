@@ -17,34 +17,52 @@ import java.util.zip.ZipOutputStream
  * 单槽位快照放在 `Documents/DarkestSaves/slot_<N>/` 子目录里，只包含 `profile_<N>` 目录里的文件
  * （`persist.*` 等），还原时只原子替换这一个 `profile_N` 目录，不碰其它槽位和全局 `persist.options.json`。
  *
- * 底层仍复用 [SnapshotStore]：CRC 全量回读校验、覆盖前自动备份、原子换入失败回滚、快照数量上限。
+ * 底层仍复用 [SnapshotStore]：CRC 全量回读校验、覆盖前自动备份、原子换入失败回滚、分池保留。
  */
 object SlotSaveRepo {
 
     const val MAX_SLOTS = 3
 
-    fun slotDir(index: Int): File = File(Game.saveDir(), "profile_$index")
+    /** 单元测试可覆盖目录；正常运行为 null。 */
+    @Volatile var alternateSlotRoot: File? = null
+    @Volatile var alternateSnapRoot: File? = null
 
-    fun snapDir(index: Int): File = File(SaveRepo.snapDir(), "slot_${index + 1}")
+    fun slotDir(index: Int): File = File(alternateSlotRoot ?: Game.saveDir(), "profile_$index")
+
+    fun snapDir(index: Int): File = File(alternateSnapRoot ?: SaveRepo.snapDir(), "slot_${index + 1}")
 
     private fun store(index: Int): SnapshotStore {
         require(index in 0..31) { "非法存档位编号：$index" }
         return SnapshotStore(SnapshotStore.Kind.SAVE, slotDir(index), snapDir(index))
     }
 
-    fun list(index: Int): List<SaveRepo.Snapshot> = store(index).list().map { file ->
-        val reason = file.nameWithoutExtension.substringAfterLast('_', "manual").ifBlank { "manual" }
-        SaveRepo.Snapshot(file, file.lastModified(), file.length(), reason)
+    fun withSlotLock(index: Int, block: () -> Unit): Unit = store(index).withLock(block)
+
+    fun list(index: Int): List<SaveRepo.Snapshot> = store(index).list().map { SaveRepo.snapshot(it) }
+
+    fun enforceRetention(index: Int) = store(index).enforceRetention()
+
+    fun enforceAllRetention() {
+        SaveRepo.enforceRetention()
+        val dirs = SaveRepo.snapDir().listFiles().orEmpty()
+            .filter { it.isDirectory && Regex("""slot_\d+""").matches(it.name) }
+            .mapNotNull { it.name.removePrefix("slot_").toIntOrNull() }
+            .filter { it in 1..32 }
+            .toMutableSet()
+        for (i in 0 until MAX_SLOTS) dirs.add(i + 1)
+        for (slotNumber in dirs.sorted()) enforceRetention(slotNumber - 1)
     }
 
-    fun create(index: Int, reason: String = "manual"): SaveRepo.Snapshot {
-        val f = store(index).create(reason)
-        val r = f.nameWithoutExtension.substringAfterLast('_', reason).ifBlank { reason }
-        return SaveRepo.Snapshot(f, f.lastModified(), f.length(), r)
+    fun create(index: Int, reason: String = "manual", week: Int? = null): SaveRepo.Snapshot {
+        return SaveRepo.snapshot(store(index).create(reason, week))
     }
 
     fun restore(index: Int, file: File) {
-        store(index).restore(file)
+        val s = store(index)
+        s.withLock {
+            s.restore(file)
+            runCatching { WeekAutoBackup.alignBaselineToCurrentDisk(index) }
+        }
     }
 
     /**
@@ -57,13 +75,17 @@ object SlotSaveRepo {
      * 规整后交给 [SnapshotStore.restore] 导入（自动备份当前槽位并校验 CRC）。
      */
     fun importFrom(ctx: Context, index: Int, sourceZip: File): SaveRepo.Snapshot {
-        val workDir = snapDir(index).apply { mkdirs() }
-        val normalized = normalizeSlotZip(sourceZip, index, workDir)
-        return try {
-            val f = store(index).restore(normalized, importing = true)
-            SaveRepo.Snapshot(f, f.lastModified(), f.length(), "imported")
-        } finally {
-            normalized.delete()
+        val s = store(index)
+        return s.withLock {
+            val workDir = snapDir(index).apply { mkdirs() }
+            val normalized = normalizeSlotZip(sourceZip, index, workDir)
+            try {
+                val f = s.restore(normalized, importing = true)
+                runCatching { WeekAutoBackup.alignBaselineToCurrentDisk(index) }
+                SaveRepo.snapshot(f)
+            } finally {
+                normalized.delete()
+            }
         }
     }
 
@@ -160,7 +182,8 @@ object SlotSaveRepo {
     fun exportTo(ctx: Context, index: Int, snapshot: SaveRepo.Snapshot, treeUri: android.net.Uri?): String {
         require(snapshot.file.isFile) { "备份文件不见了：${snapshot.file.name}" }
         val ts = snapshot.timeText.replace("/", "").replace(" ", "_").replace(":", "")
-        val prettyName = "DarkestSave_槽位${index + 1}_${ts}_${snapshot.reason}.zip"
+        val tag = snapshot.week?.let { "第${it}周" } ?: snapshot.reasonText
+        val prettyName = "DarkestSave_槽位${index + 1}_${ts}_${tag}.zip"
 
         if (treeUri == null) {
             val dir = File(
@@ -188,30 +211,33 @@ object SlotSaveRepo {
 
     fun deleteSnapshot(index: Int, snapshot: SaveRepo.Snapshot) {
         require(snapshot.file.parentFile == snapDir(index)) { "备份与所选存档不符" }
-        SaveRepo.delete(snapshot)
+        store(index).deleteArchive(snapshot.file)
     }
 
-    fun wipeHistory(index: Int): Int = store(index).wipeHistory()
-
     /**
-     * 清空某个存档位（用于「删除存档」）：先把当前目录做成一份自动备份再清空文件，
+     * 清空某个存档位（用于「删除存档」）：先把当前目录做成一份安全备份再清空文件，
      * 保留 `profile_N` 目录本身（权限和目录结构不变），游戏下次进存档页看到的就是未建档槽位。
+     * 整段在同一槽位跨进程锁内完成，避免与 :nx 的周自动打包交错。
      */
-    @Synchronized
     fun clearSlot(index: Int): Boolean {
-        val dir = slotDir(index)
-        val hadFiles = dir.isDirectory && store(index).hasFiles()
-        if (hadFiles) {
-            store(index).create("before-delete")
+        val s = store(index)
+        return s.withLock {
+            val dir = slotDir(index)
+            val hadFiles = dir.isDirectory && s.hasFiles()
+            if (hadFiles) {
+                s.create("before-delete")
+            }
+            var removed = false
+            if (dir.isDirectory) {
+                for (f in dir.listFiles().orEmpty()) {
+                    val deleted = if (f.isDirectory) f.deleteRecursively() else f.delete()
+                    check(deleted) { "无法删除 ${f.name}，请检查存储权限。" }
+                    removed = true
+                }
+            }
+            runCatching { WeekAutoBackup.resetSlotBaselineDirect(index) }
+            hadFiles || removed
         }
-        if (!dir.isDirectory) return hadFiles
-        var removed = false
-        for (f in dir.listFiles().orEmpty()) {
-            val deleted = if (f.isDirectory) f.deleteRecursively() else f.delete()
-            check(deleted) { "无法删除 ${f.name}，请检查存储权限。" }
-            removed = true
-        }
-        return hadFiles || removed
     }
 
     private fun isSafeRel(rel: String): Boolean {

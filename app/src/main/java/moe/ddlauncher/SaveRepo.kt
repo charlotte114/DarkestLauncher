@@ -25,41 +25,54 @@ object SaveRepo {
 
     private fun store() = SnapshotStore(SnapshotStore.Kind.SAVE, saveDir(), snapDir())
 
+    /** 测试可覆盖备份根目录；正常运行为 null。 */
+    @Volatile var alternateSnapDir: File? = null
+
     data class Snapshot(
         val file: File,
         val createdAt: Long,
         val sizeBytes: Long,
         val reason: String,
+        val week: Int? = null,
+        val pool: SnapshotPool = SnapshotPool.MANUAL,
     ) {
         val id: String get() = file.name
         val timeText: String
             get() = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(createdAt))
         val reasonText: String
-            get() = when (reason) {
-                "manual" -> "手动备份"
-                "before-restore" -> "还原前自动备份"
-                "before-import" -> "导入前自动备份"
-                "imported" -> "导入的存档"
-                "before-launch" -> "启动前自动备份"
-                "before-update" -> "更新 mod 前自动备份"
-                "before-delete" -> "删除存档前自动备份"
-                else -> reason
+            get() = when (pool) {
+                SnapshotPool.WEEK_AUTO -> week?.let { "第 ${it} 周自动备份" } ?: "周自动备份"
+                SnapshotPool.MANUAL -> "手动备份"
+                SnapshotPool.EXTERNAL -> "外部 ZIP"
+                SnapshotPool.SAFETY -> when (reason) {
+                    "before-restore" -> "还原前自动备份"
+                    "before-import" -> "导入前自动备份"
+                    "imported" -> "导入的存档"
+                    "before-launch" -> "启动前自动备份"
+                    "before-update" -> "更新 mod 前自动备份"
+                    "before-delete" -> "删除存档前自动备份"
+                    else -> reason
+                }
             }
     }
 
     fun saveDir(): File = Game.saveDir()
 
     fun snapDir(): File =
-        File(Environment.getExternalStorageDirectory(), "Documents/${Game.saveBackups}")
+        alternateSnapDir ?: File(Environment.getExternalStorageDirectory(), "Documents/${Game.saveBackups}")
 
     fun hasSaves(): Boolean = saveDir().isDirectory && store().hasFiles()
 
-    private fun snapshot(file: File): Snapshot {
-        val reason = file.nameWithoutExtension.substringAfterLast('_', "manual").ifBlank { "manual" }
-        return Snapshot(file, file.lastModified(), file.length(), reason)
+    internal fun snapshot(file: File): Snapshot {
+        val tag = SaveRetention.classify(file.name)
+        return Snapshot(file, file.lastModified(), file.length(), tag.reason, tag.week, tag.pool)
     }
 
     fun list(): List<Snapshot> = store().list().map(::snapshot)
+
+    fun enforceRetention() = store().enforceRetention()
+
+    fun <T> withLock(block: () -> T): T = store().withLock(block)
 
     @Synchronized
     fun create(reason: String): Snapshot = snapshot(store().create(reason))
@@ -96,21 +109,23 @@ object SaveRepo {
 
     @Synchronized
     fun restore(snapshot: Snapshot) {
-        store().restore(snapshot.file)
+        store().withLock {
+            store().restore(snapshot.file)
+            runCatching { WeekAutoBackup.alignAllBaselinesToCurrentDisk() }
+        }
     }
 
     /** 导入前安全保存当前存档，确认导入副本完整后再换入。 */
     @Synchronized
-    fun importFrom(source: File): Snapshot = snapshot(store().restore(source, importing = true))
-
-    @Synchronized
-    fun delete(snapshot: Snapshot) {
-        check(snapshot.file.delete()) { "无法删除备份，请检查文件权限。" }
+    fun importFrom(source: File): Snapshot = store().withLock {
+        val f = store().restore(source, importing = true)
+        runCatching { WeekAutoBackup.alignAllBaselinesToCurrentDisk() }
+        snapshot(f)
     }
 
-    /** 只清除启动器生成的旧快照，保留最新一份和玩家放入的其它压缩包。 */
-    @Synchronized
-    fun wipeHistory(): Int = store().wipeHistory()
+    fun delete(snapshot: Snapshot) {
+        store().deleteArchive(snapshot.file)
+    }
 
     fun sizeText(bytes: Long): String = when {
         bytes >= 1L shl 20 -> String.format(Locale.US, "%.1f MB", bytes / 1048576.0)

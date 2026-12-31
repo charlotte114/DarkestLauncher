@@ -71,6 +71,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         /** 存档快照列表（新的在前） */
         val snapshots: List<SaveRepo.Snapshot> = emptyList(),
         val saveBusy: Boolean = false,
+        val weekAutoBackupEnabled: Boolean = true,
+        val weekBackupFailure: WeekFailure? = null,
         /** 导出存档的结果，显示在存档面板里 */
         val saveNote: String? = null,
         /** 当前打开的单槽位备份面板里的快照与槽号 */
@@ -103,10 +105,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val aliasStore = ModAliases(app)
     private val newSavePrefs get() = getApplication<Application>().getSharedPreferences("new_save_cfg", 0)
 
+    private val weekBackupBusyCheck: () -> Boolean = {
+        launchJob?.isActive == true || toggleJob?.isActive == true ||
+            _state.value.saveBusy || _state.value.busy != null ||
+            _state.value.packProgress != null || _state.value.modsBackupBusy ||
+            _ws.value.downloading
+    }
+
+    private val weekBackupStateListener: () -> Unit = {
+        viewModelScope.launch {
+            refreshWeekBackupStatus()
+            val openSlot = _state.value.slotSnapsSlot
+            if (openSlot in 0 until SlotSaveRepo.MAX_SLOTS) loadSlotSnapshots(openSlot)
+            if (_state.value.snapshots.isNotEmpty()) loadSnapshots()
+        }
+    }
+
     init {
         // 加速通道需要 Context 拿开关和日志；失败就静默退回直连
         runCatching { WorkshopRepo.init(app) }
         migrateLegacyPendingOrders()
+        runCatching {
+            WeekAutoBackup.init(app)
+            WeekAutoBackup.busyCheck = weekBackupBusyCheck
+            WeekAutoBackup.onStateChanged = weekBackupStateListener
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        if (WeekAutoBackup.onStateChanged === weekBackupStateListener) WeekAutoBackup.onStateChanged = null
+        if (WeekAutoBackup.busyCheck === weekBackupBusyCheck) WeekAutoBackup.busyCheck = { false }
     }
 
     /** 旧版把“还没建档的预排顺序”存在 `slot_pending` prefs 里，迁移进统一的 ModGroups 配置后清掉旧键。 */
@@ -1013,9 +1042,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun loadSnapshots() {
         viewModelScope.launch {
             val list = withContext(Dispatchers.IO) {
+                runCatching { SaveRepo.enforceRetention() }
                 runCatching { SaveRepo.list() }.getOrDefault(emptyList())
             }
             _state.update { it.copy(snapshots = list) }
+        }
+    }
+
+    private suspend fun refreshWeekBackupStatus() {
+        val ctx = getApplication<Application>()
+        val (enabled, failure) = withContext(Dispatchers.IO) {
+            WeekAutoBackup.isEnabled(ctx) to WeekAutoBackup.visibleFailure(ctx)
+        }
+        _state.update { it.copy(weekAutoBackupEnabled = enabled, weekBackupFailure = failure) }
+    }
+
+    /** 启动器回前台（事件触发）：先同步开关/失败提示状态，再异步做一次池收敛与周漏抓补做。 */
+    fun onLauncherForeground() {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch { refreshWeekBackupStatus() }
+        WeekAutoBackup.requestCatchUpAsync(ctx)
+    }
+
+    fun setWeekAutoBackupEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            withContext(Dispatchers.IO) {
+                runCatching { WeekAutoBackup.setEnabled(ctx, enabled) }
+                    .onFailure { DdLog.e(ctx, "save", it) }
+            }
+            refreshWeekBackupStatus()
+        }
+    }
+
+    fun dismissWeekBackupFailure() {
+        val ts = _state.value.weekBackupFailure?.timestamp ?: return
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            withContext(Dispatchers.IO) { runCatching { WeekAutoBackup.dismissFailure(ctx, ts) } }
+            refreshWeekBackupStatus()
         }
     }
 
@@ -1132,25 +1197,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 一键清空备份历史：删掉旧快照，保留最新一份；游戏当前存档不受影响 */
-    fun wipeSnapshots() {
-        if (_state.value.saveBusy) return
-        viewModelScope.launch {
-            val ctx = getApplication<Application>()
-            _state.update { it.copy(saveBusy = true) }
-            val r = withContext(Dispatchers.IO) { runCatching { SaveRepo.wipeHistory() } }
-            _state.update { it.copy(saveBusy = false) }
-            r.onSuccess { n ->
-                DdLog.i(ctx, "save", "wipe-history ok deleted=$n")
-                loadSnapshots()
-                note(if (n > 0) "已清空历史备份（删了 $n 份，最新一份和当前存档都保留）" else "历史备份已经是空的")
-            }.onFailure {
-                DdLog.e(ctx, "save", it)
-                operationError("清空失败：${it.message ?: it.javaClass.simpleName}")
-            }
-        }
-    }
-
     // ---------------- 单存档位管理（直达 / 备份 / 还原 / 导入 / 导出 / 清空） ----------------
 
     /** 进入 saveBusy 后不再接收开关操作，等正在写的配置结束，防止覆盖刚还原的存档。 */
@@ -1166,6 +1212,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { ui -> if (ui.slotSnapsSlot == slot) ui else ui.copy(slotSnapsSlot = slot, slotSnaps = emptyList()) }
         viewModelScope.launch {
             val list = withContext(Dispatchers.IO) {
+                runCatching { SlotSaveRepo.enforceRetention(slot) }
                 runCatching { SlotSaveRepo.list(slot) }.getOrDefault(emptyList())
             }
             _state.update { if (it.slotSnapsSlot == slot) it.copy(slotSnaps = list) else it }
@@ -1280,25 +1327,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun wipeSlotSnapshots(slot: Int) {
-        if (_state.value.saveBusy) return
-        viewModelScope.launch {
-            _state.update { it.copy(saveBusy = true) }
-            val r = withContext(Dispatchers.IO) { runCatching { SlotSaveRepo.wipeHistory(slot) } }
-            _state.update { it.copy(saveBusy = false) }
-            r.onSuccess { n ->
-                loadSlotSnapshots(slot)
-                _state.update {
-                    it.copy(slotSaveNote = if (n > 0) "已清理旧历史备份（保留最新一份，删除 $n 份）" else "历史备份已经是空的")
-                }
-            }.onFailure { e ->
-                DdLog.e(getApplication(), "save", e)
-                operationError("清理失败：${e.message ?: e.javaClass.simpleName}")
-            }
-        }
-    }
-
-    /** 清空某个槽位的游戏存档（先自动备份再清，不影响其它槽位和全局设置）。 */
+    /** 清空某个槽位的游戏存档（先自动安全备份再清，不影响其它槽位和全局设置；重置周自动基准，保留旧周包供救回）。 */
     fun deleteGameSlot(slot: Int) {
         if (!canReplaceFiles()) return
         viewModelScope.launch {
@@ -2264,6 +2293,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 打开设置页时轻量同步一次（只读本地，不联网、不拉列表） */
     fun settingsInit() {
         steamInit()
+        viewModelScope.launch { refreshWeekBackupStatus() }
         _state.update { it.copy(skipUpdateVersion = skippedVersion(), cacheNote = null) }
         _ws.update {
             it.copy(
@@ -3206,18 +3236,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runCatching {
             // 返回键退出确认（装在游戏进程里，不需要悬浮权限）
             ExitOverlay.start(ctx)
-            // 顺手在后台留一份存档快照（6 小时内已备份过就跳过），mod 把存档搞坏时能退回去
-            viewModelScope.launch(Dispatchers.IO) {
-                runCatching {
-                    if (!SaveRepo.hasSaves()) return@runCatching
-                    val last = SaveRepo.list().firstOrNull()
-                    val sixHours = 6 * 60 * 60 * 1000L
-                    if (last == null || System.currentTimeMillis() - last.createdAt > sixHours) {
-                        SaveRepo.create("before-launch")
-                        DdLog.i(getApplication(), "save", "auto snapshot before launch")
-                    }
-                }.onFailure { DdLog.e(getApplication(), "save", it) }
-            }
         }.onFailure { DdLog.e(ctx, "game", it) }
     }
 

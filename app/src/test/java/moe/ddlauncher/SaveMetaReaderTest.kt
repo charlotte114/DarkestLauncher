@@ -14,7 +14,7 @@ class SaveMetaReaderTest {
     @get:Rule val tmp = TemporaryFolder()
 
     /** 最小 b101 写入器，布局与真实 `hierarchical_file` 编码一致。 */
-    private class B101Builder {
+    internal class B101Builder {
         class N(val key: String, val isObj: Boolean, val value: Any? = null) {
             val children = ArrayList<N>()
         }
