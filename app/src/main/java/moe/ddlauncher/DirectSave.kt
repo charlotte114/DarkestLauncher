@@ -109,11 +109,13 @@ object DirectSave {
                 }
                 if (rc != 0) {
                     DdLog.i(app, "direct", "直达环境校验未通过 rc=$rc，退回正常手动启动")
+                    toastOnMain(app, "直达未生效：本次仅开放了存档 ${slot + 1} 的 MOD。请勿直接改玩其它存档，退出游戏后从对应存档卡片重新进入")
                     return@Thread
                 }
                 installed = true
                 if (!nativeStart(slot, newName, newMode, newDlcs, newModTitles)) {
                     DdLog.i(app, "direct", "nativeStart 失败")
+                    toastOnMain(app, "直达未生效：本次仅开放了存档 ${slot + 1} 的 MOD。请勿直接改玩其它存档，退出游戏后从对应存档卡片重新进入")
                     return@Thread
                 }
                 DdLog.i(app, "direct", "开始直达存档 ${slot + 1}")
@@ -140,14 +142,15 @@ object DirectSave {
                         val reason = nativeFailReason()
                         DdLog.i(app, "direct", "直达结束 reason=$reason（已保留当前游戏画面供手动操作）")
                         when (reason) {
-                            2 -> toastOnMain(app, "存档 ${slot + 1} 尚未创建，请依次确认 DLC 与模式即可建档")
-                            3 -> toastOnMain(app, "存档 ${slot + 1} 校验未通过，请在游戏内手动选择")
-                            else -> Unit
+                            2 -> toastOnMain(app, "存档 ${slot + 1} 尚未创建：本次仅开放了该槽 MOD。可在当前槽确认 DLC/模式建档；请勿直接改玩其它存档")
+                            3 -> toastOnMain(app, "存档 ${slot + 1} 校验未通过：本次仅开放了该槽 MOD。请勿改玩其它存档，请退出后从启动器重新进入")
+                            else -> toastOnMain(app, "直达中断：本次仅开放了目标槽 MOD。请勿改玩其它存档，请退出游戏后从启动器重新进入")
                         }
                         break
                     }
                     if (android.os.SystemClock.elapsedRealtime() - t0 > 125_000L) {
                         DdLog.i(app, "direct", "直达超时退出")
+                        toastOnMain(app, "直达超时：本次仅开放了目标槽 MOD。请勿直接改玩其它存档，退出游戏后从启动器重新进入")
                         nativeCancel()
                         break
                     }

@@ -24,7 +24,7 @@ internal object BinarySave {
 
     const val MAGIC = 0xB101
     private const val APPLIED = "applied_ugcs_1_0"
-    private const val LOCAL_SOURCE = "mod_local_source"
+    private val LOCAL_SOURCE = MOD_LOCAL_SOURCE
     private const val DLC_SOURCE = "dlc"
 
     sealed class Outcome {
@@ -35,27 +35,26 @@ internal object BinarySave {
         class Changed(val bytes: ByteArray) : Outcome()
     }
 
-    /** 启动器里的一个 mod：title 为空时按 names 里的目录名/工坊 id 兜底 */
-    class Want(val title: String?, val names: List<String>)
-
     /**
-     * 用 [desired] 完全替换 `applied_ugcs_1_0` 的启用列表。
-     * [desired] 的顺序就是启动器里的最终顺序。
+     * 用 [desired]（完整 `{name, source}`，按优先级从高到低）完全替换 `applied_ugcs_1_0`。
+     * 空 name 或重复 name 直接拒绝（Unsupported），绝不静默丢项/合并。
      */
     fun setApplied(
-        bytes: ByteArray, desired: List<Want>, notes: MutableList<String>,
+        bytes: ByteArray, desired: List<ModRef>, notes: MutableList<String>,
         missingNames: Set<String> = emptySet(),
     ): Outcome {
-        val target = LinkedHashMap<String, Entry>()
-        for (want in desired) {
-            val name = want.title?.takeIf { it.isNotBlank() }
-                ?: want.names.asSequence().firstOrNull { it.isNotBlank() }
-                ?: continue
-            if (target.putIfAbsent(name, Entry(name, LOCAL_SOURCE)) != null) {
-                notes.add("重复的 mod 名，只保留第一个：$name")
+        val seen = HashSet<String>()
+        for (ref in desired) {
+            if (ref.name.isBlank()) {
+                notes.add("MOD name 为空，不能写入 applied_ugcs_1_0")
+                return Outcome.Unsupported
+            }
+            if (!seen.add(ref.name)) {
+                notes.add("重复的 mod name，拒绝静默合并：${ref.name}")
+                return Outcome.Unsupported
             }
         }
-        return mutateList(bytes, APPLIED, target.values.toList(), updatePersistent = true, notes = notes, missingNames = missingNames)
+        return mutateList(bytes, APPLIED, desired, updatePersistent = true, notes = notes, missingNames = missingNames)
     }
 
     /**
@@ -63,20 +62,42 @@ internal object BinarySave {
      * 不动 `applied_ugcs_1_0` 和 `persistent_ugcs`（后者只用于玩家 MOD 历史）。
      */
     fun setDlc(bytes: ByteArray, dlcIds: List<String>, notes: MutableList<String>): Outcome {
-        val target = LinkedHashMap<String, Entry>()
+        val target = LinkedHashMap<String, ModRef>()
         for (id in dlcIds) {
             val clean = id.trim()
             if (clean.isNotEmpty() && !target.containsKey(clean)) {
-                target[clean] = Entry(clean, DLC_SOURCE)
+                target[clean] = ModRef(clean, DLC_SOURCE)
             }
         }
         return mutateList(bytes, "dlc", target.values.toList(), updatePersistent = false, notes = notes)
     }
 
+    /** 由 A 表 `nameBi` 建立双向映射（不受 B flags 中 ai 位宽/回绕影响，支持任意对象数）。 */
+    private class Index(val aToB: IntArray, val biToAi: IntArray)
+
+    private fun buildIndex(d: Doc): Index? {
+        if (d.aOff < 0x40 || d.countA <= 0 || d.countB <= 0 ||
+            d.countA > 100_000 || d.countB > 2_000_000
+        ) return null
+        if (d.aOff.toLong() + d.countA.toLong() * 16 > d.bOff ||
+            d.bOff.toLong() + d.countB.toLong() * 12 > d.blobOff ||
+            d.blobOff > d.raw.size
+        ) return null
+        val aToB = IntArray(d.countA) { -1 }
+        val biToAi = IntArray(d.countB) { -1 }
+        for (ai in 0 until d.countA) {
+            val bi = d.nodeName(ai)
+            if (bi !in 0 until d.countB || biToAi[bi] >= 0) return null
+            aToB[ai] = bi
+            biToAi[bi] = ai
+        }
+        return Index(aToB, biToAi)
+    }
+
     private fun mutateList(
         bytes: ByteArray,
         nodeKey: String,
-        requested: List<Entry>,
+        requested: List<ModRef>,
         updatePersistent: Boolean,
         notes: MutableList<String>,
         missingNames: Set<String> = emptySet(),
@@ -84,16 +105,13 @@ internal object BinarySave {
         if (bytes.size < 0x40) return Outcome.Unsupported
         val d = Doc(bytes)
         if (d.aOff < 0x40 || d.countA <= 0 || d.countB <= 0 ||
-            d.countA > 100_000 || d.countB > 1_000_000
+            d.countA > 100_000 || d.countB > 2_000_000
         ) {
             notes.add("二进制头不合法：A=${d.aOff}/${d.countA} B=${d.bOff}/${d.countB}")
             return Outcome.Unsupported
         }
-        if (d.aOff.toLong() + d.countA.toLong() * 16 > d.bOff ||
-            d.bOff.toLong() + d.countB.toLong() * 12 > d.blobOff ||
-            d.blobOff > bytes.size
-        ) {
-            notes.add("二进制分区越界：A=${d.aOff}/${d.countA} B=${d.bOff}/${d.countB} blob=${d.blobOff}")
+        val idx = buildIndex(d) ?: run {
+            notes.add("二进制分区越界或 A/B 表映射不合法：A=${d.aOff}/${d.countA} B=${d.bOff}/${d.countB} blob=${d.blobOff}")
             return Outcome.Unsupported
         }
 
@@ -102,39 +120,20 @@ internal object BinarySave {
             return Outcome.Unsupported
         }
 
-        val aToB = IntArray(d.countA) { -1 }
-        for (i in 0 until d.countB) {
-            val flags = d.entFlags(i)
-            if ((flags and 3) != 1) continue
-            val ai = (flags ushr 11) and 0x1ff
-            if (ai !in 0 until d.countA || aToB[ai] >= 0) {
-                notes.add("B 表对象节点映射不合法：条目 $i -> A$ai")
-                return Outcome.Unsupported
-            }
-            aToB[ai] = i
-        }
-        if (aToB.any { it < 0 }) {
-            notes.add("A 表里有节点在 B 表找不到对象键")
-            return Outcome.Unsupported
-        }
-
         val root = try {
-            parseObject(d, rootA, aToB)
+            parseObject(d, rootA, idx)
         } catch (t: Throwable) {
             notes.add("解析二进制树失败：${t.message ?: t.javaClass.simpleName}")
             return Outcome.Unsupported
         }
 
         // 引擎在空列表时会直接省略节点（0 MOD 档实测无 applied_ugcs_1_0）。不存在时非空写入则新建。
-        val defaultSource = if (updatePersistent) LOCAL_SOURCE else DLC_SOURCE
         val existingNode = root.children.firstOrNull { it.obj && it.key == nodeKey }
 
-        val old = existingNode?.children.orEmpty().mapNotNull { entry ->
-            val name = entry.children.firstOrNull { it.key == "name" }?.value
-                ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val source = entry.children.firstOrNull { it.key == "source" }?.value?.trim()
-                .orEmpty().ifBlank { defaultSource }
-            Entry(name, source)
+        val old = existingNode?.children.orEmpty().map { entry ->
+            val name = entry.children.firstOrNull { it.key == "name" }?.value ?: "?"
+            val source = entry.children.firstOrNull { it.key == "source" }?.value.orEmpty()
+            ModRef(name, source)
         }
 
         val wanted = SlotMods.keepMissing(old, requested, missingNames) { it.name }
@@ -192,9 +191,10 @@ internal object BinarySave {
             return Outcome.Unsupported
         }
 
-        val back = listNames(out, nodeKey)
-        if (back == null || back != wanted.map { it.name }) {
-            notes.add("重建后自检失败：读回 ${back?.size ?: -1} 个，期望 ${wanted.size} 个")
+        // 自检同时比对 name 和 source，而不只是数量或名字
+        val back = listRefs(out, nodeKey)
+        if (back != wanted) {
+            notes.add("重建后自检失败：读回 ${back?.size ?: -1} 项，期望 ${wanted.size} 项（name/source 或顺序不一致）")
             return Outcome.Unsupported
         }
 
@@ -211,25 +211,52 @@ internal object BinarySave {
         return if (out.contentEquals(bytes)) Outcome.Unchanged else Outcome.Changed(out)
     }
 
-    /** 按存档里的枚举顺序读出根下 [APPLIED] 的 mod 名，用于写回后自检 */
+    /** 按存档里的枚举顺序读出根下 [APPLIED] 的 mod 名（只取根的直接子节点）。 */
     fun appliedOrder(bytes: ByteArray): List<String>? = listNames(bytes, APPLIED)
 
-    /** 读出根下名为 [nodeKey] 的子列表（只取根的直接子节点，不会误读 presented_dlc 里的嵌套 dlc） */
-    fun listNames(bytes: ByteArray, nodeKey: String): List<String>? {
-        if (bytes.size < 0x40) return null
-        val d = Doc(bytes)
-        if (d.aOff < 0x40 || d.countA <= 0 || d.countB <= 0) return null
-        val root = (0 until d.countA).firstOrNull { d.nodeParent(it) == -1 } ?: return null
-        val listNode = (0 until d.countA).firstOrNull {
-            d.nodeParent(it) == root && d.keyAt(d.nodeName(it)) == nodeKey
-        } ?: return null
-        return (0 until d.countA)
-            .filter { d.nodeParent(it) == listNode }
-            .sortedBy { d.nodeName(it) }
-            .map { titleOf(d, d.nodeName(it), d.nodeSpan(it) + 1) ?: "?" }
+    /** 读出根下 [APPLIED] 的完整 `{name, source}` 有序列表；节点不存在返回 null。 */
+    fun appliedRefs(bytes: ByteArray): List<ModRef>? = listRefs(bytes, APPLIED)
+
+    /** 读出根下名为 [nodeKey] 的子列表 name（只取根的直接子节点，不会误读 presented_dlc 里的嵌套 dlc）。 */
+    fun listNames(bytes: ByteArray, nodeKey: String): List<String>? =
+        listRefs(bytes, nodeKey)?.map { it.name }
+
+    /**
+     * 读出根下 [nodeKey] 的 `{name, source}` 有序列表。
+     * 顺序按 A 表子节点在 B 表中的枚举顺序（与引擎反序列化游标一致；启动器写入时即 `0,1,2…`）。
+     */
+    /** 根下是否存在 [nodeKey] 子列表节点（用于区分「引擎省略空节点」与「结构损坏读不出」）。 */
+    fun hasListNode(bytes: ByteArray, nodeKey: String): Boolean {
+        if (bytes.size < 0x40) return false
+        return runCatching {
+            val d = Doc(bytes)
+            val idx = buildIndex(d) ?: return false
+            findListAi(d, nodeKey, idx) >= 0
+        }.getOrDefault(false)
     }
 
-    private data class Entry(val name: String, val source: String)
+    private fun findListAi(d: Doc, nodeKey: String, idx: Index): Int {
+        val rootA = (0 until d.countA).firstOrNull { d.nodeParent(it) == -1 } ?: return -1
+        return (0 until d.countA).firstOrNull {
+            d.nodeParent(it) == rootA && d.keyAt(d.nodeName(it)) == nodeKey
+        } ?: -1
+    }
+
+    fun listRefs(bytes: ByteArray, nodeKey: String): List<ModRef>? {
+        if (bytes.size < 0x40) return null
+        return runCatching {
+            val d = Doc(bytes)
+            val idx = buildIndex(d) ?: return null
+            val listAi = findListAi(d, nodeKey, idx)
+            if (listAi < 0) return null
+            val node = parseObject(d, listAi, idx)
+            node.children.map { entry ->
+                val name = entry.children.firstOrNull { it.key == "name" }?.value ?: "?"
+                val source = entry.children.firstOrNull { it.key == "source" }?.value.orEmpty()
+                ModRef(name, source)
+            }
+        }.getOrNull()
+    }
 
     private class Node(
         val key: String,
@@ -246,19 +273,18 @@ internal object BinarySave {
         var offset = 0
     }
 
-    private fun parseObject(d: Doc, ai: Int, aToB: IntArray): Node {
-        val bi = aToB[ai]
+    private fun parseObject(d: Doc, ai: Int, idx: Index): Node {
+        val bi = idx.aToB[ai]
         val node = Node(d.keyAt(bi), true, d.chunk(bi), d.entOff(bi) and 3)
         var cursor = bi + 1
         repeat(d.nodeCount(ai)) {
             if (cursor !in 0 until d.countB) throw IllegalStateException("子项越界 A$ai")
-            val flags = d.entFlags(cursor)
-            if ((flags and 3) == 1) {
-                val childAi = (flags ushr 11) and 0x1ff
-                if (childAi !in 0 until d.countA) {
-                    throw IllegalStateException("子对象越界 A$childAi")
+            val childAi = idx.biToAi[cursor]
+            if (childAi >= 0) {
+                if (childAi !in 0 until d.countA || d.nodeParent(childAi) != ai) {
+                    throw IllegalStateException("子对象越界或父指针不符 A$childAi")
                 }
-                node.children.add(parseObject(d, childAi, aToB))
+                node.children.add(parseObject(d, childAi, idx))
                 cursor += 1 + d.nodeSpan(childAi)
             } else {
                 node.children.add(
@@ -327,7 +353,9 @@ internal object BinarySave {
         }
         subtree(root)
 
-        if (countA > 511) throw IllegalStateException("对象节点超过 511 个")
+        // 注意：B 表 flags 里的 ai 可以完整存放（真实存档 >512 个对象时也是完整 ai<<11），
+        // 读取一律走 A 表 nameBi 反查（见 buildIndex），因此这里没有 511 上限。
+        if (countA > 100_000) throw IllegalStateException("对象节点数量异常：$countA")
 
         val blob = java.io.ByteArrayOutputStream(flat.size * 24)
         for (node in flat) {
@@ -373,15 +401,6 @@ internal object BinarySave {
         putU32(out, 0x38, blobBytes.size)
         putU32(out, 0x3c, blobOff)
         return out
-    }
-
-    /** 子项里的 `name` 值就是 project.xml 的 Title */
-    private fun titleOf(d: Doc, start: Int, len: Int): String? {
-        for (k in 0 until len) {
-            if (d.keyAt(start + k) != "name") continue
-            return d.valueString(start + k)
-        }
-        return null
     }
 
     private fun hash(s: String): Int {

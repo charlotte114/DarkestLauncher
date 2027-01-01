@@ -91,6 +91,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val saveSlots: List<SaveSlots.Slot> = emptyList(),
         /** 槽号 → 该存档自己的 MOD 状态（启用 id 有序列表 + 完整列表顺序） */
         val slotMods: Map<Int, SlotMods.State> = emptyMap(),
+        /** 最近一次打开/回前台/下拉同步检查后仍未同步的槽号 → 原因（空 = 全部已同步） */
+        val modSyncIssues: Map<Int, String> = emptyMap(),
+        /** 最近一次 MOD 同步检查时间戳（0 = 尚未检查） */
+        val modSyncCheckedAt: Long = 0L,
         /** 槽号 → 启用的 DLC id 列表（已有存档读 persist.game.json 根 dlc；新档读启动器预选） */
         val slotDlc: Map<Int, List<String>> = emptyMap(),
         /** 新档预填存档名（键为槽号） */
@@ -219,6 +223,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         loading = false, mods = emptyList(),
                         saveSlots = emptyList(), slotMods = emptyMap(), slotDlc = emptyMap(),
+                        modSyncIssues = emptyMap(),
                     )
                 }
                 return@launch
@@ -230,11 +235,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val hidden = repo.hideLegacyDisabled()
                 if (hidden > 0) DdLog.i(ctx, "mods", "启用过滤：隐藏 $hidden 个旧禁用目录")
                 val mods = repo.withCounts(scanMods(), _state.value.mods)
-                // 新建档前预选的 MOD：等存档文件建出来且游戏不在运行后，静默写进它自己的 persist.game.json
-                runCatching { flushSlotPresetsOnDisk(mods) }.onFailure { DdLog.e(ctx, "modorder", it) }
-                val groups = groupStore.also { it.invalidate() }.snapshot()
-                val slotInfo = SaveSlots.list()
-                val slotMods = computeAllSlotMods(mods, slotInfo, groups)
+                // 每次打开 / 回前台 / 下拉：检查所有已建档正式槽位的 MOD 是否与启动器显示配置同步。
+                // Save & Exit 回启动器会比 :nx 退出早约 300ms，先给最多 3 秒正常退出宽限；仍存活则只读检查不写盘。
+                val beforeGroups = groupStore.also { it.invalidate() }.snapshot()
+                val beforeSlots = SaveSlots.list()
+                val beforeSlotMods = computeAllSlotMods(mods, beforeSlots, beforeGroups)
+                val syncReport = try {
+                    if (gameProcessAlive()) {
+                        withTimeoutOrNull(3000L) {
+                            while (gameProcessAlive()) delay(100L)
+                        }
+                    }
+                    ModSyncCheck.runOnOpen(
+                        mods = mods,
+                        slotStates = beforeSlotMods,
+                        isGameRunning = { gameProcessAlive() },
+                        onPresetCleared = { slot -> groupStore.clearSlotPresets(slot) },
+                    ).also { DdLog.i(ctx, "modorder", it.summary) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    DdLog.e(ctx, "modorder", t)
+                    null
+                }
+                // 仅在确实改写了存档或清了已建档槽预设时重扫槽位；其余情况直接复用第一次结果，避免双倍 FUSE 读盘
+                val touchedSlots = syncReport != null && (
+                    syncReport.repaired.isNotEmpty() ||
+                        syncReport.alreadySynced.any { it in beforeGroups.slotPreset }
+                )
+                val groups = if (touchedSlots) groupStore.snapshot() else beforeGroups
+                val slotInfo = if (touchedSlots) SaveSlots.list() else beforeSlots
+                val slotMods = if (touchedSlots) computeAllSlotMods(mods, slotInfo, groups) else beforeSlotMods
                 val slotDlc = computeAllSlotDlc(slotInfo, groups)
                 val installed = DataPack.isInstalled(ctx)
                 SlotScanBundle(
@@ -247,8 +278,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     size = if (installed) DataPack.cachedSize(ctx) else 0L,
                     version = if (installed) DataPack.version(ctx) else null,
                     groups = groups,
+                    syncIssues = syncReport?.issues ?: emptyMap(),
                 )
             }
+            ensureActive()
             _state.update {
                 it.copy(
                     loading = false,
@@ -259,10 +292,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     groups = fast.groups,
                     saveSlots = fast.slots,
                     slotMods = fast.slotMods,
+                    modSyncIssues = fast.syncIssues,
+                    modSyncCheckedAt = System.currentTimeMillis(),
                     slotDlc = fast.slotDlc,
                     newSaveNames = readAllNewSaveNames(),
                     newSaveModes = readAllNewSaveModes(),
                 )
+            }
+            // 未同步问题弹窗按问题签名去重：同一未解决问题不会在连续刷新后重复轰炸
+            val issues = fast.syncIssues
+            if (issues.isNotEmpty()) {
+                val sig = issues.toSortedMap().entries.joinToString(";") { (k, v) -> "$k:$v" }
+                if (sig != lastSyncIssueSignature) {
+                    lastSyncIssueSignature = sig
+                    operationError(
+                        "检测到 MOD 配置与存档未同步：\n" +
+                            issues.entries.sortedBy { it.key }.joinToString("\n") { "存档 ${it.key + 1}：${it.value}" }
+                    )
+                }
+            } else {
+                lastSyncIssueSignature = null
             }
             DdLog.i(
                 ctx, "perf",
@@ -345,6 +394,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val size: Long,
         val version: String?,
         val groups: ModGroups.Snapshot,
+        val syncIssues: Map<Int, String> = emptyMap(),
     )
 
     /** 计算所有已知槽位各自的 MOD 状态（纯读内存里已有的 slot.meta，不额外扫盘）。 */
@@ -360,7 +410,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         SlotMods.resolve(
             mods = mods, hasSave = slot.hasSave, saveModNames = slot.meta.modNames,
             savedOrder = snap.slotOrderOf(slot.index), savedEnabled = snap.slotEnabledOf(slot.index),
-            presetDirty = slot.index in snap.slotPreset,
+            presetDirty = slot.index in snap.slotPreset, saveModRefs = slot.meta.modRefs,
         )
 
     private fun readSlotForEdit(index: Int): SaveSlots.Slot? {
@@ -441,37 +491,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * 新建存档时在启动器里预选了 MOD，但游戏里建出新档那一刻没有 `persist.game.json` 可写。
-     * 这里在回到启动器 / 刷新 / 启动前把还没落盘的预设静默写进对应槽位的存档文件，写完清除预设标记。
-     * 只在游戏进程退出后写，避免被运行中的引擎回写覆盖；不弹任何「同步」界面。
-     */
-    private suspend fun flushSlotPresetsOnDisk(mods: List<ModInfo>) {
-        val ctx = getApplication<Application>()
-        groupStore.invalidate()
-        val snap = groupStore.snapshot()
-        if (snap.slotPreset.none { SaveSlots.gameFile(it).isFile }) return
-        if (gameProcessAlive()) {
-            withTimeoutOrNull(3000L) {
-                while (gameProcessAlive()) delay(100L)
-            }
-        }
-        if (gameProcessAlive()) return
-        val byId = mods.associateBy { it.id }
-        val targets = groupStore.snapshot().slotPreset.filter { SaveSlots.gameFile(it).isFile }.sorted()
-        for (slot in targets) {
-            val ids = groupStore.snapshot().slotEnabledOf(slot) ?: continue
-            val orderedEnabled = ids.mapNotNull { byId[it] }
-            if (orderedEnabled.size != ids.size) continue
-            val r = runCatching { ModOrderSync.write(orderedEnabled, slot) }.getOrNull() ?: continue
-            DdLog.i(ctx, "modorder", "新建档预设 MOD 写入 slot=$slot ${r.summary}")
-            r.notes.forEach { DdLog.i(ctx, "modorder", "  $it") }
-            if (r.saves > 0 && r.skipped.isEmpty()) {
-                if (!groupStore.clearSlotPresets(slot)) operationError("无法更新存档 ${slot + 1} 的预设状态。")
-            }
-        }
-        groupStore.invalidate()
-    }
+    /** 上次已弹窗提示过的未同步问题签名（避免连续刷新重复弹同一个错） */
+    private var lastSyncIssueSignature: String? = null
 
     /**
      * 这里只返回启动器自己的版本。
@@ -784,13 +805,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 DdLog.i(ctx, "modorder", write.summary)
                 write.notes.forEach { DdLog.i(ctx, "modorder", it) }
                 if (write.skipped.isNotEmpty()) {
-                    operationError("存档 ${slot + 1} 的 MOD 保存失败。")
+                    operationError("存档 ${slot + 1} 的 MOD 保存失败" + (write.reason?.let { "：$it" } ?: ""))
                     publishSlot(slot)
                     return@withContext
                 }
             }
-            // 只在实际发起建档时标记待写，避免草稿覆盖后来导入的同槽存档。
-            if (!groupStore.setSlotMods(slot, next, pending = false)) {
+            // 已建档且已写盘（或仅调未启用项显示顺序）→ 非预设；未建档 → 记入 slotPreset 待写，
+            // 建档后回启动器刷新会自动补写（导入/还原存档前本就会先 clearSlotPresets，不会污染导入档）。
+            if (!groupStore.setSlotMods(slot, next, pending = !target.hasSave)) {
                 operationError("无法保存 MOD 预设和列表顺序。")
             }
             publishSlot(slot)
@@ -3087,14 +3109,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     newSave = NewSaveDraft(name, mode, dlc)
                 }
             }
-            // 直达某个存档：只用这个存档启用的 MOD（目录可见性 = 该存档启用集合，
-            // 这样游戏进程内扫描、贴图/侧栏、预转换和 persist.game.json 完全一致）。
-            // 普通启动到游戏菜单：把各存档用到的 MOD 合集都放开，玩家在菜单里选哪个档都能读到它需要的 MOD。
-            val targetEnabledIds: Set<String> = if (directSlot != null) {
-                (slotMap[directSlot]?.enabledIds ?: emptyList()).toSet()
-            } else {
-                slots.filter { it.hasSave }.flatMap { slotMap.getValue(it.index).enabledIds }.toSet()
+            // 目录可见性范围：直达 = 目标槽启用集合；普通菜单启动 = 正式槽位（含空槽预设）启用并集，
+            // 这样无论直达还是菜单里手动选档/建档，需要的 MOD 都已在本次进程启动时登记。
+            val launchPlan = SlotMods.planLaunchModSync(
+                directSlot = directSlot,
+                existingIndices = slots.filter { it.hasSave }.map { it.index },
+                slotMap = slotMap,
+                configuredNewSlots = (snap.slotEnabled.keys + snap.slotPreset).toSet(),
+            )
+            val targetEnabledIds: Set<String> = launchPlan.visibleIds
+            // 在改动任何目录名之前先校验启用集合可写（空 Title / 重复 Title 明确拦截并说明原因）
+            val earlyById = scannedBefore.associateBy { it.id }
+            val earlyEnabledMods = targetEnabledIds.map { id ->
+                earlyById[id] ?: throw IllegalStateException("MOD 库已变化，请刷新后重试。")
             }
+            SlotMods.validateWritableMods(earlyEnabledMods)?.let { throw IllegalStateException(it) }
             val targetOrderIds: List<String> = if (directSlot != null) {
                 slotMap[directSlot]?.orderIds.orEmpty()
             } else {
@@ -3188,23 +3217,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (verifyExisting) settings.edit().putString("engine_verified_install", installKey).apply()
             textures.record(ctx)
             stage("画面")
+            // 启动前按 launchPlan 落盘：直达只写目标已建档槽；普通菜单启动把所有已建档正式槽位都规范化写入
+            // （顺带修复 Steam/旧 source、脏预设落盘），保证游戏进程内读到的 applied_ugcs 与启动器一致。
+            val byIdNow = mods.associateBy { it.id }
             if (directSlot != null) {
-                // 直达进档前把该存档的启用与顺序写进它自己的 persist.game.json；新档还没文件则留作预设。
                 val target = slotMap.getValue(directSlot)
                 check(enabled.map { it.id } == target.enabledIds && enabled.all { it.enabled }) {
                     "MOD 库已变化，请刷新后重试。"
                 }
-                if (newSave == null) {
-                    val write = ModOrderSync.write(enabled, directSlot, target.missingNames)
-                    DdLog.i(ctx, "modorder", write.summary)
-                    write.notes.forEach { DdLog.i(ctx, "modorder", it) }
-                    check(write.skipped.isEmpty()) { "存档 ${directSlot + 1} 的 MOD 保存失败。" }
-                } else {
-                    check(!SaveSlots.gameFile(directSlot).exists()) { "该存档已存在，请刷新后重试。" }
+            } else {
+                check(enabled.map { it.id }.toSet() == targetEnabledIds && enabled.all { it.enabled }) {
+                    "MOD 目录启用状态与目标不一致，请刷新后重试。"
                 }
-                check(groupStore.setSlotMods(directSlot, target, pending = newSave != null)) { "无法保存 MOD 配置。" }
             }
-            newModTitles = ArrayList(ordered.filter { it.id in targetEnabledIds }.map { m -> m.title.ifBlank { m.id } })
+            for (w in launchPlan.diskWrites) {
+                val list = w.enabledIds.map { id ->
+                    byIdNow[id] ?: throw IllegalStateException("MOD 库已变化，请刷新后重试。")
+                }
+                check(list.all { it.enabled }) { "MOD 目录启用失败，请检查文件权限后重试。" }
+                val write = ModOrderSync.write(list, w.slot, w.missingNames)
+                DdLog.i(ctx, "modorder", write.summary)
+                write.notes.forEach { DdLog.i(ctx, "modorder", it) }
+                check(write.skipped.isEmpty()) {
+                    "存档 ${w.slot + 1} 的 MOD 保存失败" + (write.reason?.let { "：$it" } ?: "")
+                }
+                check(groupStore.setSlotMods(w.slot, slotMap.getValue(w.slot), pending = false)) {
+                    "无法保存 MOD 配置。"
+                }
+            }
+            if (directSlot != null && newSave != null) {
+                check(!SaveSlots.gameFile(directSlot).exists()) { "该存档已存在，请刷新后重试。" }
+            }
+            for (slot in launchPlan.pendingAfterLaunch.sorted()) {
+                // 直达新槽必标待写；普通启动只对尚不存在文件的槽位保持待写（不覆盖启动间隙出现的文件）
+                if (directSlot != null || !SaveSlots.gameFile(slot).exists()) {
+                    check(groupStore.setSlotMods(slot, slotMap.getValue(slot), pending = true)) {
+                        "无法保存 MOD 配置。"
+                    }
+                }
+            }
+            newModTitles = ArrayList(ordered.filter { it.id in targetEnabledIds }.map { m -> m.title })
+            DdLog.i(
+                ctx, "modorder",
+                "启动前强制同步完成：核对写入槽位 " +
+                    launchPlan.diskWrites.joinToString("、") { "${it.slot + 1}(${it.enabledIds.size}个)" } +
+                    "，待建档预设 ${launchPlan.pendingAfterLaunch.sorted()}，磁盘放开 MOD ${targetEnabledIds.size} 个",
+            )
             stage("MOD落盘")
             crashCheckJob?.join()
             // 会话记录按本次目标存档的启用集合记录（磁盘可见性已经一致，copy 只为顺序精确对应优先级）

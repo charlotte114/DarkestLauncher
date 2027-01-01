@@ -1,16 +1,28 @@
 package moe.ddlauncher
 
+import org.xml.sax.Attributes
+import org.xml.sax.InputSource
+import org.xml.sax.helpers.DefaultHandler
 import java.io.File
+import java.io.StringReader
+import javax.xml.parsers.SAXParserFactory
 
 /**
  * Darkest Dungeon 的 project.xml 读写。
- * 移植层自己用的就是宽松的标签抽取（xmlTag），这里保持一致：
- * 损坏/残缺的 xml 也尽量把能读的字段读出来，而不是直接抛异常。
+ *
+ * 游戏 native 端用真正的 XML 解析器读取 `<Title>` 并原样登记为 MOD name（`strlcpy(..., 128)`），
+ * 所以这里用标准 SAX XML 解析器取字段：支持 `<Title >`、标签属性、CDATA、数字字符引用（`&#32;` 等）、
+ * 命名实体，按 XML 规范做 EOL 归一化（`\r\n`/`\r` → `\n`）且 `<Title>` 不 trim。
+ *
+ * 容错：MOD 清单有时被截断。SAX 遇到未闭合尾部标签抛异常时，**保留此前已闭合读出的字段**
+ * （例如 `<Title>` 已闭合、后面的 `<ItemDescription>` 截断），未闭合字段留空，绝不抛异常打断扫描。
  */
 object ProjectXml {
 
-    private val TAGS_BLOCK = Regex("<Tags>([\\s\\S]*?)</Tags>")
-    private val ANY_MARKUP = Regex("<[^>]+>")
+    private val FIELD_TAGS = setOf(
+        "Title", "Language", "ItemDescriptionShort", "PreviewIconFile",
+        "VersionMajor", "VersionMinor", "PublishedFileId", "Tags", "ItemDescription",
+    )
 
     data class Meta(
         val title: String = "",
@@ -23,7 +35,7 @@ object ProjectXml {
         val raw: String = "",
     )
 
-    /** 读文本：兼容 UTF-16（工坊里不少 PC mod 的 project.xml 是 UTF-16）+ 无 BOM 的 UTF-8 */
+    /** 读文本：兼容 UTF-8（含 BOM）、UTF-16LE/BE（含 BOM 或可由 NUL 分布判断的无 BOM） */
     fun readText(file: File): String = readText(file.readBytes())
 
     fun readText(bytes: ByteArray): String {
@@ -32,71 +44,111 @@ object ProjectXml {
             val b1 = bytes[1].toInt() and 0xFF
             if (b0 == 0xFF && b1 == 0xFE) return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
             if (b0 == 0xFE && b1 == 0xFF) return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
-            if (b0 == 0xEF && b1 == 0xBB && bytes.size > 3) {
+            if (b0 == 0xEF && b1 == 0xBB && bytes.size >= 3) {
                 return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
             }
         }
-        if (bytes.isNotEmpty() && bytes.take(128).count { it == 0.toByte() } > 8) {
-            return String(bytes, Charsets.UTF_16LE)
+        val sample = minOf(bytes.size, 128)
+        val zeros = bytes.take(sample).count { it == 0.toByte() }
+        if (zeros > 8) {
+            // ASCII 字符在 UTF-16LE 里零字节在奇数位（高字节），在 UTF-16BE 里零字节在偶数位
+            var evenZeros = 0
+            var oddZeros = 0
+            for (i in 0 until sample step 2) if (bytes[i] == 0.toByte()) evenZeros++
+            for (i in 1 until sample step 2) if (bytes[i] == 0.toByte()) oddZeros++
+            return if (evenZeros > oddZeros) String(bytes, Charsets.UTF_16BE) else String(bytes, Charsets.UTF_16LE)
         }
         return String(bytes, Charsets.UTF_8)
     }
 
-    private fun unescape(s: String): String = s
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-
-    /**
-     * 逐字段抽取，而不是「匹配任意标签」：
-     * 外层 <project> 会把整个文件包住，通用的 <tag>...</tag> 正则会把内容全吞掉。
-     */
-    private fun tagRaw(text: String, name: String): String {
-        // 字段名均为固定文本，直接找第一对标签，避免每读一个 MOD 都重新编译多条正则。
-        val start = text.indexOf("<$name>")
-        if (start < 0) return ""
-        val from = start + name.length + 2
-        val end = text.indexOf("</$name>", from)
-        return if (end < 0) "" else text.substring(from, end)
-    }
-
-    private fun tag(text: String, name: String): String = tagRaw(text, name).trim()
-
     fun meta(text: String): Meta {
-        val tags = TAGS_BLOCK.findAll(text)
-            .flatMap { it.groupValues[1].split(',', ';').asSequence() }
-            .map { unescape(ANY_MARKUP.replace(it, "")).trim() }
-            .filter { it.isNotEmpty() && it.length < 48 }
-            .distinct()
-            .toList()
+        val fields = parseClosedFields(text)
 
-        val major = tag(text, "VersionMajor")
-        val minor = tag(text, "VersionMinor")
+        val title = (fields["Title"] ?: "")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n') // SAX 已按规范归一化为 \n，这里只做兜底且保留 \n（不改成空格）
+
+        val major = fields["VersionMajor"].orEmpty().trim()
+        val minor = fields["VersionMinor"].orEmpty().trim()
         val version = when {
             major.isNotEmpty() && minor.isNotEmpty() -> "$major.$minor"
             major.isNotEmpty() -> major
             else -> ""
         }
 
-        val icon = tag(text, "PreviewIconFile").takeIf { it.isNotEmpty() }
+        val icon = fields["PreviewIconFile"].orEmpty().trim().takeIf { it.isNotEmpty() }
+
+        val tags = fields["Tags"].orEmpty()
+            .split(',', ';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.length < 48 }
+            .distinct()
 
         return Meta(
-            // 游戏按 project.xml 里的原始 Title 登记 mod，末尾空格也不能丢；
-            // 之前这里 trim() 会让带尾空格的 mod 在存档里匹配不上。
-            title = unescape(tagRaw(text, "Title"))
-                .replace("\r\n", "\n")
-                .replace('\r', '\n')
-                .replace('\n', ' '),
+            // 游戏按 project.xml 里的原始 Title 文本登记 mod：不去 trim 首尾空格，也不把换行改空格
+            title = title,
             version = version,
-            workshopId = tag(text, "PublishedFileId").takeUnless { it == "0" || it.isBlank() } ?: "",
-            language = tag(text, "Language"),
+            workshopId = fields["PublishedFileId"].orEmpty().trim().takeUnless { it.isEmpty() || it == "0" } ?: "",
+            language = fields["Language"].orEmpty().trim(),
             tags = tags,
-            description = unescape(tag(text, "ItemDescription")).trim(),
+            description = fields["ItemDescription"].orEmpty().trim(),
             previewIcon = icon,
             raw = text,
         )
+    }
+
+    /** 解析 `<project>` 直接子字段中**已经闭合**的项（同名只取第一个，与旧行为一致）。 */
+    private fun parseClosedFields(text: String): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        try {
+            val factory = SAXParserFactory.newInstance().apply {
+                isNamespaceAware = false
+                // Android 部分 SAXParserFactory 实现未覆写 setXIncludeAware（抛 UnsupportedOperationException），
+                // 必须单独兜底，不能让它中断整个解析导致所有字段读成空。
+                runCatching { isXIncludeAware = false }
+            }
+            runCatching { factory.setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+            runCatching { factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            val parser = factory.newSAXParser()
+            val handler = object : DefaultHandler() {
+                private var depth = 0
+                private var rootProject = false
+                private var activeTag: String? = null
+                private val activeText = StringBuilder()
+
+                override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                    depth++
+                    val tag = qName.takeIf { !it.isNullOrEmpty() } ?: localName.orEmpty()
+                    if (depth == 1) {
+                        rootProject = tag == "project"
+                    } else if (depth == 2 && rootProject && tag in FIELD_TAGS && tag !in out && activeTag == null) {
+                        activeTag = tag
+                        activeText.setLength(0)
+                    }
+                }
+
+                override fun characters(ch: CharArray?, start: Int, length: Int) {
+                    if (activeTag != null && ch != null && start >= 0 && length > 0 && start + length <= ch.size) {
+                        activeText.append(ch, start, length)
+                    }
+                }
+
+                override fun endElement(uri: String?, localName: String?, qName: String?) {
+                    val tag = qName.takeIf { !it.isNullOrEmpty() } ?: localName.orEmpty()
+                    if (depth == 2 && activeTag != null && tag == activeTag) {
+                        if (tag !in out) out[tag] = activeText.toString()
+                        activeTag = null
+                    }
+                    if (depth > 0) depth--
+                }
+            }
+            parser.parse(InputSource(StringReader(text)), handler)
+        } catch (_: Exception) {
+            // 截断/不完整的 XML：返回异常发生前已闭合字段即可
+        }
+        return out
     }
 
     /** 缺 project.xml 的 mod 由启动器补一个，字段与移植层自己生成的完全一致，保证被识别 */

@@ -150,7 +150,9 @@ class ModRepo {
             description = meta.description,
             iconFile = icon,
             iconVersion = iconVersion,
-            enabled = xml == on,
+            // 运行时跳过顶层点开头的目录：隐藏目录里即便残留 project.xml 也绝不能算已启用，
+            // 否则启动前目录对齐会因 m.enabled == want 而跳过恢复目录名。
+            enabled = !hiddenByLauncher(dir) && xml == on,
             prepared = prepared,
             fileCount = files,
             sizeBytes = bytes,
@@ -182,7 +184,9 @@ class ModRepo {
                 val targetOff = File(visible, "project.xml.off")
                 if (targetOn.isFile || (targetOff.isFile && targetOff.renameTo(targetOn))) true
                 else {
-                    info.dir.renameTo(visible)
+                    // 此时目录已经从 info.dir 改名到 visible：必须把 visible 改回原路径，
+                    // 用 info.dir.renameTo(visible) 永远不可能成功（旧路径已不存在）。
+                    if (visible.isDirectory && !info.dir.exists()) runCatching { visible.renameTo(info.dir) }
                     false
                 }
             }

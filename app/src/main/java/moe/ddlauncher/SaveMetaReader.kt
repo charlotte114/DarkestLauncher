@@ -35,6 +35,8 @@ object SaveMetaReader {
         /** 根下 `dlc` 列表的 name 项（该存档启用的 DLC id） */
         val dlcNames: List<String> = emptyList(),
         val sizeBytes: Long = 0L,
+        /** 根下 `applied_ugcs_1_0` 的完整 `{name, source}` 有序列表（保留 source 供精确匹配判断） */
+        val modRefs: List<ModRef> = emptyList(),
     ) {
         /** 地点展示文本（与引擎 SetupProfile 一致：副本中显示区域名，否则显示小镇） */
         val areaLabel: String
@@ -103,6 +105,7 @@ object SaveMetaReader {
         var playTimeSec = -1L
         var dateTime = ""
         var modNames = emptyList<String>()
+        var modRefs = emptyList<ModRef>()
         var dlcNames = emptyList<String>()
 
         if (gameFile.isFile && gameFile.length() in 1..32L * 1024 * 1024) {
@@ -119,8 +122,9 @@ object SaveMetaReader {
                     val pt = base.optDouble("totalelapsed", -1.0)
                     if (!pt.isNaN() && pt >= 0) playTimeSec = pt.toLong()
                     dateTime = base.optString("date_time", "").cleanText()
-                    val applied = base.optJSONObject("applied_ugcs_1_0") ?: root.optJSONObject("applied_ugcs_1_0")
-                    modNames = jsonModNames(applied)
+                    val applied = base.optJSONObject("applied_ugcs_1_0")
+                    modRefs = jsonModRefs(applied)
+                    modNames = modRefs.map { it.name }
                     dlcNames = jsonModNames(base.optJSONObject("dlc"))
                 }
             } else if (bytes != null) {
@@ -137,7 +141,8 @@ object SaveMetaReader {
                         if (!f.isNaN() && f.isFinite() && f >= 0) playTimeSec = f.toLong()
                     }
                     dateTime = tree.stringAt(tree.scalarChild(root, "date_time"))?.cleanText().orEmpty()
-                    modNames = runCatching { BinarySave.appliedOrder(bytes).orEmpty() }.getOrDefault(emptyList())
+                    modRefs = runCatching { BinarySave.appliedRefs(bytes).orEmpty() }.getOrDefault(emptyList())
+                    modNames = modRefs.map { it.name }
                     dlcNames = runCatching { BinarySave.listNames(bytes, "dlc").orEmpty() }.getOrDefault(emptyList())
                 }
             }
@@ -147,6 +152,7 @@ object SaveMetaReader {
         if (previousProgress != null) return previousProgress.copy(
             estateName = estateName, inRaid = inRaid, dungeonKey = dungeonKey, gameMode = gameMode,
             playTimeSec = playTimeSec, dateTime = dateTime, modNames = modNames, dlcNames = dlcNames,
+            modRefs = modRefs,
         )
 
         val week = readWeekFromLog(File(dir, "persist.campaign_log.json"))
@@ -189,6 +195,7 @@ object SaveMetaReader {
             modNames = modNames,
             dlcNames = dlcNames,
             sizeBytes = size,
+            modRefs = modRefs,
         )
     }
 
@@ -247,14 +254,26 @@ object SaveMetaReader {
         else -> null
     }
 
-    private fun jsonModNames(applied: org.json.JSONObject?): List<String> {
+    private fun jsonModNames(applied: org.json.JSONObject?): List<String> =
+        jsonModRefs(applied).map { it.name }
+
+    private fun jsonModRefs(applied: org.json.JSONObject?): List<ModRef> {
         if (applied == null) return emptyList()
         val keys = applied.keys().asSequence().toList().sortedWith { a, b ->
             val ia = a.toIntOrNull()
             val ib = b.toIntOrNull()
-            if (ia != null && ib != null) ia.compareTo(ib) else a.compareTo(b)
+            when {
+                ia != null && ib != null -> ia.compareTo(ib)
+                ia != null -> -1
+                ib != null -> 1
+                else -> a.compareTo(b)
+            }
         }
-        return keys.mapNotNull { k -> applied.optJSONObject(k)?.optString("name")?.takeIf { it.isNotBlank() } }
+        return keys.mapNotNull { k ->
+            val obj = applied.optJSONObject(k) ?: return@mapNotNull null
+            val name = obj.optString("name").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            ModRef(name, obj.optString("source", ""))
+        }
     }
 
     private fun String.cleanText(): String =

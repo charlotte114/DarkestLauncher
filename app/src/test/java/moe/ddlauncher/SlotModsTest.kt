@@ -102,13 +102,93 @@ class SlotModsTest {
     }
 
     @Test
-    fun mapNamesToIdsMatchesTitleFallbackAndDedups() {
+    fun mapNamesToIdsMatchesExactTitleOnlyWithoutFolderOrTrimFallback() {
         val mods = listOf(mod("dirA", "Title A"), mod("dirB", "Title B"), mod("emptyTitle", ""))
+        val missing = mutableListOf<String>()
         val ids = SlotMods.mapNamesToIds(
-            listOf("Title B", "Title A", "Title B", "missing_mod", "dirA", "emptyTitle"),
-            mods,
+            listOf("Title B", "Title A", "Title B", "missing_mod", "dirA", "emptyTitle", "Title A "),
+            mods, missing,
         )
-        assertEquals(listOf("dirB", "dirA", "emptyTitle"), ids)
+        // 目录名 id、空 Title 的目录名兜底、带尾空格不匹配 Title 的字符串都不会误映射
+        assertEquals(listOf("dirB", "dirA"), ids)
+        assertEquals(listOf("missing_mod", "dirA", "emptyTitle", "Title A "), missing)
+    }
+
+    @Test
+    fun trimCollisionMappingIsDeterministicAndIndependentOfPhysicalVisibilityOrder() {
+        val tA = mod("dirA", "Foo ", enabled = true)
+        val tB = mod("dirB", "Foo", enabled = false)
+        // 存档 name="Foo" 精确匹配 B 的 Title；即使 A 排在列表前或 A 物理启用 B 隐藏，也不能错给 A
+        for (order in listOf(listOf(tA, tB), listOf(tB, tA))) {
+            assertEquals(listOf("dirB"), SlotMods.mapNamesToIds(listOf("Foo"), order))
+            assertEquals(listOf("dirA"), SlotMods.mapNamesToIds(listOf("Foo "), order))
+        }
+        // 交换物理可见状态后结果不变
+        val tBVisible = tB.copy(enabled = true)
+        val tAHidden = tA.copy(enabled = false)
+        assertEquals(listOf("dirB"), SlotMods.mapNamesToIds(listOf("Foo"), listOf(tAHidden, tBVisible)))
+    }
+
+    @Test
+    fun dirtyPresetStillComputesMissingNamesSoSaveKeepsUninstalledRefs() {
+        val mods = listOf(mod("a", "Alpha"), mod("b", "Beta"))
+        val st = SlotMods.resolve(
+            mods = mods, hasSave = true, saveModNames = listOf("LostMod", "Alpha"),
+            savedOrder = listOf("b"), savedEnabled = listOf("b"), presetDirty = true,
+        )
+        assertEquals(listOf("b"), st.enabledIds)
+        assertEquals(listOf("LostMod"), st.missingNames)
+    }
+
+    @Test
+    fun keepMissingNeverDuplicatesRequestedOrAlreadyKeptNames() {
+        val old = listOf("Lost", "A", "Lost")
+        val merged = SlotMods.keepMissing(old, listOf("B", "Lost"), setOf("Lost", "A")) { it }
+        // requested 已有 B、Lost（不重复插 Lost）；A 作为缺失项在 old 索引 1 处插入一次
+        assertEquals(listOf("B", "A", "Lost"), merged)
+    }
+
+    @Test
+    fun planLaunchModSyncCoversDirectAndMenuLaunchSemantics() {
+        val s0 = SlotMods.State(enabledIds = listOf("a"), orderIds = listOf("a", "b"), missingNames = listOf("Lost0"))
+        val s1 = SlotMods.State(enabledIds = listOf("b"), orderIds = listOf("b"))
+        val s2New = SlotMods.State(enabledIds = listOf("c"), orderIds = listOf("c"))
+        val map = mapOf(0 to s0, 1 to s1, 2 to s2New)
+
+        // 直达已建档：只放开目标槽集合，写目标槽并清预设，不标待写
+        val directExisting = SlotMods.planLaunchModSync(
+            directSlot = 0, existingIndices = listOf(0, 1), slotMap = map, configuredNewSlots = setOf(2),
+        )
+        assertEquals(setOf("a"), directExisting.visibleIds)
+        assertEquals(
+            listOf(SlotMods.LaunchModPlan.TargetWrite(0, listOf("a"), listOf("Lost0"))),
+            directExisting.diskWrites,
+        )
+        assertEquals(emptySet<Int>(), directExisting.pendingAfterLaunch)
+
+        // 直达未建档：不写文件、目录只放该预设、标待写
+        val directNew = SlotMods.planLaunchModSync(
+            directSlot = 2, existingIndices = listOf(0, 1), slotMap = map,
+        )
+        assertEquals(setOf("c"), directNew.visibleIds)
+        assertTrue(directNew.diskWrites.isEmpty())
+        assertEquals(setOf(2), directNew.pendingAfterLaunch)
+
+        // 普通菜单启动：放开所有槽位（含空槽预设）并集；把所有已建档正式槽写盘规范化；
+        // 只给“用户显式配置过的空槽”保持待写，未配置空槽绝不能被打上全关预设
+        val menu = SlotMods.planLaunchModSync(
+            directSlot = null, existingIndices = listOf(0, 1), slotMap = map,
+            configuredNewSlots = setOf(2),
+        )
+        assertEquals(setOf("a", "b", "c"), menu.visibleIds)
+        assertEquals(listOf(0, 1), menu.diskWrites.map { it.slot })
+        assertEquals(setOf(2), menu.pendingAfterLaunch)
+
+        val menuUnconfiguredNew = SlotMods.planLaunchModSync(
+            directSlot = null, existingIndices = listOf(0, 1), slotMap = map,
+            configuredNewSlots = emptySet(),
+        )
+        assertEquals(emptySet<Int>(), menuUnconfiguredNew.pendingAfterLaunch)
     }
 
     @Test

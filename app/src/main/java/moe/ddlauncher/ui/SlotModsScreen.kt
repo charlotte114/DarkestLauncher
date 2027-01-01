@@ -275,6 +275,15 @@ fun ModManagementScreen(
                         if (missing.isNotEmpty()) {
                             item { TextButton(onClick = { showMissing = true }) { Text("缺少 ${missing.size} 个 MOD") } }
                         }
+                        state.modSyncIssues[slotIndex]?.let { issue ->
+                            item(key = "mod-sync-issue") {
+                                Text(
+                                    "MOD 未同步到存档：$issue",
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
                     } else if (library) {
                         item(key = "tools") {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
