@@ -249,7 +249,7 @@ fun SaveSlotsSection(
                         SlotMenu(slot, actions, enabled)
                     }
                     SlotStats(slot)
-                    val missing = mods?.missingNames?.size ?: 0
+                    val missing = mods?.missingRefs?.size ?: 0
                     if (missing > 0) {
                         Text("缺少 $missing 个 MOD", color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
                     }
@@ -263,7 +263,8 @@ fun SaveSlotsSection(
                         ) {
                             ToolGlyphIcon(ToolGlyph.Sliders, MaterialTheme.colorScheme.onSecondaryContainer, 18.dp)
                             Spacer(Modifier.width(6.dp))
-                            Text("MOD ${mods?.enabledIds?.size ?: slot.modCount} · DLC ${state.slotDlc[slot.index].orEmpty().size}")
+                            if (slot.meta.config == null) Text("配置读取失败")
+                            else Text("MOD ${mods?.enabledIds?.size ?: slot.modCount} · DLC ${state.slotDlc[slot.index].orEmpty().size}")
                         }
                         Button(
                             onClick = { onLaunchSlot(slot.index) },

@@ -62,11 +62,8 @@ object ProjectXml {
     }
 
     fun meta(text: String): Meta {
-        val fields = parseClosedFields(text)
-
-        val title = (fields["Title"] ?: "")
-            .replace("\r\n", "\n")
-            .replace('\r', '\n') // SAX 已按规范归一化为 \n，这里只做兜底且保留 \n（不改成空格）
+        val tagBlocks = mutableListOf<String>()
+        val fields = parseClosedFields(text, tagBlocks)
 
         val major = fields["VersionMajor"].orEmpty().trim()
         val minor = fields["VersionMinor"].orEmpty().trim()
@@ -78,15 +75,15 @@ object ProjectXml {
 
         val icon = fields["PreviewIconFile"].orEmpty().trim().takeIf { it.isNotEmpty() }
 
-        val tags = fields["Tags"].orEmpty()
-            .split(',', ';')
+        val tags = tagBlocks
+            .flatMap { it.split(',', ';') }
             .map { it.trim() }
             .filter { it.isNotEmpty() && it.length < 48 }
             .distinct()
 
         return Meta(
-            // 游戏按 project.xml 里的原始 Title 文本登记 mod：不去 trim 首尾空格，也不把换行改空格
-            title = title,
+            // SAX 已归一化原文换行，保留标题空白和 &#13; 引用的回车。
+            title = fields["Title"].orEmpty(),
             version = version,
             workshopId = fields["PublishedFileId"].orEmpty().trim().takeUnless { it.isEmpty() || it == "0" } ?: "",
             language = fields["Language"].orEmpty().trim(),
@@ -97,8 +94,8 @@ object ProjectXml {
         )
     }
 
-    /** 解析 `<project>` 直接子字段中**已经闭合**的项（同名只取第一个，与旧行为一致）。 */
-    private fun parseClosedFields(text: String): Map<String, String> {
+    /** 只读 `<project>` 下已闭合的直接子元素。收集所有 `<Tags>`，其他字段只取首个。 */
+    private fun parseClosedFields(text: String, tagBlocks: MutableList<String>): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         try {
             val factory = SAXParserFactory.newInstance().apply {
@@ -138,7 +135,8 @@ object ProjectXml {
                 override fun endElement(uri: String?, localName: String?, qName: String?) {
                     val tag = qName.takeIf { !it.isNullOrEmpty() } ?: localName.orEmpty()
                     if (depth == 2 && activeTag != null && tag == activeTag) {
-                        if (tag !in out) out[tag] = activeText.toString()
+                        if (tag == "Tags") tagBlocks.add(activeText.toString())
+                        else out[tag] = activeText.toString()
                         activeTag = null
                     }
                     if (depth > 0) depth--

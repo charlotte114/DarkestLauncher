@@ -148,9 +148,8 @@ object SlotSaveRepo {
                         val rel = full.removePrefix(prefix)
                         if (rel.isEmpty()) continue
                         if (!isSafeRel(rel)) throw IllegalArgumentException("压缩包含非法路径：$full")
-                        val leaf = rel.substringAfterLast('/')
-                        // 游戏自身的备份在 profile_N/backup/ 下，必须保留；跳过未写完的临时文件与 .old 残骸。
-                        if (leaf.endsWith(".tmp") || leaf.endsWith(".old")) continue
+                        // 保留 profile_N/backup/ 下的游戏备份，跳过未写完的文件。
+                        if (SaveSlots.isTransientFile(rel)) continue
                         // prefix 为空（压缩包根目录直接是存档文件）时，绝不把全局共享文件塞进槽位目录。
                         if (prefix.isEmpty() && (rel == "persist.options.json" || rel == "global.json")) continue
                         val ze = ZipEntry(rel)

@@ -20,6 +20,31 @@ class ProjectXmlTest {
         assertEquals("\nline", titleOf("<Title>\r\nline</Title>"))
     }
 
+    @Test fun titleNormalizesLiteralLineEndingsButPreservesCharacterReferences() {
+        val title = titleOf("<Title> \tA\rB\r\nC&#13;D&#xD;&#10; </Title>")
+        assertEquals(" \tA\nB\nC\rD\r\n ", title)
+    }
+
+    @Test fun repeatedTagsCombineInOrderWhileOtherFieldsKeepFirstValue() {
+        val xml = """<project>
+            <Title> First </Title><Language>english</Language>
+            <Tags/>
+            <Tags> Hero, A &amp; B; Hero </Tags>
+            <Other><Tags>Nested</Tags></Other>
+            <Tags lang="zh"><![CDATA[地图 & 城镇]]>; A &#38; B, , ${"x".repeat(48)}</Tags>
+            <Title>Second</Title><Language>french</Language>
+        </project>"""
+        val meta = ProjectXml.meta(xml)
+        assertEquals(listOf("Hero", "A & B", "地图 & 城镇"), meta.tags)
+        assertEquals(" First ", meta.title)
+        assertEquals("english", meta.language)
+    }
+
+    @Test fun truncatedTagsKeepOnlyPreviouslyClosedBlocks() {
+        val xml = "<project><Tags>First</Tags><Tags>Second</Tags><Tags>Third, Fourth"
+        assertEquals(listOf("First", "Second"), ProjectXml.meta(xml).tags)
+    }
+
     @Test fun firstTitleWinsAndUnclosedTitleIsNotHalfMatched() {
         assertEquals("First", titleOf("<Title>First</Title><Title>Second</Title>"))
         assertEquals("unclosed", ProjectXml.meta("<project><Title>unclosed</Title>").title)

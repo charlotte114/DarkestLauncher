@@ -47,6 +47,7 @@ class SnapshotStoreTest {
         val source = zip(
             "__MACOSX/._ignored" to "metadata",
             "Android/data/com.darkestdungeon/files/nx/save/$game" to "new",
+            "Android/data/com.darkestdungeon/files/nx/save/$game.launcher-tmp" to "incomplete",
             "Android/data/com.darkestdungeon/files/nx/save/persist.options.json" to "options",
         )
         val s = store()
@@ -54,6 +55,7 @@ class SnapshotStoreTest {
         assertArrayEquals(source.readBytes(), imported.readBytes())
         assertEquals(imported, s.list().first())
         assertEquals("new", old.readText())
+        assertFalse(File(live, "$game.launcher-tmp").exists())
         assertEquals("options", File(live, "persist.options.json").readText())
         val previous = s.list().single { it.name.endsWith("_before-import.zip") }
         s.restore(previous)
@@ -84,7 +86,7 @@ class SnapshotStoreTest {
         short.writeBytes(short.readBytes().dropLast(14).toByteArray())
         for (archive in listOf(
             zip(".nomedia" to "marker", "profile_0/.DS_Store" to "junk"),
-            zip("readme.txt" to "unrelated"), zip(game to ""), damaged, short,
+            zip("readme.txt" to "unrelated"), zip(game to ""), zip("$game.launcher-tmp" to "unfinished"), damaged, short,
             zip(game to "first", "./$game" to "second"), zip(game to "first", "../escape" to "second"),
         )) {
             assertThrows(Exception::class.java) { store().restore(archive, importing = true) }
@@ -205,6 +207,7 @@ class SnapshotStoreTest {
         write(game, "persist")
         write("profile_0/persist.raid.json.tmp", "partial")
         write("profile_0/persist.map.json.old", "old")
+        write("$game.launcher-tmp", "new config")
         val s = store()
         assertThrows(IllegalArgumentException::class.java) { s.create("week-auto", null) }
         assertThrows(IllegalArgumentException::class.java) { s.create("not-a-reason", 3) }

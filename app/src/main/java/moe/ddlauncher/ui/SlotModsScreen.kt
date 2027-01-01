@@ -65,6 +65,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.unit.dp
 import moe.ddlauncher.AppViewModel
+import moe.ddlauncher.MOD_LOCAL_SOURCE
 import moe.ddlauncher.ModGroup
 import moe.ddlauncher.ModGroups
 import moe.ddlauncher.ModInfo
@@ -180,7 +181,7 @@ fun ModManagementScreen(
     val shown = preview?.let { ids -> ids.mapNotNull { byId[it] } + visible.filter { it.id !in priority } } ?: visible
     val canEdit = state.hasAccess && !state.saveBusy && !state.modsBackupBusy && state.busy == null
     val allSelected = visibleIds.isNotEmpty() && selected.containsAll(visibleIds)
-    val missing = config?.missingNames.orEmpty()
+    val missing = config?.missingRefs.orEmpty()
 
     Scaffold(
         modifier = Modifier.imePadding(),
@@ -275,10 +276,10 @@ fun ModManagementScreen(
                         if (missing.isNotEmpty()) {
                             item { TextButton(onClick = { showMissing = true }) { Text("缺少 ${missing.size} 个 MOD") } }
                         }
-                        state.modSyncIssues[slotIndex]?.let { issue ->
+                        (state.modSyncIssues[slotIndex] ?: config?.issue)?.let { issue ->
                             item(key = "mod-sync-issue") {
                                 Text(
-                                    "MOD 未同步到存档：$issue",
+                                    if (slot.hasSave) "MOD 未同步到存档：$issue" else issue,
                                     color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
@@ -424,7 +425,17 @@ fun ModManagementScreen(
         AlertDialog(
             onDismissRequest = { showMissing = false },
             title = { Text("缺少的 MOD") },
-            text = { Text(missing.joinToString("\n"), Modifier.verticalScroll(rememberScrollState())) },
+            text = {
+                val entries = missing.joinToString("\n") { ref ->
+                    val source = when (ref.source) {
+                        MOD_LOCAL_SOURCE -> "本地"
+                        "" -> "来源未知"
+                        else -> ref.source
+                    }
+                    "${ref.name}（$source）"
+                }
+                Text(entries, Modifier.verticalScroll(rememberScrollState()))
+            },
             confirmButton = { TextButton(onClick = { showMissing = false; onOpenWorkshop() }) { Text("创意工坊") } },
             dismissButton = { TextButton(onClick = { showMissing = false }) { Text("关闭") } },
         )

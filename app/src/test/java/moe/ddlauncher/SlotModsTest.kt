@@ -12,13 +12,14 @@ class SlotModsTest {
         notes = emptyList(), logicalName = id,
     )
 
+    private fun localRefs(vararg names: String) = names.map { ModRef(it, MOD_LOCAL_SOURCE) }
+
     @Test
     fun existingSaveUsesPersistGameOrderNotOtherSlotOrDiskHiddenState() {
         val mods = listOf(mod("a", "Alpha"), mod("b", "Beta"), mod("c", "Gamma"), mod("d", "Delta"))
-        val st = SlotMods.resolve(
-            mods = mods,
+        val st = SlotMods.Library(mods).resolve(
             hasSave = true,
-            saveModNames = listOf("Gamma", "Alpha"), // 存档里只启用了这两个，顺序是 Gamma 在前
+            saveModRefs = localRefs("Gamma", "Alpha"), // 存档里只启用了这两个，顺序是 Gamma 在前
             savedOrder = listOf("a", "b", "c", "d"), // 旧的列表顺序里 a 在 c 前面，不应覆盖存档真相
             savedEnabled = null,
             presetDirty = false,
@@ -31,34 +32,34 @@ class SlotModsTest {
     @Test
     fun dirtyPresetOverridesPersistUntilWrittenThenClears() {
         val mods = listOf(mod("a", "Alpha"), mod("b", "Beta"))
-        val preset = SlotMods.resolve(
-            mods = mods, hasSave = true, saveModNames = listOf("Alpha"),
+        val preset = SlotMods.Library(mods).resolve(
+            hasSave = true, saveModRefs = localRefs("Alpha"),
             savedOrder = listOf("b", "a"), savedEnabled = listOf("b", "a"), presetDirty = true,
             defaultNewEnabledIds = listOf("a"),
         )
         assertEquals(listOf("b", "a"), preset.enabledIds)
 
         // 落盘后 presetDirty 清 false，回到以存档内容为准
-        val after = preset.copy(enabledIds = listOf("b", "a"))
-        assertEquals(after.enabledIds, SlotMods.resolve(
-            mods = mods, hasSave = true, saveModNames = listOf("Beta", "Alpha"),
+        val after = SlotMods.Library(mods).resolve(
+            hasSave = true, saveModRefs = localRefs("Beta", "Alpha"),
             savedOrder = listOf("b", "a"), savedEnabled = listOf("b", "a"), presetDirty = false,
             defaultNewEnabledIds = listOf("a"),
-        ).enabledIds)
+        )
+        assertEquals(preset.enabledIds, after.enabledIds)
     }
 
     @Test
     fun newSaveWithoutExplicitConfigUsesDefaultAndExplicitEmptyMeansAllOff() {
         val mods = listOf(mod("a"), mod("b"), mod("c", enabled = false))
-        val fresh = SlotMods.resolve(
-            mods = mods, hasSave = false, saveModNames = emptyList(),
+        val fresh = SlotMods.Library(mods).resolve(
+            hasSave = false, saveModRefs = emptyList(),
             savedOrder = emptyList(), savedEnabled = null, presetDirty = false,
             defaultNewEnabledIds = listOf("a", "b"),
         )
         assertEquals(listOf("a", "b"), fresh.enabledIds)
 
-        val explicitOff = SlotMods.resolve(
-            mods = mods, hasSave = false, saveModNames = emptyList(),
+        val explicitOff = SlotMods.Library(mods).resolve(
+            hasSave = false, saveModRefs = emptyList(),
             savedOrder = emptyList(), savedEnabled = emptyList(), presetDirty = true,
             defaultNewEnabledIds = listOf("a", "b"),
         )
@@ -67,9 +68,8 @@ class SlotModsTest {
 
     @Test
     fun newSlotWithoutPresetDoesNotInheritPhysicallyEnabledMods() {
-        val state = SlotMods.resolve(
-            mods = listOf(mod("a"), mod("b", enabled = false), mod("c")),
-            hasSave = false, saveModNames = emptyList(),
+        val state = SlotMods.Library(listOf(mod("a"), mod("b", enabled = false), mod("c"))).resolve(
+            hasSave = false, saveModRefs = emptyList(),
             savedOrder = listOf("c", "a"), savedEnabled = null, presetDirty = false,
         )
         assertEquals(emptyList<String>(), state.enabledIds)
@@ -77,80 +77,127 @@ class SlotModsTest {
     }
 
     @Test
-    fun newSlotUsesPresetOrderAndDropsDuplicateAndUninstalledIds() {
-        val state = SlotMods.resolve(
-            mods = listOf(mod("a"), mod("b"), mod("c", enabled = false)),
-            hasSave = false, saveModNames = emptyList(),
+    fun newSlotDeduplicatesPresetIdsAndReportsUninstalledMods() {
+        val state = SlotMods.Library(listOf(mod("a"), mod("b"), mod("c", enabled = false))).resolve(
+            hasSave = false, saveModRefs = emptyList(),
             savedOrder = listOf("gone", "a", "b", "c"),
             savedEnabled = listOf("c", "gone", "a", "c"), presetDirty = false,
         )
         assertEquals(listOf("c", "a"), state.enabledIds)
         assertEquals(listOf("c", "a", "b"), state.orderIds)
-        assertTrue(state.missingNames.isEmpty())
+        assertTrue(state.missingRefs.isEmpty())
+        assertTrue(state.issue.orEmpty().contains("gone"))
     }
 
     @Test
-    fun existingSaveKeepsMissingNamesInSaveOrderAndIgnoresCleanPreset() {
-        val state = SlotMods.resolve(
-            mods = listOf(mod("a", "Alpha"), mod("b", "Beta"), mod("c", "Gamma")),
-            hasSave = true, saveModNames = listOf("Lost Z", "Gamma", "Lost A", "Alpha"),
+    fun existingSaveKeepsMissingRefsInSaveOrderAndIgnoresCleanPreset() {
+        val state = SlotMods.Library(listOf(mod("a", "Alpha"), mod("b", "Beta"), mod("c", "Gamma"))).resolve(
+            hasSave = true, saveModRefs = localRefs("Lost Z", "Gamma", "Lost A", "Alpha"),
             savedOrder = listOf("a", "b", "c"), savedEnabled = listOf("b"), presetDirty = false,
         )
         assertEquals(listOf("c", "a"), state.enabledIds)
         assertEquals(listOf("c", "a", "b"), state.orderIds)
-        assertEquals(listOf("Lost Z", "Lost A"), state.missingNames)
+        assertEquals(localRefs("Lost Z", "Lost A"), state.missingRefs)
     }
 
     @Test
-    fun mapNamesToIdsMatchesExactTitleOnlyWithoutFolderOrTrimFallback() {
+    fun resolveMatchesExactTitleOnlyWithoutFolderOrTrimFallback() {
         val mods = listOf(mod("dirA", "Title A"), mod("dirB", "Title B"), mod("emptyTitle", ""))
-        val missing = mutableListOf<String>()
-        val ids = SlotMods.mapNamesToIds(
-            listOf("Title B", "Title A", "Title B", "missing_mod", "dirA", "emptyTitle", "Title A "),
-            mods, missing,
+        val state = SlotMods.Library(mods).resolve(
+            hasSave = true,
+            saveModRefs = localRefs("Title B", "Title A", "Title B", "missing_mod", "dirA", "emptyTitle", "Title A "),
+            savedOrder = emptyList(), savedEnabled = null, presetDirty = false,
         )
         // 目录名 id、空 Title 的目录名兜底、带尾空格不匹配 Title 的字符串都不会误映射
-        assertEquals(listOf("dirB", "dirA"), ids)
-        assertEquals(listOf("missing_mod", "dirA", "emptyTitle", "Title A "), missing)
+        assertEquals(listOf("dirB", "dirA"), state.enabledIds)
+        assertEquals(localRefs("missing_mod", "dirA", "emptyTitle", "Title A "), state.missingRefs)
     }
 
     @Test
     fun trimCollisionMappingIsDeterministicAndIndependentOfPhysicalVisibilityOrder() {
         val tA = mod("dirA", "Foo ", enabled = true)
         val tB = mod("dirB", "Foo", enabled = false)
-        // 存档 name="Foo" 精确匹配 B 的 Title；即使 A 排在列表前或 A 物理启用 B 隐藏，也不能错给 A
-        for (order in listOf(listOf(tA, tB), listOf(tB, tA))) {
-            assertEquals(listOf("dirB"), SlotMods.mapNamesToIds(listOf("Foo"), order))
-            assertEquals(listOf("dirA"), SlotMods.mapNamesToIds(listOf("Foo "), order))
+        val swapped = listOf(tA.copy(enabled = false), tB.copy(enabled = true))
+        for (order in listOf(listOf(tA, tB), listOf(tB, tA), swapped)) {
+            val library = SlotMods.Library(order)
+            for ((title, id) in listOf("Foo" to "dirB", "Foo " to "dirA")) {
+                val state = library.resolve(
+                    hasSave = true, saveModRefs = localRefs(title),
+                    savedOrder = emptyList(), savedEnabled = null, presetDirty = false,
+                )
+                assertEquals(listOf(id), state.enabledIds)
+                assertNull(state.issue)
+            }
         }
-        // 交换物理可见状态后结果不变
-        val tBVisible = tB.copy(enabled = true)
-        val tAHidden = tA.copy(enabled = false)
-        assertEquals(listOf("dirB"), SlotMods.mapNamesToIds(listOf("Foo"), listOf(tAHidden, tBVisible)))
     }
 
     @Test
-    fun dirtyPresetStillComputesMissingNamesSoSaveKeepsUninstalledRefs() {
+    fun ambiguousLocalTitleNeedsExactlyOneSavedIdEvenWhenOneCopyIsHidden() {
+        val first = mod("first", "Shared")
+        val second = mod("second", "Shared")
+        val hidden = second.copy(enabled = false, dir = File("/mods/${ModRepo.DISABLED_PREFIX}second"))
+        for (mods in listOf(listOf(first, second), listOf(first, hidden), listOf(hidden, first))) {
+            val library = SlotMods.Library(mods)
+            assertTrue(library.hasDuplicateTitle(first))
+            fun resolve(saved: List<String>?) = library.resolve(
+                hasSave = true, saveModRefs = localRefs("Shared"),
+                savedOrder = listOf("first", "second"), savedEnabled = saved, presetDirty = false,
+            )
+            for (saved in listOf(null, listOf("first", "second"))) {
+                val ambiguous = resolve(saved)
+                assertTrue(ambiguous.issue.orEmpty().contains("Shared"))
+                assertTrue(ambiguous.enabledIds.isEmpty())
+                assertTrue(ambiguous.missingRefs.isEmpty())
+                assertThrows(IllegalStateException::class.java) { library.selection(ambiguous) }
+            }
+            val selected = resolve(listOf("second"))
+            assertNull(selected.issue)
+            assertEquals(listOf("second"), selected.enabledIds)
+            assertEquals(listOf(mods.single { it.id == "second" }), library.selection(selected))
+        }
+    }
+
+    @Test
+    fun numericSteamRefRequiresWorkshopIdEvenWhenLocalTitleMatches() {
+        val local = mod("local", "123456")
+        val steam = ModRef("123456", "Steam")
+        fun resolve(mods: List<ModInfo>) = SlotMods.Library(mods).resolve(
+            hasSave = true, saveModRefs = listOf(steam),
+            savedOrder = emptyList(), savedEnabled = listOf("local"), presetDirty = false,
+        )
+        val missing = resolve(listOf(local))
+        assertTrue(missing.enabledIds.isEmpty())
+        assertEquals(listOf(steam), missing.missingRefs)
+        assertNull(missing.issue)
+
+        val workshop = mod("workshop", "Other Title").copy(workshopId = "123456")
+        val installed = resolve(listOf(local, workshop))
+        assertEquals(listOf("workshop"), installed.enabledIds)
+        assertTrue(installed.missingRefs.isEmpty())
+    }
+
+    @Test
+    fun dirtyPresetStillComputesMissingRefsSoSaveKeepsUninstalledRefs() {
         val mods = listOf(mod("a", "Alpha"), mod("b", "Beta"))
-        val st = SlotMods.resolve(
-            mods = mods, hasSave = true, saveModNames = listOf("LostMod", "Alpha"),
+        val st = SlotMods.Library(mods).resolve(
+            hasSave = true, saveModRefs = localRefs("LostMod", "Alpha"),
             savedOrder = listOf("b"), savedEnabled = listOf("b"), presetDirty = true,
         )
         assertEquals(listOf("b"), st.enabledIds)
-        assertEquals(listOf("LostMod"), st.missingNames)
+        assertEquals(localRefs("LostMod"), st.missingRefs)
     }
 
     @Test
-    fun keepMissingNeverDuplicatesRequestedOrAlreadyKeptNames() {
-        val old = listOf("Lost", "A", "Lost")
-        val merged = SlotMods.keepMissing(old, listOf("B", "Lost"), setOf("Lost", "A")) { it }
+    fun keepMissingNeverDuplicatesRequestedOrAlreadyKeptRefs() {
+        val old = localRefs("Lost", "A", "Lost", "A")
+        val merged = SlotMods.keepMissing(old, localRefs("B", "Lost"), localRefs("Lost", "A"))
         // requested 已有 B、Lost（不重复插 Lost）；A 作为缺失项在 old 索引 1 处插入一次
-        assertEquals(listOf("B", "A", "Lost"), merged)
+        assertEquals(localRefs("B", "A", "Lost"), merged)
     }
 
     @Test
     fun planLaunchModSyncCoversDirectAndMenuLaunchSemantics() {
-        val s0 = SlotMods.State(enabledIds = listOf("a"), orderIds = listOf("a", "b"), missingNames = listOf("Lost0"))
+        val s0 = SlotMods.State(enabledIds = listOf("a"), orderIds = listOf("a", "b"), missingRefs = localRefs("Lost0"))
         val s1 = SlotMods.State(enabledIds = listOf("b"), orderIds = listOf("b"))
         val s2New = SlotMods.State(enabledIds = listOf("c"), orderIds = listOf("c"))
         val map = mapOf(0 to s0, 1 to s1, 2 to s2New)
@@ -160,10 +207,7 @@ class SlotModsTest {
             directSlot = 0, existingIndices = listOf(0, 1), slotMap = map, configuredNewSlots = setOf(2),
         )
         assertEquals(setOf("a"), directExisting.visibleIds)
-        assertEquals(
-            listOf(SlotMods.LaunchModPlan.TargetWrite(0, listOf("a"), listOf("Lost0"))),
-            directExisting.diskWrites,
-        )
+        assertEquals(listOf(0), directExisting.diskWrites)
         assertEquals(emptySet<Int>(), directExisting.pendingAfterLaunch)
 
         // 直达未建档：不写文件、目录只放该预设、标待写
@@ -181,7 +225,7 @@ class SlotModsTest {
             configuredNewSlots = setOf(2),
         )
         assertEquals(setOf("a", "b", "c"), menu.visibleIds)
-        assertEquals(listOf(0, 1), menu.diskWrites.map { it.slot })
+        assertEquals(listOf(0, 1), menu.diskWrites)
         assertEquals(setOf(2), menu.pendingAfterLaunch)
 
         val menuUnconfiguredNew = SlotMods.planLaunchModSync(
@@ -189,6 +233,29 @@ class SlotModsTest {
             configuredNewSlots = emptySet(),
         )
         assertEquals(emptySet<Int>(), menuUnconfiguredNew.pendingAfterLaunch)
+    }
+
+    @Test
+    fun unresolvedPendingIdBlocksMenuAndDirectLaunchForTheAffectedSlot() {
+        val library = SlotMods.Library(listOf(mod("a")))
+        val other = SlotMods.State(enabledIds = listOf("a"), orderIds = listOf("a"))
+        for (hasSave in listOf(false, true)) {
+            val pending = library.resolve(
+                hasSave = hasSave, saveModRefs = emptyList(), savedOrder = emptyList(),
+                savedEnabled = listOf("a", "gone"), presetDirty = true,
+            )
+            assertEquals(listOf("a"), pending.enabledIds)
+            assertTrue(pending.issue.orEmpty().contains("gone"))
+            val slots = mapOf(0 to other, 1 to pending)
+            val existing = if (hasSave) listOf(0, 1) else listOf(0)
+            for (direct in listOf(null, 1)) {
+                val error = assertThrows(IllegalStateException::class.java) {
+                    SlotMods.planLaunchModSync(direct, existing, slots, configuredNewSlots = setOf(1))
+                }
+                assertTrue(error.message.orEmpty().contains("gone"))
+            }
+            assertEquals(listOf(0), SlotMods.planLaunchModSync(0, existing, slots).diskWrites)
+        }
     }
 
     @Test
@@ -206,17 +273,17 @@ class SlotModsTest {
     fun stateToggleAppendsInLibraryOrderAndIgnoresUnknownIds() {
         val state = SlotMods.State(
             enabledIds = listOf("b", "a"), orderIds = listOf("b", "a", "d", "e", "c"),
-            missingNames = listOf("Lost"),
+            missingRefs = localRefs("Lost"),
         )
         val on = state.toggle(listOf("c", "unknown", "b", "d", "c"), enable = true)
         assertEquals(listOf("b", "a", "d", "c"), on.enabledIds)
         assertEquals(listOf("b", "a", "d", "c", "e"), on.orderIds)
-        assertEquals(state.missingNames, on.missingNames)
+        assertEquals(state.missingRefs, on.missingRefs)
 
         val off = on.toggle(listOf("b", "d"), enable = false)
         assertEquals(listOf("a", "c"), off.enabledIds)
         assertEquals(listOf("a", "c", "b", "d", "e"), off.orderIds)
-        assertEquals(state.missingNames, off.missingNames)
+        assertEquals(state.missingRefs, off.missingRefs)
         assertEquals(off, off.toggle(listOf("unknown"), enable = true))
     }
 
@@ -224,7 +291,7 @@ class SlotModsTest {
     fun stateReorderMovesFilteredModsWithoutChangingHiddenSlotsOrEnabledSet() {
         val state = SlotMods.State(
             enabledIds = listOf("a", "b", "c"), orderIds = listOf("a", "b", "c", "d", "e", "f"),
-            missingNames = listOf("Lost"),
+            missingRefs = localRefs("Lost"),
         )
         val moved = state.reorder(
             visible = listOf("a", "c", "d", "f"),
@@ -232,7 +299,7 @@ class SlotModsTest {
         )
         assertEquals(listOf("c", "b", "a"), moved.enabledIds)
         assertEquals(listOf("c", "b", "a", "f", "e", "d"), moved.orderIds)
-        assertEquals(state.missingNames, moved.missingNames)
+        assertEquals(state.missingRefs, moved.missingRefs)
     }
 
     @Test

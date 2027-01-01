@@ -28,6 +28,7 @@ class SlotSaveRepoTest {
             "Android/data/pkg/files/nx/save/persist.options.json" to "global-options",
             "Android/data/pkg/files/nx/save/profile_0/persist.game.json" to "game0",
             "Android/data/pkg/files/nx/save/profile_1/persist.game.json" to "game1",
+            "Android/data/pkg/files/nx/save/profile_1/persist.game.json.launcher-tmp" to "partial",
             "Android/data/pkg/files/nx/save/profile_1/persist.roster.json" to "roster1",
             "Android/data/pkg/files/nx/save/profile_1/backup/persist.game.json" to "backup1",
             "Android/data/pkg/files/nx/save/global.json" to "global-json",

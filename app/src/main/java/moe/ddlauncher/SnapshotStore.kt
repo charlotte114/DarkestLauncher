@@ -121,11 +121,7 @@ internal class SnapshotStore(
     }
 
     /** 存档事务期间产生的未提交临时文件/旧文件残骸不进 zip（游戏自己的 backup/ 目录仍完整保留）。 */
-    private fun isTransientSaveFile(name: String): Boolean {
-        if (kind != Kind.SAVE) return false
-        val leaf = name.substringAfterLast('/')
-        return leaf.endsWith(".tmp") || leaf.endsWith(".old")
-    }
+    private fun isTransientSaveFile(name: String): Boolean = kind == Kind.SAVE && SaveSlots.isTransientFile(name)
 
     private fun collectFingerprints(): Map<String, Pair<Long, Long>> {
         val out = LinkedHashMap<String, Pair<Long, Long>>()
@@ -187,11 +183,11 @@ internal class SnapshotStore(
     }
 
     /** 导入时先在快照目录写好副本，并校验这份副本。存档换入之后不再依赖外部包仍然可读。 */
-    fun restore(archive: File, importing: Boolean = false): File = withLock {
-        restoreLocked(archive, importing)
+    fun restore(archive: File, importing: Boolean = false, prepareStage: (File) -> Unit = {}): File = withLock {
+        restoreLocked(archive, importing, prepareStage)
     }
 
-    private fun restoreLocked(archive: File, importing: Boolean): File {
+    private fun restoreLocked(archive: File, importing: Boolean, prepareStage: (File) -> Unit): File {
         require(archive.isFile) { "备份文件读不到：${archive.name}" }
         require(!importing || kind == Kind.SAVE)
         val parent = requireNotNull(live.parentFile)
@@ -206,6 +202,7 @@ internal class SnapshotStore(
                 }
             } else archive
             extract(source, stage)
+            prepareStage(stage)
             val hadLive = !Files.notExists(live.toPath(), NOFOLLOW_LINKS)
             check(!hadLive || Files.isDirectory(live.toPath(), NOFOLLOW_LINKS)) { "当前目录无法访问：$live" }
             val previous = if (kind == Kind.SAVE && hadLive && hasFiles()) {
@@ -289,7 +286,7 @@ internal class SnapshotStore(
                 val entry = entries.nextElement()
                 if (entry.isDirectory) continue
                 val name = checkedPath(entry.name)
-                if (isJunk(name)) continue
+                if (isJunk(name) || isTransientSaveFile(name)) continue
                 val rel = name.removePrefix(prefix)
                 crc.reset()
                 zip.getInputStream(entry).use { input ->
