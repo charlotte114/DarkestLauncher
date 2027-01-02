@@ -4,13 +4,22 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 /** 自定义分组（纯启动器侧的标签，游戏只认 mods 下的平铺目录，不改文件结构） */
 data class ModGroup(val id: String, val name: String)
 
 /**
- * 分组 / 组内顺序 / 下载目标组，以及**每个存档位自己的 MOD 启用与顺序配置**的存储。
+ * MOD 库分组 / 组内顺序 / 下载目标组，以及**每个存档位自己的 MOD 启用与顺序配置**的存储。
+ *
+ * MOD 库的分组规则：
+ *  - 一个 MOD 只属于一个分组（`assign` 一对一映射，没有键就是内置「未分组」）；
+ *  - 自定义分组之间存在顺序（`groups` 列表顺序），「未分组」固定是最后一个分组，不参与组间移动；
+ *  - 组内顺序存于 `order`（键为组 id，未分组用空串），新导入 / 移入的 MOD 排在目标组内末尾。
+ *
+ * 存档槽位顺序与 MOD 库分组顺序的关系：已有存档以各自 `persist.game.json` 为准；未建档的新槽位默认使用
+ * [Snapshot.libraryOrderIds]（组间按分组顺序、组内按组内顺序、未分组最后）作为展示与默认启用顺序。
  *
  * 数据写在 mods 目录下的隐藏文件 `.launcher-groups.json`：
  *  - 和 mod 放在一起，卸载重装启动器也不会丢（mods 目录在 Android/media 下）；
@@ -29,9 +38,9 @@ class ModGroups(context: Context) {
 
     data class Snapshot(
         val groups: List<ModGroup> = emptyList(),
-        /** mod 目录名 → 组 id；没有键就是未分组 */
+        /** mod 逻辑名 → 自定义组 id；没有键就是未分组（未分组不进 `groups`） */
         val assign: Map<String, String> = emptyMap(),
-        /** 组 id（未分组用空串）→ 组内顺序（mod 目录名） */
+        /** 组 id（未分组用空串）→ 组内顺序（mod 逻辑名） */
         val order: Map<String, List<String>> = emptyMap(),
         /** 上次在工坊里选的「下载到哪个组」 */
         val downloadTarget: String? = null,
@@ -43,8 +52,15 @@ class ModGroups(context: Context) {
         val slotPreset: Set<Int> = emptySet(),
         /** 存档槽位 → 用户显式配置的启用 DLC id 列表（未配置过的槽位键不存在） */
         val slotDlc: Map<Int, List<String>> = emptyMap(),
+        /** 用户在「排序」里手动调过顺序的未建档槽位；没有标记的空槽始终跟随 MOD 库当前分组顺序 */
+        val slotCustomOrder: Set<Int> = emptySet(),
     ) {
-        fun groupOf(modId: String): String = assign[modId].orEmpty()
+        fun hasCustomSlotOrder(slot: Int): Boolean = slot in slotCustomOrder
+
+        fun groupOf(modId: String): String {
+            val gid = assign[modId] ?: return ""
+            return if (gid.isNotEmpty() && groups.any { it.id == gid }) gid else ""
+        }
 
         fun nameOf(groupId: String?): String =
             if (groupId.isNullOrEmpty()) UNGROUPED
@@ -52,6 +68,45 @@ class ModGroups(context: Context) {
 
         fun exists(groupId: String?): Boolean =
             groupId.isNullOrEmpty() || groups.any { it.id == groupId }
+
+        /** 自定义组按顺序排列的 id 列表，最后固定追加未分组的空串 id。 */
+        fun orderedGroupIds(): List<String> = groups.map { it.id } + ""
+
+        /** 某个组内的 mod 顺序（只含属于该组的 mod）：先按 `order` 排，没进顺序表的按名称排在后面。 */
+        fun orderedIdsInGroup(mods: List<ModInfo>, groupId: String?): List<String> =
+            orderedMembers(mods, groupId.orEmpty()).map { it.id }
+
+        /** MOD 库内所有 mod 按「分组顺序 → 组内顺序 → 未分组最后」展平后的顺序。 */
+        fun libraryOrderIds(mods: List<ModInfo>): List<String> =
+            arrange(mods).flatMap { section -> section.mods.map { it.id } }
+
+        /**
+         * 把 mod 按分组展开成同一个列表中的所有分组段：自定义组按 `groups` 顺序全部列出，
+         * 「未分组」（`group = null`）固定排在最后一个分组。
+         */
+        fun arrange(mods: List<ModInfo>): List<Section> {
+            val base = mods.sortedWith(compareBy({ it.displayName.lowercase(Locale.ROOT) }, { it.id }))
+            val out = ArrayList<Section>(groups.size + 1)
+            for (g in groups) out.add(Section(g, orderedMembers(base, g.id)))
+            out.add(Section(null, orderedMembers(base, "")))
+            return out
+        }
+
+        /** [base] 必须已按名称稳定排序。 */
+        private fun orderedMembers(base: List<ModInfo>, groupId: String): List<ModInfo> {
+            val byId = LinkedHashMap<String, ModInfo>()
+            for (m in base) {
+                if (groupOf(m.id) == groupId && !byId.containsKey(m.id)) byId[m.id] = m
+            }
+            if (byId.isEmpty()) return emptyList()
+            val out = ArrayList<ModInfo>(byId.size)
+            for (id in order[groupId].orEmpty()) {
+                val item = byId.remove(id)
+                if (item != null) out.add(item)
+            }
+            out.addAll(byId.values)
+            return out
+        }
 
         /** 某个槽位存过的完整 mod 顺序；没排过就是空列表。 */
         fun slotOrderOf(slot: Int): List<String> = slotOrder[slot].orEmpty()
@@ -63,8 +118,49 @@ class ModGroups(context: Context) {
             if (slotDlc.containsKey(slot)) slotDlc[slot] else null
     }
 
+    data class Section(val group: ModGroup?, val mods: List<ModInfo>) {
+        /** 分组段 id；未分组固定用空串。 */
+        val id: String get() = group?.id.orEmpty()
+    }
+
     companion object {
         const val UNGROUPED = "未分组"
+
+        /** 只保留指向现有自定义组的归属（传入的键已是逻辑名），保证每个 mod 至多属于一个组。 */
+        internal fun cleanAssign(assign: Map<String, String>, groups: List<ModGroup>): Map<String, String> {
+            val valid = groups.map { it.id }.toSet()
+            val out = LinkedHashMap<String, String>()
+            for ((id, value) in assign) {
+                if (id.isNotBlank() && value in valid && !out.containsKey(id)) out[id] = value
+            }
+            return out
+        }
+
+        /**
+         * 清洗组内顺序：只保留有效的自定义组键与未分组空串键，每个组的顺序表只放真正属于该组的 mod。
+         * 因为一个 mod 在 `assign` 中只有一个组（未分组为空串），所以同一 mod 绝不会出现在两个组的顺序表里。
+         */
+        internal fun cleanOrder(
+            rawOrder: Map<String, List<String>>,
+            assign: Map<String, String>,
+            groups: List<ModGroup>,
+        ): Map<String, List<String>> {
+            val keys = groups.map { it.id } + ""
+            val out = LinkedHashMap<String, List<String>>()
+            for (key in keys) {
+                val raw = rawOrder[key] ?: continue
+                val seen = HashSet<String>()
+                val ids = ArrayList<String>()
+                for (id in raw) {
+                    if (id.isNotBlank() && id !in seen && assign[id].orEmpty() == key) {
+                        seen.add(id)
+                        ids.add(id)
+                    }
+                }
+                if (ids.isNotEmpty()) out[key] = ids
+            }
+            return out
+        }
     }
 
     private val fallback = File(context.getExternalFilesDir(null), "mod-groups.json")
@@ -110,23 +206,25 @@ class ModGroups(context: Context) {
                 val o = groupsJson.optJSONObject(i) ?: continue
                 val id = o.optString("id")
                 val name = o.optString("name")
-                if (id.isNotBlank() && name.isNotBlank()) groups.add(ModGroup(id, name))
+                if (id.isNotBlank() && name.isNotBlank() && groups.none { it.id == id }) groups.add(ModGroup(id, name))
             }
             val assignJson = root.optJSONObject("assign") ?: JSONObject()
-            val assign = HashMap<String, String>()
+            val rawAssign = LinkedHashMap<String, String>()
             for (key in assignJson.keys()) {
                 val v = assignJson.optString(key)
                 val id = logicalId(key)
-                if (v.isNotBlank() && groups.any { it.id == v }) assign[id] = v
+                if (v.isNotBlank() && id !in rawAssign) rawAssign[id] = v
             }
+            val assign = cleanAssign(rawAssign, groups)
             val orderJson = root.optJSONObject("order") ?: JSONObject()
-            val order = HashMap<String, List<String>>()
+            val rawOrder = HashMap<String, List<String>>()
             for (key in orderJson.keys()) {
                 val arr = orderJson.optJSONArray(key) ?: continue
                 val ids = ArrayList<String>()
                 for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let { ids.add(logicalId(it)) }
-                order[key] = ids
+                rawOrder[key] = ids
             }
+            val order = cleanOrder(rawOrder, assign, groups)
             val slotOrder = HashMap(readStringArrayMap(root, "slotOrder"))
             // 兼容旧版：以前只有一个全局 loadOrder 数组，读到就当成槽位 0 的顺序
             if (slotOrder.isEmpty()) {
@@ -150,6 +248,10 @@ class ModGroups(context: Context) {
             val slotDlcRaw = readStringArrayMap(root, "slotDlc")
             val slotDlc = HashMap<Int, List<String>>()
             for ((slot, ids) in slotDlcRaw) slotDlc[slot] = GameDlc.sanitize(ids)
+            val slotCustomOrder = HashSet<Int>()
+            root.optJSONArray("slotCustomOrder")?.let { arr ->
+                for (i in 0 until arr.length()) arr.optInt(i, -1).takeIf { it >= 0 }?.let { slotCustomOrder.add(it) }
+            }
             val target = root.optString("download").takeIf { it.isNotBlank() }
             Snapshot(
                 groups = groups,
@@ -160,13 +262,14 @@ class ModGroups(context: Context) {
                 slotEnabled = slotEnabled,
                 slotPreset = slotPreset,
                 slotDlc = slotDlc,
+                slotCustomOrder = slotCustomOrder,
             )
         }.getOrElse { Snapshot() }
     }
 
     private fun save(snap: Snapshot): Boolean {
         val json = JSONObject().apply {
-            put("v", 3)
+            put("v", 4)
             put("groups", JSONArray().apply {
                 snap.groups.forEach { g -> put(JSONObject().put("id", g.id).put("name", g.name)) }
             })
@@ -183,6 +286,7 @@ class ModGroups(context: Context) {
             put("slotDlc", JSONObject().apply {
                 snap.slotDlc.forEach { (slot, ids) -> put(slot.toString(), JSONArray(ids)) }
             })
+            put("slotCustomOrder", JSONArray().apply { snap.slotCustomOrder.sorted().forEach { put(it) } })
         }.toString()
         val targets = listOf(primary(), fallback)
         for (f in targets) {
@@ -224,52 +328,86 @@ class ModGroups(context: Context) {
         return save(snap.copy(groups = snap.groups.map { if (it.id == id) it.copy(name = clean) else it }))
     }
 
-    /** 删组不删 mod：组里的 mod 回落到未分组 */
-    @Synchronized fun deleteGroup(id: String) {
+    /** 删组不删 mod：组里的 mod 按原组内顺序回落到「未分组」（仍在最后一个分组）。 */
+    @Synchronized fun deleteGroup(id: String): Boolean {
         val snap = snapshot()
-        save(
+        if (!snap.groups.any { it.id == id }) return false
+        val freed = snap.orderedIdsInGroupFromStore(id)
+        val newGroups = snap.groups.filterNot { it.id == id }
+        val newAssign = cleanAssign(snap.assign.filterValues { it != id }, newGroups)
+        val rawOrder = HashMap(snap.order)
+        rawOrder.remove(id)
+        val loose = (rawOrder[""].orEmpty() + freed).distinct()
+        if (loose.isNotEmpty()) rawOrder[""] = loose
+        val newOrder = cleanOrder(rawOrder, newAssign, newGroups)
+        return save(
             snap.copy(
-                groups = snap.groups.filterNot { it.id == id },
-                assign = snap.assign.filterValues { it != id },
-                order = snap.order - id,
+                groups = newGroups,
+                assign = newAssign,
+                order = newOrder,
                 downloadTarget = snap.downloadTarget?.takeIf { it != id },
             )
         )
     }
 
-    @Synchronized fun moveGroups(from: Int, to: Int) {
+    @Synchronized fun moveGroups(from: Int, to: Int): Boolean {
         val snap = snapshot()
-        if (from !in snap.groups.indices || to !in snap.groups.indices || from == to) return
+        if (from !in snap.groups.indices || to !in snap.groups.indices || from == to) return false
         val list = snap.groups.toMutableList()
         list.add(to, list.removeAt(from))
-        save(snap.copy(groups = list))
+        return save(snap.copy(groups = list))
     }
 
-    @Synchronized fun assign(modIds: Collection<String>, groupId: String?) {
-        if (modIds.isEmpty()) return
+    /**
+     * 把一批 mod 移入目标组（`groupId = null` 或空串表示移到最后的「未分组」），排在目标组内末尾。
+     * [installedMods] 传入当前已安装 mod 时，会按目标组现有展示顺序（含名称排序后备项）把新成员放在最后。
+     */
+    @Synchronized fun assign(
+        modIds: Collection<String>,
+        groupId: String?,
+        installedMods: List<ModInfo>? = null,
+    ): Boolean {
+        if (modIds.isEmpty()) return true
         val target = groupId.orEmpty()
         val snap = snapshot()
-        if (!snap.exists(target)) return
-        val assign = HashMap(snap.assign)
-        val order = HashMap(snap.order)
-        for (id in modIds) {
-            if (target.isEmpty()) assign.remove(id) else assign[id] = target
-            // 从旧组的顺序表里摘掉，避免同一 id 出现在两个组
-            order.keys.toList().forEach { key ->
-                val list = order[key] ?: return@forEach
-                if (key != target && list.contains(id)) order[key] = list - id
-            }
-            if (!order[target].orEmpty().contains(id)) {
-                order[target] = order[target].orEmpty() + id
-            }
+        if (!snap.exists(target)) return false
+        val cleanIds = modIds.map { logicalId(it) }.filter { it.isNotBlank() }.distinct()
+        if (cleanIds.isEmpty()) return true
+        val targetBefore = if (installedMods != null) {
+            snap.orderedIdsInGroup(installedMods, target)
+        } else snap.orderedIdsInGroupFromStore(target)
+        val beforeSet = targetBefore.toSet()
+        val newcomers = cleanIds.filterNot { it in beforeSet }
+        val newAssign = LinkedHashMap(snap.assign)
+        val rawOrder = LinkedHashMap(snap.order)
+        for (id in cleanIds) {
+            if (target.isEmpty()) newAssign.remove(id) else newAssign[id] = target
         }
-        save(snap.copy(assign = assign, order = order))
+        val idSet = cleanIds.toSet()
+        for (key in rawOrder.keys.toList()) {
+            val list = rawOrder[key] ?: continue
+            if (key != target && list.isNotEmpty()) rawOrder[key] = list - idSet
+        }
+        rawOrder[target] = targetBefore + newcomers
+        val cleanAssignMap = cleanAssign(newAssign, snap.groups)
+        val newOrder = cleanOrder(rawOrder, cleanAssignMap, snap.groups)
+        return save(snap.copy(assign = cleanAssignMap, order = newOrder))
     }
 
-    /** 组内标签顺序（只影响分组标签，不代表任何存档的加载优先级） */
-    @Synchronized fun setOrder(groupId: String?, ids: List<String>) {
+    /** 保存某个组（未分组用 null / 空串）的组内 mod 顺序；MOD 库与新建存档默认顺序都按它展示。 */
+    @Synchronized fun setOrder(groupId: String?, ids: List<String>): Boolean {
         val snap = snapshot()
-        save(snap.copy(order = snap.order + (groupId.orEmpty() to ids)))
+        val target = groupId.orEmpty()
+        if (!snap.exists(target)) return false
+        val cleanIds = ids.map { logicalId(it) }.filter { it.isNotBlank() }.distinct()
+        val newOrder = cleanOrder(snap.order + (target to cleanIds), snap.assign, snap.groups)
+        return save(snap.copy(order = newOrder))
+    }
+
+    /** 无 Context 的当前成员顺序：先 `order[groupId]`，再补 `assign` 中属于该组但没进顺序表的 id。 */
+    private fun Snapshot.orderedIdsInGroupFromStore(groupId: String): List<String> {
+        val direct = (order[groupId].orEmpty() + assign.filterValues { it == groupId }.keys).distinct()
+        return direct.filter { assign[it].orEmpty() == groupId }
     }
 
     @Synchronized fun setDownloadTarget(groupId: String?) {
@@ -280,12 +418,18 @@ class ModGroups(context: Context) {
     // ---------------- 每个存档位独立的 MOD 顺序 / 启用集合 / 新建预设标记 ----------------
 
     /** 同一次编辑只落盘一次，避免只更新了顺序或预设标记。空的启用列表代表显式全关。 */
-    @Synchronized fun setSlotMods(slot: Int, state: SlotMods.State, pending: Boolean): Boolean {
+    @Synchronized fun setSlotMods(
+        slot: Int,
+        state: SlotMods.State,
+        pending: Boolean,
+        markCustomOrder: Boolean = false,
+    ): Boolean {
         val snap = snapshot()
         val next = snap.copy(
             slotOrder = snap.slotOrder + (slot to state.orderIds),
             slotEnabled = snap.slotEnabled + (slot to state.enabledIds),
             slotPreset = if (pending) snap.slotPreset + slot else snap.slotPreset - slot,
+            slotCustomOrder = if (markCustomOrder) snap.slotCustomOrder + slot else snap.slotCustomOrder,
         )
         return next == snap || save(next)
     }
@@ -309,6 +453,12 @@ class ModGroups(context: Context) {
         val nextOrder = HashMap(snap.slotOrder).apply { remove(slot) }
         val nextPreset = HashSet(snap.slotPreset).apply { remove(slot) }
         val nextDlc = HashMap(snap.slotDlc).apply { remove(slot) }
-        save(snap.copy(slotOrder = nextOrder, slotEnabled = nextEnabled, slotPreset = nextPreset, slotDlc = nextDlc))
+        val nextCustomOrder = snap.slotCustomOrder - slot
+        save(
+            snap.copy(
+                slotOrder = nextOrder, slotEnabled = nextEnabled, slotPreset = nextPreset,
+                slotDlc = nextDlc, slotCustomOrder = nextCustomOrder,
+            ),
+        )
     }
 }

@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectable
@@ -45,11 +47,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -70,6 +76,8 @@ fun DdLargeTopBar(
     onBack: (() -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
     scrollBehavior: TopAppBarScrollBehavior? = null,
+    containerColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.background,
+    scrolledContainerColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.surfaceContainer,
 ) {
     LargeTopAppBar(
         title = title,
@@ -83,8 +91,8 @@ fun DdLargeTopBar(
         },
         actions = actions,
         colors = TopAppBarDefaults.largeTopAppBarColors(
-            containerColor = MaterialTheme.colorScheme.background,
-            scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+            containerColor = containerColor,
+            scrolledContainerColor = scrolledContainerColor,
         ),
         scrollBehavior = scrollBehavior,
     )
@@ -94,6 +102,119 @@ fun DdLargeTopBar(
 @Composable
 fun DdTopBarTitle(text: String) {
     Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+/**
+ * 带副标题 slogan 的 Material You 展开式顶栏。
+ * 顶部 64dp 为图标行；大标题与 slogan 排在图标行下方，任何字重/字体放大都不与右侧图标重叠。
+ * 向下滚动时 slogan 先淡出，再平滑折叠成单行紧凑标题，状态栏区域与顶栏同色。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DdSloganTopBar(
+    title: String,
+    slogan: String,
+    scrollBehavior: TopAppBarScrollBehavior,
+    modifier: Modifier = Modifier,
+    onBack: (() -> Unit)? = null,
+    containerColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.background,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    val colors = MaterialTheme.colorScheme
+    val expandedContentHeight = 128.dp
+    val collapsedContentHeight = 64.dp
+    val density = LocalDensity.current
+    val limitPx = with(density) { (expandedContentHeight - collapsedContentHeight).toPx() }
+    val state = scrollBehavior.state
+    SideEffect { state.heightOffsetLimit = -limitPx }
+    // 读取 heightOffset 使滚动折叠时这里逐帧重组
+    val fraction = ((-state.heightOffset) / limitPx).coerceIn(0f, 1f)
+    val contentHeight = expandedContentHeight - (expandedContentHeight - collapsedContentHeight) * fraction
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = containerColor,
+        contentColor = colors.onSurface,
+        tonalElevation = 0.dp,
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(TopAppBarDefaults.windowInsets)
+                .height(contentHeight),
+        ) {
+            val expandedAlpha = (1f - fraction * 1.8f).coerceIn(0f, 1f)
+            if (expandedAlpha > 0f) {
+                Column(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 20.dp, end = 20.dp, bottom = 14.dp)
+                        .graphicsLayer { alpha = expandedAlpha },
+                ) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onSurface,
+                        maxLines = 1,
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        slogan,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            val collapsedAlpha = ((fraction - 0.35f) / 0.65f).coerceIn(0f, 1f)
+            if (collapsedAlpha > 0f) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .height(collapsedContentHeight)
+                        .fillMaxWidth()
+                        .padding(start = if (onBack != null) 56.dp else 20.dp, end = 164.dp)
+                        .graphicsLayer { alpha = collapsedAlpha },
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (onBack != null) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .height(collapsedContentHeight)
+                        .padding(start = 4.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                }
+            }
+
+            Row(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .height(collapsedContentHeight)
+                    .padding(end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = actions,
+            )
+        }
+    }
 }
 
 /** 二级页面的统一骨架：大标题顶栏（随列表滚动折叠）+ 可选的底部操作条和提示条 */
@@ -106,6 +227,7 @@ fun DdScaffold(
     actions: @Composable RowScope.() -> Unit = {},
     bottomBar: @Composable () -> Unit = {},
     snackbarHostState: SnackbarHostState? = null,
+    slogan: String? = null,
     content: @Composable (PaddingValues) -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -113,12 +235,22 @@ fun DdScaffold(
         modifier = modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            DdLargeTopBar(
-                title = { DdTopBarTitle(title) },
-                onBack = onBack,
-                actions = actions,
-                scrollBehavior = scrollBehavior,
-            )
+            if (slogan != null) {
+                DdSloganTopBar(
+                    title = title,
+                    slogan = slogan,
+                    onBack = onBack,
+                    scrollBehavior = scrollBehavior,
+                    actions = actions,
+                )
+            } else {
+                DdLargeTopBar(
+                    title = { DdTopBarTitle(title) },
+                    onBack = onBack,
+                    actions = actions,
+                    scrollBehavior = scrollBehavior,
+                )
+            }
         },
         bottomBar = bottomBar,
         snackbarHost = { snackbarHostState?.let { SnackbarHost(it) } },
@@ -151,7 +283,7 @@ fun SettingsGroup(
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         Column(Modifier.fillMaxWidth(), content = content)
     }

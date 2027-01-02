@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -46,12 +47,13 @@ internal fun SlotConfiguration(
     onModeChange: (Int, String) -> Unit,
     onToggleDlc: (Int, String, Boolean) -> Unit,
     onSetDlc: (Int, List<String>) -> Unit,
+    onOpenBackups: () -> Unit = {},
 ) {
     val index = slot.index
     val dlc = state.slotDlc[index].orEmpty()
     val mode = GameDlc.sanitizeModeForDlc(state.newSaveModes[index].orEmpty(), dlc)
     var pickingDlc by rememberSaveable(index) { mutableStateOf(false) }
-    Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainer) {
+    Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column {
             Column(Modifier.padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 12.dp)) {
                 if (slot.hasSave) {
@@ -75,11 +77,10 @@ internal fun SlotConfiguration(
                     Text("难度", style = MaterialTheme.typography.titleSmall)
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         GameDlc.availableModes(dlc).forEach { item ->
-                            FilterChip(
+                            DdFilterChip(
                                 selected = mode == item.id,
-                                label = { Text(item.label) },
+                                label = item.label,
                                 onClick = { onModeChange(index, item.id) },
-                                shape = MaterialTheme.shapes.large,
                             )
                         }
                     }
@@ -96,6 +97,20 @@ internal fun SlotConfiguration(
                         Spacer(Modifier.width(8.dp))
                         Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "选择 DLC")
                     }
+                },
+            )
+            SettingsDivider()
+            SettingsRow(
+                title = "备份管理",
+                subtitle = "此存档的备份、还原与 ZIP 导入",
+                onClick = onOpenBackups,
+                enabled = !state.saveBusy,
+                trailing = {
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "打开备份管理",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 },
             )
         }

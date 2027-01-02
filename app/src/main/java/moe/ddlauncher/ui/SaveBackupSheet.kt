@@ -36,7 +36,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -265,9 +264,9 @@ private fun SaveConfirmation(
 
 @Composable
 private fun BackupScopes(slots: List<SaveSlots.Slot>, selected: Int?, enabled: Boolean, onSelect: (Int?) -> Unit) {
-    // 三个正式槽位始终可见，清空后也能找回备份。额外的旧存档可以横向滚动查看。
-    val scopes = listOf(null) + slots.filter { it.hasSave || it.index < SlotSaveRepo.MAX_SLOTS }
-    val overflow = scopes.size > SlotSaveRepo.MAX_SLOTS + 1
+    // 每个备份都归属于具体存档：只列出真实槽位（三个正式槽始终可见，空槽也能导入或找回备份），不再混排「全部存档」。
+    val scopes = slots.filter { it.hasSave || it.index < SlotSaveRepo.MAX_SLOTS }
+    val overflow = scopes.size > SlotSaveRepo.MAX_SLOTS
     val active = remember { BringIntoViewRequester() }
     val colors = MaterialTheme.colorScheme
     Row(
@@ -277,19 +276,15 @@ private fun BackupScopes(slots: List<SaveSlots.Slot>, selected: Int?, enabled: B
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         for (slot in scopes) {
-            val label = when {
-                slot == null -> "全部存档"
-                !slot.hasSave -> "空槽"
-                else -> slot.meta.estateName.ifBlank { "未命名" }
-            }
-            val chosen = selected == slot?.index
+            val label = if (!slot.hasSave) "空槽" else slot.meta.estateName.ifBlank { "未命名" }
+            val chosen = selected == slot.index
             val cell = if (overflow) Modifier.width(88.dp) else Modifier.weight(1f)
             Surface(
                 selected = chosen,
-                onClick = { onSelect(slot?.index) },
+                onClick = { onSelect(slot.index) },
                 enabled = enabled,
                 modifier = cell.fillMaxHeight().then(if (chosen) Modifier.bringIntoViewRequester(active) else Modifier)
-                    .semantics { contentDescription = if (slot == null) label else "${slot.name}，$label" },
+                    .semantics { contentDescription = "${slot.name}，$label" },
                 shape = MaterialTheme.shapes.medium,
                 color = if (chosen) colors.primary else colors.surfaceContainerLow,
                 contentColor = if (chosen) colors.onPrimary else colors.onSurfaceVariant,
@@ -299,8 +294,7 @@ private fun BackupScopes(slots: List<SaveSlots.Slot>, selected: Int?, enabled: B
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    if (slot == null) ToolGlyphIcon(ToolGlyph.Archive, LocalContentColor.current, 24.dp)
-                    else Text("${slot.index + 1}", style = MaterialTheme.typography.titleMedium)
+                    Text("${slot.index + 1}", style = MaterialTheme.typography.titleMedium)
                     Text(label, style = MaterialTheme.typography.labelMedium, letterSpacing = 0.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
