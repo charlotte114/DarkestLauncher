@@ -121,4 +121,61 @@ class ModVisibilityTest {
 
     private fun disabledInfo(dir: File, enabled: Boolean) =
         ModInfo(dir, dir.name, "", "", "", emptyList(), "", null, enabled, false, 0, 0, 0, emptyList())
+
+    @Test
+    fun hiddenDirectoryWithProjectXmlIsReportedDisabledAndSelfHealsAtLaunch() {
+        val root = Files.createTempDirectory("dd-mods-hidden-on").toFile()
+        try {
+            Game.alternateModsDir = root
+            // 异常残留状态：目录带隐藏前缀，但里面已经有 project.xml（不是 .off）
+            val hidden = File(root, ModRepo.DISABLED_PREFIX + "XMod").apply { mkdirs() }
+            File(hidden, "project.xml").writeText("<project><Title>XMod</Title></project>")
+
+            val repo = ModRepo()
+            val before = repo.scan().single()
+            assertEquals("XMod", before.id)
+            assertFalse(before.enabled)
+
+            // 与 launchGame 目录对齐循环一致的条件：现在会触发 setEnabled(true) 并真正恢复非隐藏目录
+            val want = true
+            if (before.enabled != want) assertTrue(repo.setEnabled(before, want))
+
+            assertFalse(hidden.exists())
+            assertTrue(File(root, "XMod/project.xml").isFile)
+            val after = repo.scan().single()
+            assertTrue(after.enabled)
+            assertFalse(after.dir.name.startsWith("."))
+        } finally {
+            Game.alternateModsDir = null
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun enableFailureRollsBackDirectoryNameSoHiddenStateIsNotCorrupted() {
+        val root = Files.createTempDirectory("dd-mods-rollback").toFile()
+        try {
+            Game.alternateModsDir = root
+            val hidden = File(root, ModRepo.DISABLED_PREFIX + "Roll").apply { mkdirs() }
+            File(hidden, "project.xml.off").writeText("<project><Title>Roll</Title></project>")
+            // 占位非空目录让 project.xml.off -> project.xml 的 rename 在 POSIX 下失败
+            val blocker = File(hidden, "project.xml").apply { mkdir() }
+            File(blocker, "keep").writeText("block")
+
+            val repo = ModRepo()
+            val info = repo.scan().single { it.id == "Roll" }
+            assertFalse(info.enabled)
+            assertFalse(repo.setEnabled(info, true))
+
+            // 回滚必须把 visible 目录改回 .darkest-disabled-Roll，不能留下改名半成品
+            assertTrue(hidden.isDirectory)
+            assertFalse(File(root, "Roll").exists())
+            assertTrue(File(hidden, "project.xml.off").isFile)
+            assertTrue(File(hidden, "project.xml/keep").isFile)
+            assertEquals(false, repo.scan().single { it.id == "Roll" }.enabled)
+        } finally {
+            Game.alternateModsDir = null
+            root.deleteRecursively()
+        }
+    }
 }

@@ -29,7 +29,8 @@ class ModLaunchScanTest {
         val text = "<project><Title> A &amp; B\r\n </Title><Title>second</Title>" +
             "<Language> english </Language><ItemDescription>unfinished"
         val meta = ProjectXml.meta(text)
-        assertEquals(" A & B  ", meta.title)
+        // XML 规范 EOL 归一化为 \n（与引擎 XML 解析器一致），保留首尾空白且不截断尾部空格
+        assertEquals(" A & B\n ", meta.title)
         assertEquals("english", meta.language)
         assertEquals("", meta.description)
     }

@@ -495,12 +495,20 @@ private fun SlotBentoTile(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(6.dp))
-            val missing = mods?.missingNames?.size ?: 0
+            val missing = mods?.missingRefs?.size ?: 0
+            val readable = slot.meta.config != null
             Text(
-                if (missing > 0) "MOD ${if (modCount >= 0) modCount else 0} · 缺 $missing"
-                else "MOD ${if (modCount >= 0) modCount else 0} · DLC $dlcCount",
+                when {
+                    !readable -> "配置读取失败"
+                    missing > 0 -> "MOD ${if (modCount >= 0) modCount else 0} · 缺 $missing"
+                    else -> "MOD ${if (modCount >= 0) modCount else 0} · DLC $dlcCount"
+                },
                 style = MaterialTheme.typography.labelMedium,
-                color = if (missing > 0) colors.tertiary else colors.onSurfaceVariant,
+                color = when {
+                    !readable -> colors.error
+                    missing > 0 -> colors.tertiary
+                    else -> colors.onSurfaceVariant
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

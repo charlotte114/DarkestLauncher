@@ -114,6 +114,8 @@ android {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    // 单测默认用 mockable android.jar，org.json 会抛 "not mocked"；测试显式使用真实 org.json（不进 APK）
+    testImplementation("org.json:json:20200518")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")

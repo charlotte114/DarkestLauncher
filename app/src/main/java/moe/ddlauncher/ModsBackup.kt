@@ -48,8 +48,9 @@ object ModsBackup {
     fun create(): Snapshot = snapshot(store().create())
 
     @Synchronized
-    fun restore(snapshot: Snapshot) {
-        store().restore(snapshot.file)
+    fun restore(snapshot: Snapshot, groups: ModGroups) {
+        store().restore(snapshot.file, prepareStage = groups::prepareRestore)
+        groups.invalidate()
     }
 
     @Synchronized

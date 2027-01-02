@@ -50,6 +50,7 @@ internal fun SlotConfiguration(
     onOpenBackups: () -> Unit = {},
 ) {
     val index = slot.index
+    val readable = !slot.hasSave || slot.meta.config != null
     val dlc = state.slotDlc[index].orEmpty()
     val mode = GameDlc.sanitizeModeForDlc(state.newSaveModes[index].orEmpty(), dlc)
     var pickingDlc by rememberSaveable(index) { mutableStateOf(false) }
@@ -90,9 +91,10 @@ internal fun SlotConfiguration(
             SettingsRow(
                 title = "DLC",
                 onClick = { pickingDlc = true },
-                enabled = !state.saveBusy,
+                enabled = readable && !state.saveBusy,
                 trailing = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!readable) Text("读取失败", color = MaterialTheme.colorScheme.error)
+                    else Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("${dlc.size} / ${GameDlc.ALL.size}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.width(8.dp))
                         Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "选择 DLC")
@@ -115,7 +117,7 @@ internal fun SlotConfiguration(
             )
         }
     }
-    if (pickingDlc) {
+    if (pickingDlc && readable) {
         val required = if (slot.hasSave) GameDlc.requiredBy(slot.meta.gameMode) else null
         ModalBottomSheet(
             onDismissRequest = { pickingDlc = false },

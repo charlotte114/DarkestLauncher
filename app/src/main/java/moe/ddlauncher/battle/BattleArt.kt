@@ -13,8 +13,10 @@ import android.os.Looper
 import android.os.Process
 import android.util.LruCache
 import moe.ddlauncher.DataPack
-import moe.ddlauncher.ModGroups
 import moe.ddlauncher.ModRepo
+import moe.ddlauncher.SaveLists
+import moe.ddlauncher.SaveSlots
+import moe.ddlauncher.SlotMods
 import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -132,9 +134,11 @@ private class BattleFiles(context: Context) {
         // 所以这里扫到的 enabled 正好就是当前战役启用的集合；覆盖优先级按该存档 persist.game.json 的 applied_ugcs 排。
         val enabled = ModRepo().scan().filter { it.enabled && !it.dir.name.startsWith('.') }
         val slot = context.getSharedPreferences("launch_state", 0).getInt("last_direct_slot", 0)
-        val file = moe.ddlauncher.SaveSlots.gameFile(slot)
-        val names = if (file.isFile) moe.ddlauncher.BinarySave.appliedOrder(file.readBytes()).orEmpty() else emptyList()
-        val orderedIds = moe.ddlauncher.SlotMods.mapNamesToIds(names, enabled)
+        val file = SaveSlots.gameFile(slot)
+        val refs = runCatching { SaveLists.parse(SaveLists.readBytes(file)).refs(SaveLists.APPLIED) }.getOrNull().orEmpty()
+        val orderedIds = SlotMods.Library(enabled).resolve(
+            hasSave = true, saveModRefs = refs, savedOrder = emptyList(), savedEnabled = null, presetDirty = false,
+        ).enabledIds
         val rank = orderedIds.withIndex().associate { it.value to it.index }
         enabled.sortedBy { rank[it.id] ?: Int.MAX_VALUE }.map { it.dir }
     }.getOrDefault(emptyList())

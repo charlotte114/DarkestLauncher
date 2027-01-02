@@ -31,7 +31,25 @@ object SaveSlots {
     ) {
         val name: String get() = "存档 ${index + 1}"
         fun path(): String = dir.name
+
+        fun reloadConfig(): Slot {
+            val file = File(dir, "persist.game.json")
+            val exists = file.isFile
+            val current = if (exists) SaveMetaReader.read(dir, previousProgress = meta.takeIf { hasSave })
+                else SaveMetaReader.SlotMeta()
+            return copy(
+                hasSave = exists, meta = current,
+                modified = maxOf(modified, file.lastModified()),
+                modCount = if (current.config != null) current.modRefs.size else -1,
+            )
+        }
     }
+
+    internal const val TEMP_SUFFIX = ".launcher-tmp"
+
+    /** 引擎和启动器写入时的中间文件不能进入备份或还原目录。 */
+    internal fun isTransientFile(name: String): Boolean =
+        name.endsWith(".tmp") || name.endsWith(".old") || name.endsWith(TEMP_SUFFIX)
 
     /** 存档根目录 */
     fun root(): File = alternateRoot ?: Game.saveDir()
@@ -56,15 +74,11 @@ object SaveSlots {
             val gameFile = File(f, "persist.game.json")
             val hasGame = gameFile.isFile
             val meta = runCatching { SaveMetaReader.read(f) }.getOrDefault(SaveMetaReader.SlotMeta())
-            val mods = meta.modNames.size.takeIf { hasGame && meta.modNames.isNotEmpty() }
-                ?: if (hasGame) {
-                    runCatching { BinarySave.appliedOrder(gameFile.readBytes())?.size }.getOrNull()
-                } else null
             found[index] = Slot(
                 index = index,
                 dir = f,
                 hasSave = hasGame,
-                modCount = mods ?: meta.modNames.size.takeIf { it > 0 } ?: if (hasGame) 0 else -1,
+                modCount = if (hasGame && meta.config != null) meta.modRefs.size else -1,
                 modified = files.maxOfOrNull { it.lastModified() } ?: 0L,
                 meta = meta,
             )

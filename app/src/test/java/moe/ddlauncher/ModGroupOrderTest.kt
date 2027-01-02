@@ -29,6 +29,27 @@ class ModGroupOrderTest {
 
     private fun group(id: String, name: String) = ModGroup(id, name)
 
+    private fun resolve(
+        mods: List<ModInfo>,
+        hasSave: Boolean,
+        saveModNames: List<String>,
+        savedOrder: List<String>,
+        savedEnabled: List<String>?,
+        presetDirty: Boolean,
+        defaultNewEnabledIds: List<String> = emptyList(),
+        defaultNewOrderIds: List<String> = emptyList(),
+        newSaveManualOrder: Boolean = false,
+    ): SlotMods.State = SlotMods.Library(mods).resolve(
+        hasSave = hasSave,
+        saveModRefs = saveModNames.map { ModRef(it, MOD_LOCAL_SOURCE) },
+        savedOrder = savedOrder,
+        savedEnabled = savedEnabled,
+        presetDirty = presetDirty,
+        defaultNewEnabledIds = defaultNewEnabledIds,
+        defaultNewOrderIds = defaultNewOrderIds,
+        newSaveManualOrder = newSaveManualOrder,
+    )
+
     @Test
     fun cleanStateEnforcesSingleGroupPerModAndDropsOrphanAssignments() {
         val groups = listOf(group("g1", "核心"), group("g2", "辅助"))
@@ -98,7 +119,7 @@ class ModGroupOrderTest {
         val libOrder = libSnap().libraryOrderIds(mods)
         assertEquals(listOf("b2", "b1", "a2", "a1", "u2", "u1"), libOrder)
 
-        val initial = SlotMods.resolve(mods, false, emptyList(), emptyList(), null, false, emptyList(), libOrder)
+        val initial = resolve(mods, false, emptyList(), emptyList(), null, false, emptyList(), libOrder)
         assertEquals(libOrder, initial.orderIds)
         assertTrue(initial.enabledIds.isEmpty())
 
@@ -108,7 +129,7 @@ class ModGroupOrderTest {
         assertEquals(libOrder, s3.orderIds)
         assertEquals(listOf("b2", "a1", "u1"), s3.enabledIds)
 
-        val restored = SlotMods.resolve(mods, false, emptyList(), s3.orderIds, s3.enabledIds, false, emptyList(), libOrder)
+        val restored = resolve(mods, false, emptyList(), s3.orderIds, s3.enabledIds, false, emptyList(), libOrder)
         assertEquals(listOf("b2", "a1", "u1"), restored.enabledIds)
         assertEquals(libOrder, restored.orderIds)
         assertEquals(s3.enabledIds, restored.orderIds.filter { it in s3.enabledIds.toSet() })
@@ -118,7 +139,7 @@ class ModGroupOrderTest {
     fun existingSaveOrderUnchangedAndLibraryGroupReorderChangesNewSaveDefault() {
         val mods = sixMods()
         val snap = libSnap()
-        val existing = SlotMods.resolve(mods, true, listOf("u1", "a1"), listOf("b2", "u1"), null, false, emptyList(), snap.libraryOrderIds(mods))
+        val existing = resolve(mods, true, listOf("u1", "a1"), listOf("b2", "u1"), null, false, emptyList(), snap.libraryOrderIds(mods))
         assertEquals(listOf("u1", "a1"), existing.enabledIds)
         assertEquals(listOf("u1", "a1"), existing.orderIds.take(2))
         assertFalse(existing.groupOrdered)
@@ -126,7 +147,7 @@ class ModGroupOrderTest {
         val swapped = snap.copy(groups = listOf(snap.groups[1], snap.groups[0]))
         val libOrder = swapped.libraryOrderIds(mods)
         assertEquals(listOf("a2", "a1", "b2", "b1", "u2", "u1"), libOrder)
-        val st = SlotMods.resolve(mods, false, emptyList(), emptyList(), null, false, emptyList(), libOrder)
+        val st = resolve(mods, false, emptyList(), emptyList(), null, false, emptyList(), libOrder)
         assertEquals(libOrder, st.orderIds)
     }
 
@@ -134,7 +155,7 @@ class ModGroupOrderTest {
     fun newSaveManualReorderChangesPriorityOrderAndSurvivesLaterToggle() {
         val mods = sixMods()
         val libOrder = libSnap().libraryOrderIds(mods)
-        val initial = SlotMods.resolve(mods, false, emptyList(), emptyList(), null, false, emptyList(), libOrder)
+        val initial = resolve(mods, false, emptyList(), emptyList(), null, false, emptyList(), libOrder)
         val enabled = initial.toggle(listOf("b2", "a1", "u1"), true)
         assertEquals(listOf("b2", "a1", "u1"), enabled.enabledIds)
 
@@ -147,7 +168,7 @@ class ModGroupOrderTest {
         assertEquals(later.enabledIds, later.orderIds.filter { it in later.enabledIds.toSet() })
 
         // 建档前再次读回草稿：enabledIds 与 orderIds 过滤后的顺序一致，native 写入与预设落盘顺序相同
-        val again = SlotMods.resolve(mods, false, emptyList(), later.orderIds, later.enabledIds, false, emptyList(), libOrder)
+        val again = resolve(mods, false, emptyList(), later.orderIds, later.enabledIds, false, emptyList(), libOrder)
         assertEquals(again.enabledIds, again.orderIds.filter { it in again.enabledIds.toSet() })
     }
 
@@ -173,17 +194,17 @@ class ModGroupOrderTest {
         val mods = sixMods()
         val libOrder = libSnap().libraryOrderIds(mods)
         // 先开关一个 mod，slotOrder 已存了旧库顺序
-        val toggled = SlotMods.resolve(mods, false, emptyList(), emptyList(), null, false, emptyList(), libOrder)
+        val toggled = resolve(mods, false, emptyList(), emptyList(), null, false, emptyList(), libOrder)
             .toggle(listOf("u1"), true)
         // 库分组调序后：未手动排序的新档忽略旧 slotOrder，采用新库顺序，但保留已启用选择
         val newLibOrder = listOf("a2", "a1", "b2", "b1", "u2", "u1")
-        val followed = SlotMods.resolve(mods, false, emptyList(), toggled.orderIds, toggled.enabledIds, false, emptyList(), newLibOrder, false)
+        val followed = resolve(mods, false, emptyList(), toggled.orderIds, toggled.enabledIds, false, emptyList(), newLibOrder, false)
         assertEquals(newLibOrder, followed.orderIds)
         assertEquals(listOf("u1"), followed.enabledIds)
 
         // 用户在该新档手动排序后，改库分组顺序不再覆盖该槽位的手动顺序
         val manualSaved = followed.copy(orderIds = listOf("u1", "b2", "a1", "b1", "a2", "u2"), enabledIds = listOf("u1"))
-        val kept = SlotMods.resolve(mods, false, emptyList(), manualSaved.orderIds, manualSaved.enabledIds, false, emptyList(), newLibOrder, true)
+        val kept = resolve(mods, false, emptyList(), manualSaved.orderIds, manualSaved.enabledIds, false, emptyList(), newLibOrder, true)
         assertEquals(manualSaved.orderIds, kept.orderIds)
         assertEquals(listOf("u1"), kept.enabledIds)
     }

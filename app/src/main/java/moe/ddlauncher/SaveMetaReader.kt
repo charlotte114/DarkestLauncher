@@ -31,11 +31,14 @@ object SaveMetaReader {
         val playTimeSec: Long = -1L,
         val heroCount: Int = -1,
         val dateTime: String = "",
-        val modNames: List<String> = emptyList(),
-        /** 根下 `dlc` 列表的 name 项（该存档启用的 DLC id） */
-        val dlcNames: List<String> = emptyList(),
         val sizeBytes: Long = 0L,
+        /** 已建档槽位必须有可验证的配置快照才能编辑或同步。 */
+        val config: SaveConfig? = null,
     ) {
+        val modRefs: List<ModRef> get() = config?.applied.orEmpty()
+        val modNames: List<String> get() = modRefs.map { it.name }
+        val dlcNames: List<String> get() = config?.dlc.orEmpty().map { it.name }
+
         /** 地点展示文本（与引擎 SetupProfile 一致：副本中显示区域名，否则显示小镇） */
         val areaLabel: String
             get() = if (inRaid) "${dungeonLabel(dungeonKey)} · 副本中" else "小镇 / 庄园"
@@ -102,28 +105,19 @@ object SaveMetaReader {
         var gameMode = ""
         var playTimeSec = -1L
         var dateTime = ""
-        var modNames = emptyList<String>()
-        var dlcNames = emptyList<String>()
-
-        if (gameFile.isFile && gameFile.length() in 1..32L * 1024 * 1024) {
-            val bytes = runCatching { gameFile.readBytes() }.getOrNull()
-            if (bytes != null && isTextJson(bytes)) {
-                // textsave / 明文 JSON 存档（与引擎 0x74c9c0 对 '{' 分支的支持对应）
-                runCatching {
-                    val root = org.json.JSONObject(String(bytes, StandardCharsets.UTF_8).removePrefix("\uFEFF").trim())
-                    val base = root.optJSONObject("base_root") ?: root
-                    estateName = base.optString("estatename", "").cleanText()
-                    dungeonKey = base.optString("raiddungeon", "").cleanText()
-                    gameMode = base.optString("game_mode", "").cleanText()
-                    inRaid = parseJsonBool(base.opt("inraid")) ?: (dungeonKey.isNotEmpty() && dungeonKey != "none")
-                    val pt = base.optDouble("totalelapsed", -1.0)
-                    if (!pt.isNaN() && pt >= 0) playTimeSec = pt.toLong()
-                    dateTime = base.optString("date_time", "").cleanText()
-                    val applied = base.optJSONObject("applied_ugcs_1_0") ?: root.optJSONObject("applied_ugcs_1_0")
-                    modNames = jsonModNames(applied)
-                    dlcNames = jsonModNames(base.optJSONObject("dlc"))
-                }
-            } else if (bytes != null) {
+        val config = if (!gameFile.isFile) null else runCatching {
+            val bytes = SaveLists.readBytes(gameFile)
+            val lists = SaveLists.parse(bytes)
+            if (lists is JsonSave) {
+                val base = lists.base
+                estateName = base.optString("estatename", "").cleanText()
+                dungeonKey = base.optString("raiddungeon", "").cleanText()
+                gameMode = base.optString("game_mode", "").cleanText()
+                inRaid = parseJsonBool(base.opt("inraid")) ?: (dungeonKey.isNotEmpty() && dungeonKey != "none")
+                val pt = base.optDouble("totalelapsed", -1.0)
+                if (!pt.isNaN() && pt >= 0) playTimeSec = pt.toLong()
+                dateTime = base.optString("date_time", "").cleanText()
+            } else {
                 val tree = B101View(bytes)
                 val root = tree.rootAi
                 if (root >= 0) {
@@ -137,16 +131,15 @@ object SaveMetaReader {
                         if (!f.isNaN() && f.isFinite() && f >= 0) playTimeSec = f.toLong()
                     }
                     dateTime = tree.stringAt(tree.scalarChild(root, "date_time"))?.cleanText().orEmpty()
-                    modNames = runCatching { BinarySave.appliedOrder(bytes).orEmpty() }.getOrDefault(emptyList())
-                    dlcNames = runCatching { BinarySave.listNames(bytes, "dlc").orEmpty() }.getOrDefault(emptyList())
                 }
             }
-        }
+            SaveConfig(lists.refs(SaveLists.APPLIED), lists.refs(SaveLists.DLC), SaveLists.version(bytes))
+        }.getOrNull()
 
         // 开关和排序只写 persist.game.json，无需反复读取数十 MB 的战役日志和名册。
         if (previousProgress != null) return previousProgress.copy(
             estateName = estateName, inRaid = inRaid, dungeonKey = dungeonKey, gameMode = gameMode,
-            playTimeSec = playTimeSec, dateTime = dateTime, modNames = modNames, dlcNames = dlcNames,
+            playTimeSec = playTimeSec, dateTime = dateTime, config = config,
         )
 
         val week = readWeekFromLog(File(dir, "persist.campaign_log.json"))
@@ -186,9 +179,8 @@ object SaveMetaReader {
             playTimeSec = playTimeSec,
             heroCount = heroCount,
             dateTime = dateTime,
-            modNames = modNames,
-            dlcNames = dlcNames,
             sizeBytes = size,
+            config = config,
         )
     }
 
@@ -245,16 +237,6 @@ object SaveMetaReader {
         is Number -> v.toInt() != 0
         is String -> when (v.lowercase()) { "true", "1" -> true; "false", "0" -> false; else -> null }
         else -> null
-    }
-
-    private fun jsonModNames(applied: org.json.JSONObject?): List<String> {
-        if (applied == null) return emptyList()
-        val keys = applied.keys().asSequence().toList().sortedWith { a, b ->
-            val ia = a.toIntOrNull()
-            val ib = b.toIntOrNull()
-            if (ia != null && ib != null) ia.compareTo(ib) else a.compareTo(b)
-        }
-        return keys.mapNotNull { k -> applied.optJSONObject(k)?.optString("name")?.takeIf { it.isNotBlank() } }
     }
 
     private fun String.cleanText(): String =

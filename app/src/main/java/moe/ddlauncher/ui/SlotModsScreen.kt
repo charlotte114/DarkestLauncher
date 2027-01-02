@@ -103,6 +103,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import moe.ddlauncher.AppViewModel
+import moe.ddlauncher.MOD_LOCAL_SOURCE
 import moe.ddlauncher.ModGroup
 import moe.ddlauncher.ModGroups
 import moe.ddlauncher.ModInfo
@@ -312,7 +313,7 @@ fun ModManagementScreen(
     val canEdit = state.hasAccess && !state.saveBusy && !state.modsBackupBusy && state.busy == null
     val canReorder = !selecting && (library || enabledIds.size >= 2)
     val allSelected = visibleIds.isNotEmpty() && selected.containsAll(visibleIds)
-    val missing = config?.missingNames.orEmpty()
+    val missing = config?.missingRefs.orEmpty()
     val libScrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val librarySlogan = remember { LibrarySlogans.random() }
     val colors = MaterialTheme.colorScheme
@@ -707,9 +708,9 @@ fun ModManagementScreen(
                             item(key = "config") {
                                 Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
                                     SlotConfiguration(
-                                    slot, state, onNewSaveNameChange, onNewSaveModeChange, onToggleDlc, onSetDlc,
-                                    onOpenBackups = { slotActions.backup(slot.index) },
-                                )
+                                        slot, state, onNewSaveNameChange, onNewSaveModeChange, onToggleDlc, onSetDlc,
+                                        onOpenBackups = { slotActions.backup(slot.index) },
+                                    )
                                 }
                             }
                             if (missing.isNotEmpty()) {
@@ -717,6 +718,16 @@ fun ModManagementScreen(
                                     MissingModsBanner(
                                         count = missing.size,
                                         onClick = { showMissing = true },
+                                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                                    )
+                                }
+                            }
+                            (state.modSyncIssues[slotIndex] ?: config?.issue)?.let { issue ->
+                                item(key = "mod-sync-issue") {
+                                    Text(
+                                        if (slot.hasSave) "MOD 未同步到存档：$issue" else issue,
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.bodySmall,
                                         modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
                                     )
                                 }
@@ -934,7 +945,15 @@ fun ModManagementScreen(
             onDismissRequest = { showMissing = false },
             title = { Text("缺少的 MOD") },
             text = {
-Text(missing.joinToString("\n"), Modifier.verticalScroll(rememberScrollState()))
+                val entries = missing.joinToString("\n") { ref ->
+                    val source = when (ref.source) {
+                        MOD_LOCAL_SOURCE -> "本地"
+                        "" -> "来源未知"
+                        else -> ref.source
+                    }
+                    "${ref.name}（$source）"
+                }
+                Text(entries, Modifier.verticalScroll(rememberScrollState()))
             },
             confirmButton = { TextButton(onClick = { showMissing = false; onOpenWorkshop() }) { Text("创意工坊") } },
             dismissButton = { TextButton(onClick = { showMissing = false }) { Text("关闭") } },

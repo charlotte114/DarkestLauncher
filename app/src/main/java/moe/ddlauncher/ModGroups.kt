@@ -30,11 +30,11 @@ data class ModGroup(val id: String, val name: String)
  * 每个存档位（`profile_N`）独立的配置：
  *  - `slotOrder`：该槽位列表 / 优先级的完整 mod 顺序（mod 逻辑名 `id`）；
  *  - `slotEnabled`：该槽位显式启用过的 mod id 列表（空列表也表示“显式全关”，所以键存在与否有意义）；
- *  - `slotPreset`：尚未落进已存在存档的“新建存档预置”槽位集合。
- *    当 `persist.game.json` 还不存在（还没建档）时，这里存的就是建好后要写入的启用 MOD 列表；
- *    一旦建档落盘并写入 `persist.game.json`，该标记移除，此后以存档文件里的 `applied_ugcs` 为准。
+ *  - `slotPreset`：已发起建档、等待向新建存档写入 MOD 选择的槽位集合。
+ *    空槽编辑只保存草稿。启动后确认写入成功才移除待写标记，此后以存档里的 `applied_ugcs` 为准。
  */
-class ModGroups(context: Context) {
+class ModGroups internal constructor(private val fallback: File) {
+    constructor(context: Context) : this(File(context.getExternalFilesDir(null), "mod-groups.json"))
 
     data class Snapshot(
         val groups: List<ModGroup> = emptyList(),
@@ -111,11 +111,9 @@ class ModGroups(context: Context) {
         /** 某个槽位存过的完整 mod 顺序；没排过就是空列表。 */
         fun slotOrderOf(slot: Int): List<String> = slotOrder[slot].orEmpty()
 
-        fun slotEnabledOf(slot: Int): List<String>? =
-            if (slotEnabled.containsKey(slot)) slotEnabled[slot] else null
+        fun slotEnabledOf(slot: Int): List<String>? = slotEnabled[slot]
 
-        fun slotDlcOf(slot: Int): List<String>? =
-            if (slotDlc.containsKey(slot)) slotDlc[slot] else null
+        fun slotDlcOf(slot: Int): List<String>? = slotDlc[slot]
     }
 
     data class Section(val group: ModGroup?, val mods: List<ModInfo>) {
@@ -125,6 +123,7 @@ class ModGroups(context: Context) {
 
     companion object {
         const val UNGROUPED = "未分组"
+        private const val FILE_NAME = ".launcher-groups.json"
 
         /** 只保留指向现有自定义组的归属（传入的键已是逻辑名），保证每个 mod 至多属于一个组。 */
         internal fun cleanAssign(assign: Map<String, String>, groups: List<ModGroup>): Map<String, String> {
@@ -163,9 +162,23 @@ class ModGroups(context: Context) {
         }
     }
 
-    private val fallback = File(context.getExternalFilesDir(null), "mod-groups.json")
+    /** 只修改换入前的临时目录。备份没有分组时，备用配置也只能作为草稿恢复。 */
+    internal fun prepareRestore(stage: File) {
+        val file = File(stage, FILE_NAME)
+        val source = file.takeIf { it.isFile } ?: fallback.takeIf { it.isFile } ?: return
+        val json = JSONObject(source.readText())
+        json.remove("slotPreset")
+        file.writeText(json.toString())
+        check(preferPrimary(file)) { "无法更新还原的 MOD 配置时间，已取消还原。" }
+    }
 
-    private fun primary(): File = File(Game.modsDir(), ".launcher-groups.json")
+    // 备用文件可能来自之前无权限的会话。主文件与备用文件同一时间时，load 优先选主文件。
+    private fun preferPrimary(file: File): Boolean {
+        if (!fallback.isFile || file.lastModified() >= fallback.lastModified()) return true
+        return file.setLastModified(fallback.lastModified()) && file.lastModified() >= fallback.lastModified()
+    }
+
+    private fun primary(): File = File(Game.modsDir(), FILE_NAME)
 
     @Volatile
     private var cached: Snapshot? = null
@@ -288,13 +301,19 @@ class ModGroups(context: Context) {
             })
             put("slotCustomOrder", JSONArray().apply { snap.slotCustomOrder.sorted().forEach { put(it) } })
         }.toString()
-        val targets = listOf(primary(), fallback)
-        for (f in targets) {
+        val primary = primary()
+        for (f in listOf(primary, fallback)) {
             val ok = runCatching {
                 f.parentFile?.let { if (!it.isDirectory) it.mkdirs() }
                 val tmp = File(f.parentFile, f.name + ".tmp")
                 try {
                     tmp.writeText(json)
+                    if (f == primary) {
+                        check(preferPrimary(tmp))
+                    } else if (primary.isFile && tmp.lastModified() <= primary.lastModified()) {
+                        // 外部存储 mtime 可能只有秒级精度。只有下次重读会选中备用文件才算成功。
+                        check(tmp.setLastModified(primary.lastModified() + 1000L) && tmp.lastModified() > primary.lastModified())
+                    }
                     check(tmp.renameTo(f))
                 } finally {
                     tmp.delete()
@@ -417,19 +436,26 @@ class ModGroups(context: Context) {
 
     // ---------------- 每个存档位独立的 MOD 顺序 / 启用集合 / 新建预设标记 ----------------
 
-    /** 同一次编辑只落盘一次，避免只更新了顺序或预设标记。空的启用列表代表显式全关。 */
-    @Synchronized fun setSlotMods(
+    fun setSlotMods(
         slot: Int,
         state: SlotMods.State,
         pending: Boolean,
         markCustomOrder: Boolean = false,
+    ): Boolean = setSlotMods(mapOf(slot to state), pending, markCustomOrder)
+
+    /** 同一次编辑或启动只落盘一次，避免分批标记多个空槽。空的启用列表代表显式全关。 */
+    @Synchronized fun setSlotMods(
+        states: Map<Int, SlotMods.State>,
+        pending: Boolean,
+        markCustomOrder: Boolean = false,
     ): Boolean {
+        if (states.isEmpty()) return true
         val snap = snapshot()
         val next = snap.copy(
-            slotOrder = snap.slotOrder + (slot to state.orderIds),
-            slotEnabled = snap.slotEnabled + (slot to state.enabledIds),
-            slotPreset = if (pending) snap.slotPreset + slot else snap.slotPreset - slot,
-            slotCustomOrder = if (markCustomOrder) snap.slotCustomOrder + slot else snap.slotCustomOrder,
+            slotOrder = snap.slotOrder + states.mapValues { it.value.orderIds },
+            slotEnabled = snap.slotEnabled + states.mapValues { it.value.enabledIds },
+            slotPreset = if (pending) snap.slotPreset + states.keys else snap.slotPreset - states.keys,
+            slotCustomOrder = if (markCustomOrder) snap.slotCustomOrder + states.keys else snap.slotCustomOrder,
         )
         return next == snap || save(next)
     }
@@ -447,18 +473,13 @@ class ModGroups(context: Context) {
     }
 
     /** 清空某槽位的启动器 MOD / DLC 配置（用于删除该存档后恢复未配置状态）。 */
-    @Synchronized fun clearSlotModConfig(slot: Int) {
+    @Synchronized fun clearSlotModConfig(slot: Int): Boolean {
         val snap = snapshot()
-        val nextEnabled = HashMap(snap.slotEnabled).apply { remove(slot) }
-        val nextOrder = HashMap(snap.slotOrder).apply { remove(slot) }
-        val nextPreset = HashSet(snap.slotPreset).apply { remove(slot) }
-        val nextDlc = HashMap(snap.slotDlc).apply { remove(slot) }
-        val nextCustomOrder = snap.slotCustomOrder - slot
-        save(
-            snap.copy(
-                slotOrder = nextOrder, slotEnabled = nextEnabled, slotPreset = nextPreset,
-                slotDlc = nextDlc, slotCustomOrder = nextCustomOrder,
-            ),
+        val next = snap.copy(
+            slotOrder = snap.slotOrder - slot, slotEnabled = snap.slotEnabled - slot,
+            slotPreset = snap.slotPreset - slot, slotDlc = snap.slotDlc - slot,
+            slotCustomOrder = snap.slotCustomOrder - slot,
         )
+        return next == snap || save(next)
     }
 }
