@@ -155,7 +155,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (ids.isEmpty()) return@forEach
                 val state = SlotMods.State(snap.slotEnabledOf(slot) ?: ids, snap.slotOrderOf(slot).ifEmpty { ids })
                 // 旧版预排顺序只代表草稿，不能凭此授权覆盖已有存档。
-                check(groupStore.setSlotMods(slot, state, pending = slot in snap.slotPreset))
+                check(groupStore.setSlotMods(slot, state, pending = slot in snap.slotPreset, markCustomOrder = true))
             }
             legacy.edit().clear().apply()
             groupStore.invalidate()
@@ -697,12 +697,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (visibleIds == reorderedVisibleIds) return
         val before = visibleIds.toList()
         val after = reorderedVisibleIds.toList()
-        enqueueSlotEdit { applySlotModEdit(slot) { it.reorder(before, after) } }
+        enqueueSlotEdit { applySlotModEdit(slot, markCustomOrder = true) { it.reorder(before, after) } }
     }
 
     /** 开关、拖动和崩溃排查都在同一队列中操作。返回值供批量操作区分成功与失败。 */
     private suspend fun applySlotModEdit(
-        slot: Int, change: (SlotMods.State) -> SlotMods.State,
+        slot: Int, markCustomOrder: Boolean = false, change: (SlotMods.State) -> SlotMods.State,
     ): Boolean = withContext(Dispatchers.IO) {
         val library = SlotMods.Library(_state.value.mods)
         val target = readSlotForEdit(slot) ?: return@withContext false
@@ -710,7 +710,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val next = change(cur)
         if (next == cur) return@withContext true
         try {
-            modSync.saveEdit(target, next, library)?.let { DdLog.i(getApplication(), "modorder", it.summary) }
+            modSync.saveEdit(target, next, library, markCustomOrder = markCustomOrder)
+                ?.let { DdLog.i(getApplication(), "modorder", it.summary) }
             publishSlot(slot, synced = true)
             true
         } catch (e: CancellationException) {
@@ -866,9 +867,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------- 自定义分组 ----------------
 
-    /** 分组只是标签，不改任何存档的 MOD 启用与加载顺序，也不触发任何写档动作。 */
+    /** 同步 MOD 库分组到 UI。分组顺序变化时同步重算新档默认顺序；不改已有存档的写档顺序。 */
     private fun syncGroups() {
-        _state.update { it.copy(groups = groupStore.snapshot()) }
+        val snap = groupStore.snapshot()
+        val mods = _state.value.mods
+        _state.update { ui ->
+            ui.copy(
+                groups = snap,
+                slotMods = SlotMods.Library(mods).resolveAll(ui.saveSlots, snap),
+            )
+        }
     }
 
     fun createGroup(name: String): Boolean {
@@ -885,16 +893,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteGroup(id: String) {
-        groupStore.deleteGroup(id)
-        DdLog.i(getApplication(), "grp", "delete $id")
+        if (groupStore.deleteGroup(id)) {
+            DdLog.i(getApplication(), "grp", "delete $id")
+        } else {
+            operationError("删除分组失败，请检查存储权限。")
+        }
         syncGroups()
     }
 
     fun moveModsToGroup(ids: List<String>, groupId: String?) {
         if (ids.isEmpty()) return
-        groupStore.assign(ids, groupId)
+        if (!groupStore.assign(ids, groupId, _state.value.mods)) {
+            operationError("移动分组失败，请检查存储权限。")
+            return
+        }
         DdLog.i(getApplication(), "grp", "move ${ids.size} -> ${groupId ?: "-"}")
         syncGroups()
+    }
+
+    /** 保存 MOD 库某个分组（空串为「未分组」）内的 mod 顺序；返回是否写入成功。 */
+    fun reorderGroupMods(groupId: String, ids: List<String>): Boolean {
+        if (ids.isEmpty()) return true
+        if (!groupStore.setOrder(groupId, ids)) {
+            operationError("保存组内顺序失败，请检查存储权限。")
+            return false
+        }
+        syncGroups()
+        return true
     }
 
     fun setDownloadGroup(groupId: String?) {
@@ -914,7 +939,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val target = snap.downloadTarget ?: return
         if (!snap.exists(target)) return
         if (snap.groupOf(dirName).isNotEmpty()) return
-        groupStore.assign(listOf(dirName), target)
+        groupStore.assign(listOf(dirName), target, _state.value.mods)
         DdLog.i(getApplication(), "grp", "install $dirName -> ${snap.nameOf(target)}")
     }
 

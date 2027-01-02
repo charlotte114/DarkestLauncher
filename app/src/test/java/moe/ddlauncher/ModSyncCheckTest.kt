@@ -345,6 +345,47 @@ class ModSyncCheckTest {
         assertEquals(setOf(0), groups.snapshot().slotPreset)
     }
 
+    @Test fun newSaveManualOrderPersistsSeparatelyFromDraftAndGroupOrder() {
+        val library = SlotMods.Library(mods)
+        val slot = SaveSlots.list()[0]
+        val initial = library.resolve(slot, groups.snapshot())
+        assertTrue(initial.groupOrdered)
+        val libOrder = groups.snapshot().libraryOrderIds(mods)
+        assertEquals(libOrder, initial.orderIds)
+
+        // 手动拖动只把顺序标为手动，不因为空槽草稿进入 slotPreset
+        val manual = initial.toggle(listOf("a", "b"), true).reorder(listOf("a", "b"), listOf("b", "a"))
+        assertNull(sync.saveEdit(slot, manual, library, markCustomOrder = true))
+        val snap = ModGroups(fallback).snapshot()
+        assertTrue(snap.slotPreset.isEmpty())
+        assertTrue(snap.hasCustomSlotOrder(0))
+
+        // 库内顺序反转后：已手动排序的槽位保持手动顺序，未手动排序的槽位跟随新库顺序
+        assertTrue(groups.setOrder("", libOrder.reversed()))
+        val manualResolved = library.resolve(SaveSlots.list()[0], groups.snapshot())
+        assertEquals(listOf("b", "a"), manualResolved.enabledIds)
+        assertEquals(manual.orderIds, manualResolved.orderIds)
+        val followResolved = library.resolve(SaveSlots.list()[1], groups.snapshot())
+        assertEquals(libOrder.reversed(), followResolved.orderIds)
+    }
+
+    @Test fun clearSlotModConfigClearsCustomOrderAndPreservesItWhenSaveFails() {
+        val slot = SaveSlots.list()[0]
+        val library = SlotMods.Library(mods)
+        val manual = library.resolve(slot, groups.snapshot()).toggle(listOf("b"), true)
+        assertTrue(groups.setSlotMods(0, manual, pending = false, markCustomOrder = true))
+        assertTrue(groups.setSlotMods(1, manual, pending = false, markCustomOrder = true))
+        assertTrue(groups.snapshot().hasCustomSlotOrder(0))
+
+        assertTrue(groups.clearSlotModConfig(1))
+        assertFalse(groups.snapshot().hasCustomSlotOrder(1))
+
+        blockGroupWrites()
+        assertFalse(groups.clearSlotModConfig(0))
+        assertTrue(groups.snapshot().hasCustomSlotOrder(0))
+        assertTrue(ModGroups(fallback).snapshot().hasCustomSlotOrder(0))
+    }
+
     @Test fun emptySlotDraftOnlyBecomesPendingOnLaunch() {
         val draft = SlotMods.State(listOf("b"), listOf("b", "a"))
         assertNull(sync.saveEdit(SaveSlots.list()[0], draft, SlotMods.Library(mods)))

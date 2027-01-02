@@ -5,20 +5,34 @@ const val MOD_LOCAL_SOURCE = "mod_local_source"
 /** 引擎按原始名称和来源匹配。目录名仅用于启动器内部标识安装项。 */
 data class ModRef(val name: String, val source: String)
 
-/** 存档的 MOD 选择、排序和启动范围。所有计算只依赖本次扫描结果。 */
+/**
+ * 存档的 MOD 选择、排序和启动范围。所有计算只依赖本次扫描结果。
+ *
+ *  - 已建档且没有待写预设：以存档里的 `applied_ugcs`（映射为逻辑 id 后）为启用集合与加载顺序的真相。
+ *  - 空槽或待写预设：以启动器保存的 `savedEnabled` 为准；空槽默认关闭，展示顺序默认按 MOD 库分组顺序。
+ */
 object SlotMods {
     data class State(
+        /** 此存档启用的 mod id，按加载顺序从高到低（键 `"0"` 优先级最高，与 `applied_ugcs` 一致） */
         val enabledIds: List<String>,
+        /** 此存档 MOD 页的完整列表顺序：已有存档前段是 enabledIds；新档默认是 MOD 库分组顺序 */
         val orderIds: List<String>,
+        /** 存档引用但本地找不到的条目（保留名称与来源）。编辑已安装的 MOD 时仍需保留它们。 */
         val missingRefs: List<ModRef> = emptyList(),
         /** 存档无法读取、匹配有歧义或预设不完整时仍可展示，但禁止自动提交。 */
         val issue: String? = null,
+        /** 新档分组顺序模式：开关保持 `orderIds` 稳定，`enabledIds` 按 `orderIds` 顺序排列 */
+        val groupOrdered: Boolean = false,
     ) {
         fun isEnabled(modId: String): Boolean = modId in enabledIds
 
         fun toggle(ids: Collection<String>, enable: Boolean): State {
             val installed = orderIds.toSet()
             val enabled = applyToggle(enabledIds, orderIds, ids.filter { it in installed }, enable)
+            if (groupOrdered) {
+                val enabledSet = enabled.toSet()
+                return copy(enabledIds = orderIds.filter { it in enabledSet }, orderIds = orderIds)
+            }
             return copy(enabledIds = enabled, orderIds = fullOrderFrom(orderIds, orderIds, enabled))
         }
 
@@ -26,7 +40,8 @@ object SlotMods {
             val merged = mergeReordered(orderIds, visible, reordered)
             val active = enabledIds.toSet()
             val enabled = merged.filter { it in active }
-            return copy(enabledIds = enabled, orderIds = fullOrderFrom(orderIds, merged, enabled))
+            return if (groupOrdered) copy(enabledIds = enabled, orderIds = merged)
+            else copy(enabledIds = enabled, orderIds = fullOrderFrom(orderIds, merged, enabled))
         }
     }
 
@@ -45,8 +60,13 @@ object SlotMods {
 
         fun resolve(slot: SaveSlots.Slot, groups: ModGroups.Snapshot): State {
             val state = resolve(
-                slot.hasSave, slot.meta.modRefs, groups.slotOrderOf(slot.index),
-                groups.slotEnabledOf(slot.index), slot.index in groups.slotPreset,
+                hasSave = slot.hasSave,
+                saveModRefs = slot.meta.modRefs,
+                savedOrder = groups.slotOrderOf(slot.index),
+                savedEnabled = groups.slotEnabledOf(slot.index),
+                presetDirty = slot.index in groups.slotPreset,
+                defaultNewOrderIds = groups.libraryOrderIds(byId.values.toList()),
+                newSaveManualOrder = groups.hasCustomSlotOrder(slot.index),
             )
             return if (slot.hasSave && slot.meta.config == null) {
                 state.copy(issue = "无法完整读取存档配置，请检查存档格式、大小和读取权限。")
@@ -64,6 +84,10 @@ object SlotMods {
             savedEnabled: List<String>?,
             presetDirty: Boolean,
             defaultNewEnabledIds: List<String> = emptyList(),
+            /** MOD 库的分组展平顺序（组间按分组顺序，组内按组内顺序，未分组最后）；新档默认按它排列。 */
+            defaultNewOrderIds: List<String> = emptyList(),
+            /** 新档是否被用户用「排序」手动调过顺序；false 时始终跟随 [defaultNewOrderIds]（只保留启用选择） */
+            newSaveManualOrder: Boolean = false,
         ): State {
             val preferred = (savedEnabled ?: if (hasSave) emptyList() else defaultNewEnabledIds).toSet()
             val fromDisk = linkedSetOf<String>()
@@ -84,7 +108,28 @@ object SlotMods {
                 if (absent.isNotEmpty()) issue = "预设中缺少 MOD 目录 ${absent.joinToString("、")}，请补装后刷新。"
                 preferred.filter { it in byId }
             } else fromDisk.toList()
-            return State(enabled, fullOrderFrom(byId.keys.toList(), savedOrder, enabled), missing.toList(), issue)
+
+            val allIds = byId.keys.toList()
+            val useGroupOrder = !hasSave && defaultNewOrderIds.isNotEmpty()
+            val baseAllIds = if (useGroupOrder) {
+                val preferredOrder = defaultNewOrderIds.filter { it in byId }.distinct()
+                preferredOrder + allIds.filterNot { it in preferredOrder.toSet() }
+            } else allIds
+            val orderIds = when {
+                !useGroupOrder -> fullOrderFrom(allIds, savedOrder, enabled)
+                !newSaveManualOrder -> baseAllIds
+                else -> {
+                    // 用户在该新档的「排序」模式里手动排过：保留相对顺序，新装进来的 mod 补进列表
+                    val prev = savedOrder.filter { it in byId }.distinct()
+                    if (prev.isEmpty()) baseAllIds
+                    else prev + baseAllIds.filterNot { it in prev.toSet() }
+                }
+            }
+            val finalEnabled = if (useGroupOrder) {
+                val enabledSet = enabled.toSet()
+                orderIds.filter { it in enabledSet }
+            } else enabled
+            return State(finalEnabled, orderIds, missing.toList(), issue, groupOrdered = useGroupOrder)
         }
 
         private fun candidates(ref: ModRef): List<ModInfo> {

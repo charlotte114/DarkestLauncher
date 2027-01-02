@@ -70,17 +70,23 @@ class ModSyncCheck(private val groups: ModGroups, private val isGameRunning: () 
     }
 
     /** 空槽编辑只存草稿。启动建档是唯一能新增待写标记的操作。 */
-    fun saveEdit(slot: SaveSlots.Slot, state: SlotMods.State, library: SlotMods.Library): ModOrderSync.Result? {
-        if (slot.hasSave) return writeSlot(slot, state, library, rememberSelection = true)
+    fun saveEdit(
+        slot: SaveSlots.Slot,
+        state: SlotMods.State,
+        library: SlotMods.Library,
+        markCustomOrder: Boolean = false,
+    ): ModOrderSync.Result? {
+        if (slot.hasSave) return writeSlot(slot, state, library, rememberSelection = true, markCustomOrder = markCustomOrder)
         check(!isGameRunning()) { "请先退出游戏再修改存档。" }
         check(!SaveSlots.gameFile(slot.index).exists()) { "存档已变化，请刷新后重试。" }
         state.issue?.let { error(it) }
-        check(groups.setSlotMods(slot.index, state, pending = false)) { "无法保存 MOD 预设和列表顺序。" }
+        check(groups.setSlotMods(slot.index, state, pending = false, markCustomOrder = markCustomOrder)) { "无法保存 MOD 预设和列表顺序。" }
         return null
     }
 
     private fun writeSlot(
         slot: SaveSlots.Slot, state: SlotMods.State, library: SlotMods.Library, rememberSelection: Boolean,
+        markCustomOrder: Boolean = false,
     ): ModOrderSync.Result {
         check(!isGameRunning()) { "请先退出游戏再修改存档。" }
         val enabled = library.selection(state)
@@ -90,12 +96,12 @@ class ModSyncCheck(private val groups: ModGroups, private val isGameRunning: () 
         val result = ModOrderSync.write(enabled, index, state.missingRefs, version) {
             // 通过版本和编码校验后、丢失 Steam ID 之前，先保存能从同名 Title 反查到原目录的选择。
             if (enabled.any(library::hasDuplicateTitle) && snap.slotEnabledOf(index) != state.enabledIds) {
-                check(groups.setSlotMods(index, state, pending = index in snap.slotPreset)) { "无法记录同名 MOD 的目录选择。" }
+                check(groups.setSlotMods(index, state, pending = index in snap.slotPreset, markCustomOrder = markCustomOrder)) { "无法记录同名 MOD 的目录选择。" }
             }
         }
         check(result.success) { result.summary }
         if (rememberSelection) {
-            check(groups.setSlotMods(index, state, pending = false)) { "无法保存 MOD 配置。" }
+            check(groups.setSlotMods(index, state, pending = false, markCustomOrder = markCustomOrder)) { "无法保存 MOD 配置。" }
         } else if (index in snap.slotPreset) {
             check(groups.clearSlotPresets(index)) { "MOD 已核对，但无法清除待写预设，请检查存储权限后刷新。" }
         }

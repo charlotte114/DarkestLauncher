@@ -4,11 +4,10 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -41,10 +41,10 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -54,6 +54,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,10 +63,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -93,14 +92,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.PointerInputChange
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -127,7 +124,14 @@ import moe.ddlauncher.ModAliases
 import moe.ddlauncher.ModGroup
 import moe.ddlauncher.ModGroups
 import moe.ddlauncher.ModInfo
-import moe.ddlauncher.R
+
+/**
+ * 首页顶部 slogan 候选池。
+ * 目前列表只有一句时固定显示「我们的家族没落了。」；后续往列表里补充候选句后，每次进入存档页会自动随机抽取。
+ */
+private val HomeSlogans = listOf(
+    "我们的家族没落了。",
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -136,7 +140,6 @@ fun ModsApp(
     onGrant: () -> Unit,
     onRefresh: () -> Unit,
     onLaunch: () -> Unit,
-    onOpenWorkshop: () -> Unit,
     onOpenSettings: () -> Unit,
     onImportPack: (Uri) -> Unit,
     onCheckPack: () -> Unit,
@@ -146,33 +149,52 @@ fun ModsApp(
     onOpenSlotMods: (Int) -> Unit,
     onLaunchSlot: (Int) -> Unit,
     slotActions: SlotActions,
-    onOpenLibrary: () -> Unit,
+    listState: LazyListState = rememberLazyListState(),
+    bottomBar: @Composable () -> Unit = {},
 ) {
     val packPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) onImportPack(uri) }
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            Column {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
-                    ),
-                    title = { DdTopBarTitle("Darkest 启动器") },
-                    actions = {
-                        IconButton(onClick = onOpenWorkshop) {
-                            Icon(Icons.Filled.ShoppingCart, contentDescription = "创意工坊")
+            // 每次进入存档页组合时从候选池随机抽一句（当前候选池只有一句，故固定显示该句）
+            val slogan = remember { HomeSlogans.random() }
+            DdSloganTopBar(
+                title = "存档",
+                slogan = slogan,
+                scrollBehavior = scrollBehavior,
+                actions = {
+                    IconButton(onClick = onOpenGameSettings) {
+                        ToolGlyphIcon(ToolGlyph.Sliders, MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(Icons.Filled.Settings, contentDescription = "设置")
+                    }
+                    Box {
+                        var menu by remember { mutableStateOf(false) }
+                        IconButton(onClick = { menu = true }) {
+                            Icon(Icons.Filled.MoreVert, contentDescription = "更多游戏选项")
                         }
-                        IconButton(onClick = onOpenSettings) {
-                            Icon(Icons.Filled.Settings, contentDescription = "设置")
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("启动到菜单") },
+                                enabled = state.packInstalled && state.busy == null,
+                                onClick = { menu = false; onLaunch() },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("刷新存档与 MOD") },
+                                onClick = { menu = false; if (state.hasAccess) onRefresh() },
+                            )
                         }
-                    },
-                )
-                LauncherTabs(state = state, library = false, onSwitch = onOpenLibrary)
-            }
+                    }
+                },
+            )
         },
+        bottomBar = bottomBar,
     ) { inner ->
         PullToRefreshBox(
             isRefreshing = state.loading,
@@ -180,14 +202,15 @@ fun ModsApp(
             modifier = Modifier.padding(inner).fillMaxSize(),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
-                    top = 8.dp,
-                    bottom = 24.dp,
+                    top = 4.dp,
+                    bottom = 28.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 if (!state.hasAccess || !state.packInstalled) {
                     item {
@@ -205,19 +228,16 @@ fun ModsApp(
                     }
                 }
 
-                item {
-                    GameCard(
-                        packInstalled = state.packInstalled,
-                        packSize = state.packSize,
-                        version = state.gameVersion,
-                        busy = state.busy != null,
-                        onOpenGameSettings = onOpenGameSettings,
-                        onLaunch = onLaunch,
+                item(key = "hero") {
+                    HeroSaveCard(
+                        state = state,
+                        onOpenSlotMods = onOpenSlotMods,
+                        onLaunchSlot = onLaunchSlot,
                     )
                 }
 
                 if (state.hasAccess) {
-                    item {
+                    item(key = "slots") {
                         SaveSlotsSection(
                             state = state,
                             actions = slotActions,
@@ -229,28 +249,6 @@ fun ModsApp(
                     }
                 }
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun LauncherTabs(state: AppViewModel.Ui, library: Boolean, onSwitch: () -> Unit) {
-    val selectedIndex = if (library) 1 else 0
-    PrimaryTabRow(
-        selectedTabIndex = selectedIndex,
-        containerColor = MaterialTheme.colorScheme.background,
-    ) {
-        val labels = listOf("存档 ${state.saveSlots.count { it.hasSave }}", "MOD 库 ${state.mods.size}")
-        labels.forEachIndexed { index, label ->
-            val selected = index == selectedIndex
-            Tab(
-                selected = selected,
-                onClick = { if (!selected) onSwitch() },
-                selectedContentColor = MaterialTheme.colorScheme.primary,
-                unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                text = { Text(label, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium) },
-            )
         }
     }
 }
@@ -361,91 +359,26 @@ private fun SetupStep(
     }
 }
 
-@Composable
-private fun GameCard(
-    packInstalled: Boolean,
-    packSize: Long,
-    version: String?,
-    busy: Boolean,
-    onOpenGameSettings: () -> Unit,
-    onLaunch: () -> Unit,
-) {
-    Surface(
-        shape = MaterialTheme.shapes.extraLarge,
-        color = MaterialTheme.colorScheme.primaryContainer,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (LocalConfiguration.current.screenWidthDp >= 360) {
-                Image(
-                    painter = painterResource(R.mipmap.ic_launcher),
-                    contentDescription = null,
-                    modifier = Modifier.size(40.dp).clip(MaterialTheme.shapes.medium),
-                    contentScale = ContentScale.Crop,
-                )
-                Spacer(Modifier.width(10.dp))
-            }
-            Column(Modifier.weight(1f)) {
-                Text(
-                    "Darkest Dungeon",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    if (!packInstalled) "数据包未导入" else buildString {
-                        if (!version.isNullOrBlank()) append("v$version")
-                        if (packSize > 0L) {
-                            if (isNotEmpty()) append(" · ")
-                            append(DataPack.gb(packSize))
-                        }
-                        if (isEmpty()) append("已导入")
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            IconButton(
-                onClick = onOpenGameSettings,
-                modifier = Modifier.semantics { contentDescription = "游戏设置" },
-            ) {
-                ToolGlyphIcon(ToolGlyph.Sliders, MaterialTheme.colorScheme.onPrimaryContainer)
-            }
-            OutlinedButton(
-                onClick = onLaunch,
-                enabled = packInstalled && !busy,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                Text("启动到菜单", style = MaterialTheme.typography.labelMedium)
-            }
-        }
-    }
-}
-
 /** 顶栏搜索条：Material You 的胶囊搜索框，和创意工坊页的搜索条保持一致 */
 @Composable
 internal fun ModsSearchField(
     query: String,
     onQueryChange: (String) -> Unit,
-    focusRequester: FocusRequester,
+    focusRequester: FocusRequester? = null,
     onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+    placeholder: String = "搜索已安装的 MOD",
 ) {
     val focus = LocalFocusManager.current
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = RoundedCornerShape(50),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
+                .heightIn(min = 52.dp)
                 .padding(start = 16.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -459,7 +392,7 @@ internal fun ModsSearchField(
             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 if (query.isEmpty()) {
                     Text(
-                        "搜索已安装的 MOD",
+                        placeholder,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -478,7 +411,7 @@ internal fun ModsSearchField(
                     keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRequester(focusRequester),
+                        .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
                 )
             }
             if (query.isNotEmpty()) {
@@ -562,39 +495,35 @@ internal fun ModRow(
     /** 非空时展示 MOD 库中的存档使用情况。 */
     libraryUsage: String? = null,
 ) {
+    val colors = MaterialTheme.colorScheme
     val emphasized = libraryUsage != null || mod.enabled
-    val shape = RoundedCornerShape(
-        topStart = if (first) 16.dp else 0.dp,
-        topEnd = if (first) 16.dp else 0.dp,
-        bottomStart = if (last) 16.dp else 0.dp,
-        bottomEnd = if (last) 16.dp else 0.dp,
-    )
+    val shape = MaterialTheme.shapes.large
     val container = when {
-        selected -> MaterialTheme.colorScheme.secondaryContainer
-        emphasized -> MaterialTheme.colorScheme.surfaceContainer
-        else -> MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.5f)
+        selected -> colors.secondaryContainer
+        libraryUsage != null -> colors.surfaceContainerLow
+        emphasized -> colors.surfaceContainerLow
+        else -> colors.surfaceContainer
     }
     Column(
         modifier
-            .shadow(if (dragging) 10.dp else 0.dp, shape)
+            .shadow(if (dragging) 12.dp else 0.dp, shape)
             .clip(shape)
             .background(container)
             .then(
-                if (dragging) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape)
+                if (dragging) Modifier.border(2.dp, colors.primary, shape)
                 else Modifier
             )
             .combinedClickable(onClick = onClick, onLongClick = onLongSelect, onLongClickLabel = "多选")
             .then(dragModifier),
     ) {
-        if (!first) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Row(
             Modifier
                 .fillMaxWidth()
                 .padding(
                     start = if (selectionMode) 4.dp else 14.dp,
-                    end = 6.dp,
-                    top = 10.dp,
-                    bottom = 10.dp,
+                    end = 8.dp,
+                    top = 12.dp,
+                    bottom = 12.dp,
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -604,45 +533,59 @@ internal fun ModRow(
                     onCheckedChange = { onClick() },
                     modifier = Modifier.size(40.dp),
                 )
-                Spacer(Modifier.width(2.dp))
+                Spacer(Modifier.width(4.dp))
             }
-            ModIcon(mod, size = 46)
+            ModIcon(mod, size = 48)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         mod.displayName,
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        color = if (emphasized) MaterialTheme.colorScheme.onSurface
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (emphasized) colors.onSurface else colors.onSurface.copy(alpha = 0.75f),
                         modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (priorityLabel != null) {
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = colors.primaryContainer,
+                            contentColor = colors.onPrimaryContainer,
+                        ) {
+                            Text(
+                                "#$priorityLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                     if (hasUpdate && !selectionMode) {
                         Spacer(Modifier.width(6.dp))
                         Surface(
                             onClick = onUpdate,
                             enabled = !busy,
                             shape = RoundedCornerShape(50),
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            color = colors.secondaryContainer,
+                            contentColor = colors.onSecondaryContainer,
                         ) {
                             Row(
-                                Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (busy) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(12.dp),
                                         strokeWidth = 1.5.dp,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        color = colors.onSecondaryContainer,
                                     )
                                 } else {
                                     Icon(
                                         Icons.Filled.Refresh,
                                         contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
+                                        modifier = Modifier.size(13.dp),
                                     )
                                 }
                                 Spacer(Modifier.width(4.dp))
@@ -654,25 +597,29 @@ internal fun ModRow(
                         }
                     }
                 }
-                Spacer(Modifier.height(2.dp))
+                Spacer(Modifier.height(3.dp))
                 val stateText = when {
                     libraryUsage != null -> libraryUsage
                     !mod.enabled -> "未启用"
-                    else -> buildString {
-                        if (priorityLabel != null) append("优先级 #$priorityLabel · ")
-                        append(if (mod.prepared) "已转换" else "待转换")
-                    }
+                    mod.prepared -> "已转换"
+                    else -> "启动时转换"
+                }
+                val highlight = when {
+                    libraryUsage != null -> libraryUsage != "未使用"
+                    !mod.enabled -> false
+                    else -> mod.prepared
                 }
                 val stateColor = when {
-                    libraryUsage != null -> MaterialTheme.colorScheme.primary
-                    !mod.enabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                    mod.prepared -> MaterialTheme.colorScheme.primary
-                    else -> MaterialTheme.colorScheme.tertiary
+                    libraryUsage != null && libraryUsage != "未使用" -> colors.primary
+                    libraryUsage != null -> colors.onSurfaceVariant
+                    !mod.enabled -> colors.onSurfaceVariant
+                    mod.prepared -> colors.primary
+                    else -> colors.tertiary
                 }
                 Text(
                     buildAnnotatedString {
                         if (mod.version.isNotBlank()) append("v${mod.version} · ")
-                        withStyle(SpanStyle(color = stateColor, fontWeight = FontWeight.SemiBold)) {
+                        withStyle(SpanStyle(color = stateColor, fontWeight = if (highlight) FontWeight.Medium else FontWeight.Normal)) {
                             append(stateText)
                         }
                         append(" · ")
@@ -681,20 +628,20 @@ internal fun ModRow(
                             else humanSize(mod.sizeBytes)
                         )
                     },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
             if (!selectionMode) {
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(6.dp))
                 if (libraryUsage != null) {
-                    IconButton(onClick = { onToggle(true) }) {
+                    FilledTonalIconButton(onClick = { onToggle(true) }) {
                         Icon(
                             Icons.Filled.Add,
                             contentDescription = "将${mod.displayName}添加到存档",
-                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 } else {
@@ -710,7 +657,7 @@ internal fun ModRow(
 
 /** 列表和详情共用 Coil 的有界缓存，预览图只解码到显示所需尺寸。 */
 @Composable
-private fun ModIcon(mod: ModInfo, size: Int) {
+internal fun ModIcon(mod: ModInfo, size: Int) {
     val context = LocalContext.current
     val target = with(LocalDensity.current) { (size * 2).dp.roundToPx() }
     val file = mod.iconFile
@@ -724,7 +671,7 @@ private fun ModIcon(mod: ModInfo, size: Int) {
             .build()
     }
     var failed by remember(request) { mutableStateOf(false) }
-    val modifier = Modifier.size(size.dp).clip(RoundedCornerShape(10.dp))
+    val modifier = Modifier.size(size.dp).clip(RoundedCornerShape(14.dp))
     if (request != null && !failed) {
         AsyncImage(
             model = request,
@@ -1034,16 +981,17 @@ internal fun GroupMenu(
     showUngrouped: Boolean = true,
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
-        if (showUngrouped) {
-            DropdownMenuItem(
-                text = { Text(ModGroups.UNGROUPED) },
-                onClick = { onPick(null) },
-            )
-        }
         groups.forEach { g ->
             DropdownMenuItem(
                 text = { Text(g.name) },
                 onClick = { onPick(g.id) },
+            )
+        }
+        // 「未分组」是最后一个分组，菜单里也放在最后
+        if (showUngrouped) {
+            DropdownMenuItem(
+                text = { Text(ModGroups.UNGROUPED) },
+                onClick = { onPick(null) },
             )
         }
     }
@@ -1139,6 +1087,12 @@ internal fun GroupManagerDialog(
                         color = dangerColor(),
                     )
                 }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "自定义分组按顺序排列；「未分组」固定在最后，每个 MOD 只属于一个分组。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Spacer(Modifier.height(12.dp))
                 groups.forEachIndexed { index, g ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1181,17 +1135,23 @@ internal fun GroupManagerDialog(
                         }
                     }
                 }
-                if (ungrouped.isNotEmpty() && groups.isNotEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    HorizontalDivider()
-                    Spacer(Modifier.height(6.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "未分组 ${ungrouped.size} 个 mod",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                Spacer(Modifier.height(6.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "未分组",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "${ungrouped.size} 个",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (ungrouped.isNotEmpty() && groups.isNotEmpty()) {
                         Box {
                             TextButton(onClick = { moveMenu = true }) { Text("全部移入…") }
                             GroupMenu(
@@ -1281,112 +1241,130 @@ private fun NameDialog(
     )
 }
 
+internal const val REORDER_ITEM_KEY_PREFIX = "reorder-mod:"
+
+/** Material Symbols 风格的六点抓手图标（drag_indicator）。 */
+@Composable
+internal fun DragHandleIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(24.dp)) {
+        val u = size.minDimension / 24f
+        val r = 1.85f * u
+        for (x in listOf(9.2f, 14.8f)) {
+            for (y in listOf(5.5f, 12f, 18.5f)) {
+                drawCircle(tint, r, Offset(x * u, y * u))
+            }
+        }
+    }
+}
+
 /**
- * 在**一个平面列表**里拖动排序（用于单个存档的优先级列表）。
- * 长按后上下拖动换位；长按不动松手进入多选。
- * [visibleIds] 返回当前可见的已启用 MOD 顺序（key 需为 `"mod:<id>"`），
- * [onReorder] 收到拖动后的新可见 id 列表。
+ * 排序模式专用抓手：按下即拖（不需要先长按等待），通过 LazyColumn item key 精确找落点。
+ * 拖动过程中实时调用 [onMove] 预览新顺序；松手调用 [onCommit] 统一写入；系统取消手势时调 [onCancel] 回滚预览。
+ * 靠近列表上下边缘时自动滚动，并同步修正指针的列表坐标防止漂移。
  */
-internal fun Modifier.modDragToSort(
+internal fun Modifier.reorderHandleDrag(
     modId: String,
     listState: LazyListState,
     scope: CoroutineScope,
-    visibleIds: () -> List<String>,
-    modCount: () -> Int,
-    onReorder: (List<String>) -> Unit,
-    onDragState: (Boolean) -> Unit,
+    /** 当前可见行在屏幕窗口坐标系中的纵向范围（由各行 onGloballyPositioned 实时维护）。 */
+    itemWindows: () -> Map<String, ClosedFloatingPointRange<Float>>,
+    /** 每行上报自身把手顶部的屏幕窗口 Y，用来把手柄内局部触点换算成窗口坐标。 */
+    handleWindowTop: () -> Float,
+    /** LazyColumn 可视视口在窗口中的上下边界（用于触发边缘自动滚动）。 */
+    viewportBounds: () -> ClosedFloatingPointRange<Float>,
+    currentOrder: () -> List<String>,
+    onMove: (List<String>) -> Unit,
+    onDragStateChange: (Boolean) -> Unit,
     onCommit: () -> Unit,
-    onLongSelect: () -> Unit,
+    onCancel: () -> Unit,
 ): Modifier = this.pointerInput(modId) {
-    var pointerY = 0f
-    var moved = 0f
+    var fingerWindowY = 0f
     var speed = 0f
     var dragging = false
     var scrollJob: Job? = null
-    val slop = viewConfiguration.touchSlop
+
+    fun moveToHovered() {
+        val ranges = itemWindows()
+        val candidates = currentOrder().mapNotNull { id ->
+            val r = ranges[id] ?: return@mapNotNull null
+            Triple(id, r.start, r.endInclusive)
+        }.sortedBy { it.second }
+        val targetId = candidates.firstOrNull { fingerWindowY < it.third }?.first
+            ?: candidates.lastOrNull()?.first
+            ?: return
+        if (targetId == modId) return
+        val cur = currentOrder()
+        val from = cur.indexOf(modId)
+        val to = cur.indexOf(targetId)
+        if (from < 0 || to < 0 || from == to) return
+        val next = cur.toMutableList().apply { add(to, removeAt(from)) }
+        onMove(next)
+    }
 
     fun updateEdgeSpeed() {
-        val info = listState.layoutInfo
-        val edge = 140f
-        val maxSpeed = 46f
+        val topEdge = viewportBounds().start
+        val bottomEdge = viewportBounds().endInclusive
+        val edge = 150f
+        val maxSpeed = 50f
         speed = when {
-            pointerY < info.viewportStartOffset + edge -> {
-                val t = ((info.viewportStartOffset + edge - pointerY) / edge).coerceIn(0f, 1f)
-                -(10f + t * (maxSpeed - 10f))
+            fingerWindowY < topEdge + edge -> {
+                val t = ((topEdge + edge - fingerWindowY) / edge).coerceIn(0f, 1f)
+                -(8f + t * (maxSpeed - 8f))
             }
-            pointerY > info.viewportEndOffset - edge -> {
-                val t = ((pointerY - (info.viewportEndOffset - edge)) / edge).coerceIn(0f, 1f)
-                10f + t * (maxSpeed - 10f)
+            fingerWindowY > bottomEdge - edge -> {
+                val t = ((fingerWindowY - (bottomEdge - edge)) / edge).coerceIn(0f, 1f)
+                8f + t * (maxSpeed - 8f)
             }
             else -> 0f
         }
     }
 
-    fun moveToHovered() {
-        val layout = listState.layoutInfo
-        val hovered = layout.visibleItemsInfo.firstOrNull { pointerY >= it.offset && pointerY < it.offset + it.size } ?: return
-        // MOD 行连续排在末尾。预览重排时动画可能尚未完成，用落点的行号而非旧行的 id。
-        val to = hovered.index - (layout.totalItemsCount - modCount())
-        val cur = visibleIds()
-        val from = cur.indexOf(modId)
-        if (from < 0 || to !in cur.indices || from == to) return
-        val ids = cur.toMutableList()
-        ids.add(to, ids.removeAt(from))
-        onReorder(ids)
-    }
-
-    val start: (Offset) -> Unit = { offset ->
-        val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "mod:$modId" }
-        pointerY = (info?.offset ?: 0) + offset.y
-        moved = 0f
-        speed = 0f
-        dragging = false
-        scrollJob?.cancel()
-        scrollJob = scope.launch {
-            while (isActive) {
-                if (dragging && speed != 0f) {
-                    listState.scrollBy(speed)
-                    moveToHovered()
-                }
-                delay(16)
-            }
-        }
-    }
-    val drag: (PointerInputChange, Offset) -> Unit = { change, amount ->
-        change.consume()
-        moved += kotlin.math.abs(amount.x) + kotlin.math.abs(amount.y)
-        pointerY += amount.y
-        updateEdgeSpeed()
-        if (!dragging && moved >= slop) {
-            dragging = true
-            onDragState(true)
-        }
-        if (dragging) moveToHovered()
-    }
-    val end: () -> Unit = {
+    fun endDrag(cancelled: Boolean) {
         speed = 0f
         scrollJob?.cancel()
         scrollJob = null
         if (dragging) {
             dragging = false
-            onDragState(false)
+            onDragStateChange(false)
+            if (cancelled) onCancel() else onCommit()
         }
     }
 
-    detectDragGesturesAfterLongPress(
-        onDragStart = start,
-        onDragEnd = {
-            if (dragging) onCommit() else onLongSelect()
-            end()
+    detectDragGestures(
+        onDragStart = { offset ->
+            fingerWindowY = handleWindowTop() + offset.y
+            speed = 0f
+            dragging = true
+            onDragStateChange(true)
+            updateEdgeSpeed()
+            scrollJob?.cancel()
+            scrollJob = scope.launch {
+                while (isActive) {
+                    if (dragging && speed != 0f) {
+                        listState.scrollBy(speed)
+                        // 等一帧让各行 onGloballyPositioned 更新窗口范围后再判定落点
+                        delay(32)
+                        moveToHovered()
+                    }
+                    delay(16)
+                }
+            }
         },
-        onDragCancel = end,
-        onDrag = drag,
+        onDrag = { change, amount ->
+            change.consume()
+            fingerWindowY += amount.y
+            updateEdgeSpeed()
+            moveToHovered()
+        },
+        onDragEnd = { endDrag(cancelled = false) },
+        onDragCancel = { endDrag(cancelled = true) },
     )
 }
 
 internal fun humanSize(bytes: Long): String = when {
-    bytes >= 1024L * 1024 * 1024 -> String.format(Locale.ROOT, "%.2f GB", bytes / 1073741824.0)
-    bytes >= 1024L * 1024 -> String.format(Locale.ROOT, "%.1f MB", bytes / 1048576.0)
-    bytes >= 1024L -> String.format(Locale.ROOT, "%.0f KB", bytes / 1024.0)
-    else -> "$bytes B"
+    // 数字和单位之间用不换行空格，避免窄屏或大字体下把「4」和「KB」拆到两行
+    bytes >= 1024L * 1024 * 1024 -> String.format(Locale.ROOT, "%.2f\u00A0GB", bytes / 1073741824.0)
+    bytes >= 1024L * 1024 -> String.format(Locale.ROOT, "%.1f\u00A0MB", bytes / 1048576.0)
+    bytes >= 1024L -> String.format(Locale.ROOT, "%.0f\u00A0KB", bytes / 1024.0)
+    else -> "$bytes\u00A0B"
 }
