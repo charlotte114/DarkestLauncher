@@ -991,13 +991,6 @@ private fun DetailPane(
                                         expanded = groupMenu,
                                         onDismissRequest = { groupMenu = false },
                                     ) {
-                                        DropdownMenuItem(
-                                            text = { Text("未分组") },
-                                            onClick = {
-                                                groupMenu = false
-                                                onSetDownloadGroup(null)
-                                            },
-                                        )
                                         groups.forEach { g ->
                                             DropdownMenuItem(
                                                 text = { Text(g.name) },
@@ -1007,6 +1000,13 @@ private fun DetailPane(
                                                 },
                                             )
                                         }
+                                        DropdownMenuItem(
+                                            text = { Text("未分组") },
+                                            onClick = {
+                                                groupMenu = false
+                                                onSetDownloadGroup(null)
+                                            },
+                                        )
                                         HorizontalDivider()
                                         DropdownMenuItem(
                                             text = { Text("＋ 新建分组…") },

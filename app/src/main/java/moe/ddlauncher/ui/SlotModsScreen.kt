@@ -5,6 +5,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,8 +34,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
@@ -76,6 +81,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -138,6 +144,7 @@ fun ModManagementScreen(
     onRenameGroup: (String, String) -> Boolean,
     onDeleteGroup: (String) -> Unit,
     onMoveGroup: (Int, Int) -> Unit,
+    onReorderGroupMods: (String, List<String>) -> Boolean = { _, _ -> true },
     onLoadModsSnapshots: () -> Unit,
     onBackupMods: () -> Unit,
     onRestoreModsBackup: (String) -> Unit,
@@ -152,9 +159,19 @@ fun ModManagementScreen(
     val enabledIds = config?.enabledIds.orEmpty()
     val priority = remember(enabledIds) { enabledIds.withIndex().associate { it.value to it.index + 1 } }
     val byId = remember(state.mods) { state.mods.associateBy { it.id } }
-    val ordered = remember(byId, config?.orderIds) {
-        if (library) byId.values.sortedBy { it.displayName.lowercase() }
-        else config?.orderIds.orEmpty().mapNotNull { byId[it] }
+    val librarySections = remember(state.mods, state.groups) { state.groups.arrange(state.mods) }
+    val isNewSave = !library && slot != null && !slot.hasSave
+    val hasManualOrder = isNewSave && slot?.let { state.groups.hasCustomSlotOrder(it.index) } == true
+    val groupedView = library || (isNewSave && !hasManualOrder)
+    val ordered = remember(library, byId, config?.orderIds, enabledIds, librarySections, hasManualOrder) {
+        when {
+            library -> librarySections.flatMap { it.mods }
+            hasManualOrder -> {
+                val enabledSet = enabledIds.toSet()
+                (enabledIds + config?.orderIds.orEmpty().filterNot { it in enabledSet }).mapNotNull { byId[it] }
+            }
+            else -> config?.orderIds.orEmpty().mapNotNull { byId[it] }
+        }
     }
     val usage = remember(library, state.slotMods, state.saveSlots) {
         val used = mutableMapOf<String, MutableList<String>>()
@@ -184,6 +201,7 @@ fun ModManagementScreen(
     var query by rememberSaveable(slotIndex) { mutableStateOf("") }
     var group by rememberSaveable(slotIndex) { mutableStateOf<String?>(null) }
     var activeOnly by rememberSaveable(slotIndex) { mutableStateOf(false) }
+    var collapsedGroups by remember(slotIndex) { mutableStateOf(emptySet<String>()) }
 
     // ---- 排序模式状态：草稿顺序本地即时响应，写入按 before -> after 串联到串行队列 ----
     var reorderMode by rememberSaveable(slotIndex) { mutableStateOf(false) }
@@ -192,6 +210,10 @@ fun ModManagementScreen(
     var highlightId by remember { mutableStateOf<String?>(null) }
     var jumpDialogId by remember { mutableStateOf<String?>(null) }
     val latestDraftOrder by rememberUpdatedState(draftOrder)
+    var draftGroupOrders by remember(slotIndex, reorderMode) { mutableStateOf(emptyMap<String, List<String>>()) }
+    var committedGroupOrders by remember(slotIndex, reorderMode) { mutableStateOf(emptyMap<String, List<String>>()) }
+    val latestDraftGroups by rememberUpdatedState(draftGroupOrders)
+    val latestCommittedGroups by rememberUpdatedState(committedGroupOrders)
     val draftMods = remember(draftOrder, byId) { draftOrder.mapNotNull { byId[it] } }
     // 非 State 的普通可变容器：只在拖动/测量回调里读写，不触发整屏重组
     val itemWindows = remember(slotIndex) { mutableMapOf<String, ClosedFloatingPointRange<Float>>() }
@@ -202,6 +224,29 @@ fun ModManagementScreen(
         if (before == next) return
         if (slotIndex != null) onReorderMods(slotIndex, before, next)
         lastCommittedOrder = next
+    }
+
+    fun commitGroupDraft(gid: String, explicit: List<String>? = null) {
+        val next = (explicit ?: latestDraftGroups[gid].orEmpty().ifEmpty {
+            state.groups.orderedIdsInGroup(state.mods, gid)
+        }).distinct()
+        if (next.isEmpty() || next == latestCommittedGroups[gid].orEmpty()) return
+        if (!onReorderGroupMods(gid, next)) return
+        committedGroupOrders = committedGroupOrders + (gid to next)
+        draftGroupOrders = draftGroupOrders + (gid to next)
+    }
+
+    fun resetGroupDraft(gid: String) {
+        val fallback = latestCommittedGroups[gid] ?: state.groups.orderedIdsInGroup(state.mods, gid)
+        draftGroupOrders = draftGroupOrders + (gid to fallback)
+    }
+
+    fun groupDraftIds(gid: String): List<String> {
+        val members = state.mods.filter { state.groups.groupOf(it.id) == gid }.map { it.id }
+        val memberSet = members.toSet()
+        val saved = latestDraftGroups[gid] ?: return state.groups.orderedIdsInGroup(state.mods, gid)
+        val kept = saved.filter { it in memberSet }.distinct()
+        return kept + members.filterNot { it in kept.toSet() }
     }
 
     val focus = remember { FocusRequester() }
@@ -234,6 +279,7 @@ fun ModManagementScreen(
     }
     LaunchedEffect(state.groups.groups) { if (!state.groups.exists(group)) group = null }
     LaunchedEffect(byId) { selected = selected.intersect(byId.keys) }
+    LaunchedEffect(query) { if (query.isNotBlank()) collapsedGroups = emptySet() }
 
     val visible = remember(ordered, query, group, state.groups.assign, activeOnly, priority) {
         val keyword = query.trim()
@@ -244,8 +290,27 @@ fun ModManagementScreen(
         }
     }
     val visibleIds = remember(visible) { visible.map { it.id } }
+    val configOrderRank = remember(config?.orderIds) {
+        config?.orderIds.orEmpty().withIndex().associate { it.value to it.index }
+    }
+    val displaySections = remember(librarySections, visible, group, query, activeOnly, isNewSave, configOrderRank) {
+        val visSet = visible.map { it.id }.toSet()
+        val filtering = query.isNotBlank() || activeOnly || group != null
+        librarySections
+            .asSequence()
+            .filter { group == null || it.id == group }
+            .map { sec ->
+                val members = sec.mods.filter { it.id in visSet }
+                val sortedMembers = if (isNewSave) {
+                    members.sortedBy { configOrderRank[it.id] ?: Int.MAX_VALUE }
+                } else members
+                sec.copy(mods = sortedMembers)
+            }
+            .filter { sec -> sec.mods.isNotEmpty() || !filtering }
+            .toList()
+    }
     val canEdit = state.hasAccess && !state.saveBusy && !state.modsBackupBusy && state.busy == null
-    val canReorder = !library && !selecting && canEdit && enabledIds.size >= 2
+    val canReorder = !selecting && (library || enabledIds.size >= 2)
     val allSelected = visibleIds.isNotEmpty() && selected.containsAll(visibleIds)
     val missing = config?.missingNames.orEmpty()
     val libScrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -259,8 +324,14 @@ fun ModManagementScreen(
         activeOnly = false
         query = ""
         searching = false
-        draftOrder = enabledIds
-        lastCommittedOrder = enabledIds
+        if (library) {
+            val groupsDraft = state.groups.arrange(state.mods).associate { sec -> sec.id to sec.mods.map { m -> m.id } }
+            draftGroupOrders = groupsDraft
+            committedGroupOrders = groupsDraft
+        } else {
+            draftOrder = enabledIds
+            lastCommittedOrder = enabledIds
+        }
         reorderMode = true
         dragScope.launch { listState.scrollToItem(0) }
     }
@@ -293,9 +364,14 @@ fun ModManagementScreen(
                         colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
                         title = {
                             Column {
-                                Text("调整 MOD 顺序", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                 Text(
-                                    "已启用 ${draftOrder.size} 个 · #1 最先生效",
+                                    if (library) "分组与组内排序" else "调整 MOD 顺序",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    if (library) "上下移动分组，未分组固定最后"
+                                    else "已启用 ${draftOrder.size} 个 · #1 最先生效",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = colors.onSurfaceVariant,
                                 )
@@ -402,12 +478,12 @@ fun ModManagementScreen(
                     )
                 }
 
-                library -> navigationBar()
+                library && !reorderMode -> navigationBar()
             }
         },
         floatingActionButton = {
             when {
-                library && !selecting -> {
+                library && !selecting && !reorderMode -> {
                     ExtendedFloatingActionButton(
                         onClick = launchImport,
                         containerColor = colors.primaryContainer,
@@ -466,47 +542,144 @@ fun ModManagementScreen(
                             Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "点序号直接输入位置，按住右侧手柄拖动；改动自动保存。",
+                                if (library) "点手柄调整组内顺序，也可上下移动分组；改动自动保存。"
+                                else "点序号直接输入位置，按住右侧手柄拖动；改动自动保存。",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
                     }
                 }
-                itemsIndexed(draftMods, key = { _, m -> "$REORDER_ITEM_KEY_PREFIX${m.id}" }) { index, mod ->
-                    val handleTopHolder = remember(mod.id) { floatArrayOf(0f) }
-                    DisposableEffect(mod.id) {
-                        onDispose { itemWindows.remove(mod.id) }
-                    }
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .onGloballyPositioned { coords ->
-                                val b = coords.boundsInWindow()
-                                itemWindows[mod.id] = b.top..b.bottom
+                if (library) {
+                    val groupOrderTitles = state.groups.groups.map { it.id to it.name } + ("" to ModGroups.UNGROUPED)
+                    groupOrderTitles.forEach { (gid, title) ->
+                        val gIndex = state.groups.groups.indexOfFirst { it.id == gid }
+                        item(key = "reorder-group-hdr:$gid") {
+                            Surface(
+                                shape = MaterialTheme.shapes.large,
+                                color = colors.surfaceContainerHighest,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 6.dp),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "${groupDraftIds(gid).size} 个",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.onSurfaceVariant,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    if (gid.isEmpty()) {
+                                        Text(
+                                            "固定最后",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.onSurfaceVariant,
+                                        )
+                                    } else {
+                                        IconButton(
+                                            onClick = { onMoveGroup(gIndex, gIndex - 1) },
+                                            enabled = gIndex > 0,
+                                            modifier = Modifier.size(36.dp),
+                                        ) {
+                                            Icon(Icons.Filled.KeyboardArrowUp, "上移分组", Modifier.size(20.dp))
+                                        }
+                                        IconButton(
+                                            onClick = { onMoveGroup(gIndex, gIndex + 1) },
+                                            enabled = gIndex >= 0 && gIndex < state.groups.groups.lastIndex,
+                                            modifier = Modifier.size(36.dp),
+                                        ) {
+                                            Icon(Icons.Filled.KeyboardArrowDown, "下移分组", Modifier.size(20.dp))
+                                        }
+                                    }
+                                }
                             }
-                            .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
-                            .animateItem(),
-                    ) {
-                        ReorderModRow(
-                            mod = mod,
-                            position = index + 1,
-                            highlighted = highlightId == mod.id,
-                            onPositionClick = { jumpDialogId = mod.id },
-                            onHandleTop = { handleTopHolder[0] = it },
-                            dragModifier = Modifier.reorderHandleDrag(
-                                modId = mod.id,
-                                listState = listState,
-                                scope = dragScope,
-                                itemWindows = { itemWindows },
-                                handleWindowTop = { handleTopHolder[0] },
-                                viewportBounds = { viewportBoundsHolder[0]..viewportBoundsHolder[1] },
-                                currentOrder = { latestDraftOrder },
-                                onMove = { draftOrder = it },
-                                onDragStateChange = { },
-                                onCommit = { commitDraft(latestDraftOrder) },
-                                onCancel = { draftOrder = lastCommittedOrder },
-                            ),
-                        )
+                        }
+                        val groupIds = groupDraftIds(gid)
+                        val groupMods = groupIds.mapNotNull { byId[it] }
+                        itemsIndexed(groupMods, key = { _, m -> "$REORDER_ITEM_KEY_PREFIX${m.id}" }) { index, mod ->
+                            val handleTopHolder = remember(mod.id) { floatArrayOf(0f) }
+                            DisposableEffect(mod.id) {
+                                onDispose { itemWindows.remove(mod.id) }
+                            }
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .onGloballyPositioned { coords ->
+                                        val b = coords.boundsInWindow()
+                                        itemWindows[mod.id] = b.top..b.bottom
+                                    }
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+                                    .animateItem(),
+                            ) {
+                                ReorderModRow(
+                                    mod = mod,
+                                    position = index + 1,
+                                    highlighted = highlightId == mod.id,
+                                    onPositionClick = { jumpDialogId = mod.id },
+                                    onHandleTop = { handleTopHolder[0] = it },
+                                    dragModifier = Modifier.reorderHandleDrag(
+                                        modId = mod.id,
+                                        listState = listState,
+                                        scope = dragScope,
+                                        itemWindows = { itemWindows },
+                                        handleWindowTop = { handleTopHolder[0] },
+                                        viewportBounds = { viewportBoundsHolder[0]..viewportBoundsHolder[1] },
+                                        currentOrder = { groupDraftIds(gid) },
+                                        onMove = { next -> draftGroupOrders = draftGroupOrders + (gid to next) },
+                                        onDragStateChange = { },
+                                        onCommit = { commitGroupDraft(gid) },
+                                        onCancel = { resetGroupDraft(gid) },
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    itemsIndexed(draftMods, key = { _, m -> "$REORDER_ITEM_KEY_PREFIX${m.id}" }) { index, mod ->
+                        val handleTopHolder = remember(mod.id) { floatArrayOf(0f) }
+                        DisposableEffect(mod.id) {
+                            onDispose { itemWindows.remove(mod.id) }
+                        }
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    val b = coords.boundsInWindow()
+                                    itemWindows[mod.id] = b.top..b.bottom
+                                }
+                                .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+                                .animateItem(),
+                        ) {
+                            ReorderModRow(
+                                mod = mod,
+                                position = index + 1,
+                                highlighted = highlightId == mod.id,
+                                onPositionClick = { jumpDialogId = mod.id },
+                                onHandleTop = { handleTopHolder[0] = it },
+                                dragModifier = Modifier.reorderHandleDrag(
+                                    modId = mod.id,
+                                    listState = listState,
+                                    scope = dragScope,
+                                    itemWindows = { itemWindows },
+                                    handleWindowTop = { handleTopHolder[0] },
+                                    viewportBounds = { viewportBoundsHolder[0]..viewportBoundsHolder[1] },
+                                    currentOrder = { latestDraftOrder },
+                                    onMove = { draftOrder = it },
+                                    onDragStateChange = { },
+                                    onCommit = { commitDraft(latestDraftOrder) },
+                                    onCancel = { draftOrder = lastCommittedOrder },
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -564,11 +737,22 @@ fun ModManagementScreen(
                                 onSelect = { selecting = true },
                                 onToggleAll = { enable -> if (slotIndex != null) onSetModsEnabled(slotIndex, visibleIds, enable) },
                                 onImport = launchImport,
-                                canReorder = !library && !selecting && enabledIds.size >= 2,
-                                canReorderEnabled = canReorder,
+                                canReorder = canReorder,
+                                canReorderEnabled = canEdit && (library || enabledIds.size >= 2),
                                 onReorder = enterReorder,
                                 modifier = Modifier.padding(bottom = 8.dp),
                             )
+                        }
+                        if (isNewSave && group == null && query.isBlank()) {
+                            item(key = "new-save-order-hint") {
+                                Text(
+                                    if (hasManualOrder) "已手动调整该新档的加载顺序，可点「排序」继续修改。"
+                                    else "默认按 MOD 库分组顺序排列，启用 MOD 也按此顺序写入新档。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                                )
+                            }
                         }
                     }
                     if (visible.isEmpty() && !state.loading) {
@@ -597,28 +781,68 @@ fun ModManagementScreen(
                             }
                         }
                     }
-                    itemsIndexed(visible, key = { _, m -> "mod:${m.id}" }) { _, mod ->
-                        val active = mod.id in priority
-                        val longSelect = { selected = setOf(mod.id); selecting = true }
-                        Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp).animateItem()) {
-                            ModRow(
-                                mod = if (library) mod else mod.copy(enabled = active),
-                                libraryUsage = if (library) usage[mod.id] ?: "未使用" else null,
-                                hasUpdate = state.updates.containsKey(mod.id),
-                                busy = state.updateBusy,
-                                selectionMode = selecting,
-                                selected = mod.id in selected,
-                                priorityLabel = if (active) priority[mod.id]?.toString() else null,
-                                onLongSelect = if (!selecting) longSelect else null,
-                                onToggle = { enable ->
-                                    if (slotIndex == null) pendingAdd = listOf(mod.id)
-                                    else onSetModsEnabled(slotIndex, listOf(mod.id), enable)
-                                },
-                                onClick = {
-                                    if (selecting) selected = if (mod.id in selected) selected - mod.id else selected + mod.id
-                                    else detailId = mod.id
-                                },
-                                onUpdate = { onUpdateMod(mod.id) },
+                    val renderModRow: @Composable (Modifier, ModInfo) -> Unit = { rowModifier, mod ->
+                            val active = mod.id in priority
+                            val longSelect = { selected = setOf(mod.id); selecting = true }
+                            Box(rowModifier) {
+                                ModRow(
+                                    mod = if (library) mod else mod.copy(enabled = active),
+                                    libraryUsage = if (library) usage[mod.id] ?: "未使用" else null,
+                                    hasUpdate = state.updates.containsKey(mod.id),
+                                    busy = state.updateBusy,
+                                    selectionMode = selecting,
+                                    selected = mod.id in selected,
+                                    priorityLabel = if (active) priority[mod.id]?.toString() else null,
+                                    onLongSelect = if (!selecting) longSelect else null,
+                                    onToggle = { enable ->
+                                        if (slotIndex == null) pendingAdd = listOf(mod.id)
+                                        else onSetModsEnabled(slotIndex, listOf(mod.id), enable)
+                                    },
+                                    onClick = {
+                                        if (selecting) selected = if (mod.id in selected) selected - mod.id else selected + mod.id
+                                        else detailId = mod.id
+                                    },
+                                    onUpdate = { onUpdateMod(mod.id) },
+                                )
+                            }
+                        }
+
+                    if (groupedView) {
+                        for (section in displaySections) {
+                            val gid = section.id
+                            val expanded = gid !in collapsedGroups
+                            item(key = "group-hdr:$gid") {
+                                GroupSectionHeader(
+                                    title = section.group?.name ?: ModGroups.UNGROUPED,
+                                    count = section.mods.size,
+                                    enabledCount = if (isNewSave) section.mods.count { it.id in priority } else null,
+                                    expanded = expanded,
+                                    groups = state.groups.groups,
+                                    showMoveAll = library && section.group == null && section.mods.isNotEmpty() && state.groups.groups.isNotEmpty(),
+                                    onMoveAll = { target -> onMoveModsToGroup(section.mods.map { it.id }, target) },
+                                    onToggleGroupEnabled = if (isNewSave) ({ enable ->
+                                        slotIndex?.let { idx -> onSetModsEnabled(idx, section.mods.map { it.id }, enable) }
+                                    }) else null,
+                                    switchEnabled = canEdit,
+                                    onToggle = {
+                                        collapsedGroups = if (expanded) collapsedGroups + gid else collapsedGroups - gid
+                                    },
+                                )
+                            }
+                            if (expanded) {
+                                items(section.mods, key = { m -> "mod:${m.id}" }) { mod ->
+                                    renderModRow(
+                                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp).animateItem(),
+                                        mod,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        items(visible, key = { m -> "mod:${m.id}" }) { mod ->
+                            renderModRow(
+                                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp).animateItem(),
+                                mod,
                             )
                         }
                     }
@@ -628,26 +852,52 @@ fun ModManagementScreen(
     }
 
     if (reorderMode) {
-        val jumpId = jumpDialogId
-        val idx = jumpId?.let { id -> draftOrder.indexOf(id) } ?: -1
-        if (jumpId != null && idx >= 0) {
-            MoveToPositionDialog(
-                modName = byId[jumpId]?.displayName.orEmpty(),
-                currentPos = idx + 1,
-                count = draftOrder.size,
-                onDismiss = { jumpDialogId = null },
-                onConfirm = { targetPos ->
-                    val clamped = targetPos.coerceIn(1, draftOrder.size)
-                    val next = draftOrder.toMutableList().apply { add(clamped - 1, removeAt(idx)) }
-                    draftOrder = next
-                    commitDraft(next)
-                    jumpDialogId = null
-                    highlightId = jumpId
-                    // 用户明确跳到了目标序号：直接平滑滚动到该行顶部（上方只有 1 个 hint 项，第 p 位下标即 p）
-                    val targetIndex = clamped.coerceAtMost(draftOrder.size)
-                    dragScope.launch { listState.animateScrollToItem(targetIndex) }
-                },
-            )
+        if (library) {
+            val jumpId = jumpDialogId
+            if (jumpId != null) {
+                val gid = state.groups.groupOf(jumpId)
+                val ids = groupDraftIds(gid)
+                val idx = ids.indexOf(jumpId)
+                if (idx >= 0) {
+                    MoveToPositionDialog(
+                        modName = byId[jumpId]?.displayName.orEmpty(),
+                        currentPos = idx + 1,
+                        count = ids.size,
+                        inGroup = true,
+                        onDismiss = { jumpDialogId = null },
+                        onConfirm = { targetPos ->
+                            val clamped = targetPos.coerceIn(1, ids.size)
+                            val next = ids.toMutableList().apply { add(clamped - 1, removeAt(idx)) }
+                            draftGroupOrders = draftGroupOrders + (gid to next)
+                            commitGroupDraft(gid, next)
+                            jumpDialogId = null
+                            highlightId = jumpId
+                        },
+                    )
+                }
+            }
+        } else {
+            val jumpId = jumpDialogId
+            val idx = jumpId?.let { id -> draftOrder.indexOf(id) } ?: -1
+            if (jumpId != null && idx >= 0) {
+                MoveToPositionDialog(
+                    modName = byId[jumpId]?.displayName.orEmpty(),
+                    currentPos = idx + 1,
+                    count = draftOrder.size,
+                    onDismiss = { jumpDialogId = null },
+                    onConfirm = { targetPos ->
+                        val clamped = targetPos.coerceIn(1, draftOrder.size)
+                        val next = draftOrder.toMutableList().apply { add(clamped - 1, removeAt(idx)) }
+                        draftOrder = next
+                        commitDraft(next)
+                        jumpDialogId = null
+                        highlightId = jumpId
+                        // 用户明确跳到了目标序号：直接平滑滚动到该行顶部（上方只有 1 个 hint 项，第 p 位下标即 p）
+                        val targetIndex = clamped.coerceAtMost(draftOrder.size)
+                        dragScope.launch { listState.animateScrollToItem(targetIndex) }
+                    },
+                )
+            }
         }
     }
 
@@ -804,10 +1054,91 @@ private fun ReorderModRow(
 }
 
 @Composable
+private fun GroupSectionHeader(
+    title: String,
+    count: Int,
+    enabledCount: Int?,
+    expanded: Boolean,
+    groups: List<ModGroup>,
+    showMoveAll: Boolean,
+    onMoveAll: (String?) -> Unit,
+    onToggleGroupEnabled: ((Boolean) -> Unit)?,
+    switchEnabled: Boolean,
+    onToggle: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    var moveMenu by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().background(colors.background).padding(horizontal = 16.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onToggle)
+                .padding(start = 2.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = if (expanded) "收起分组" else "展开分组",
+                tint = colors.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = colors.primaryContainer,
+                contentColor = colors.onPrimaryContainer,
+            ) {
+                Text(
+                    if (enabledCount != null) "$enabledCount/$count" else "$count",
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp),
+                )
+            }
+        }
+        if (showMoveAll) {
+            Box {
+                TextButton(onClick = { moveMenu = true }) { Text("全部移入…") }
+                GroupMenu(
+                    expanded = moveMenu,
+                    groups = groups,
+                    showUngrouped = false,
+                    onDismiss = { moveMenu = false },
+                    onPick = { gid ->
+                        moveMenu = false
+                        onMoveAll(gid)
+                    },
+                )
+            }
+        }
+        if (onToggleGroupEnabled != null && count > 0 && enabledCount != null) {
+            CompactSwitch(
+                checked = enabledCount == count,
+                enabled = switchEnabled,
+                onCheckedChange = onToggleGroupEnabled,
+            )
+        }
+    }
+}
+
+@Composable
 private fun MoveToPositionDialog(
     modName: String,
     currentPos: Int,
     count: Int,
+    inGroup: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: (Int) -> Unit,
 ) {
@@ -846,7 +1177,12 @@ private fun MoveToPositionDialog(
                     modifier = Modifier.fillMaxWidth().focusRequester(focus),
                     singleLine = true,
                     label = { Text("目标位置（1–$count）") },
-                    supportingText = { Text("当前在第 $currentPos 位 · 共 $count 个已启用 MOD") },
+                    supportingText = {
+                        Text(
+                            if (inGroup) "当前在组内第 $currentPos 位 · 组内共 $count 个 MOD"
+                            else "当前在第 $currentPos 位 · 共 $count 个已启用 MOD",
+                        )
+                    },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submit() }),
                     shape = MaterialTheme.shapes.medium,

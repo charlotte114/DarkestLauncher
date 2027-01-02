@@ -151,7 +151,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val ids = (v as? String).orEmpty().split('\n').filter { it.isNotBlank() }
                 if (ids.isEmpty()) return@forEach
                 val state = SlotMods.State(snap.slotEnabledOf(slot) ?: ids, snap.slotOrderOf(slot).ifEmpty { ids })
-                check(groupStore.setSlotMods(slot, state, pending = true))
+                check(groupStore.setSlotMods(slot, state, pending = true, markCustomOrder = true))
             }
             legacy.edit().clear().apply()
             groupStore.invalidate()
@@ -353,14 +353,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         slots: List<SaveSlots.Slot>,
         snap: ModGroups.Snapshot,
     ): Map<Int, SlotMods.State> {
-        return slots.associate { it.index to resolveSlotMods(mods, it, snap) }
+        val libraryOrder = snap.libraryOrderIds(mods)
+        return slots.associate { it.index to resolveSlotMods(mods, it, snap, libraryOrder) }
     }
 
-    private fun resolveSlotMods(mods: List<ModInfo>, slot: SaveSlots.Slot, snap: ModGroups.Snapshot) =
-        SlotMods.resolve(
+    private fun resolveSlotMods(
+        mods: List<ModInfo>,
+        slot: SaveSlots.Slot,
+        snap: ModGroups.Snapshot,
+        libraryOrder: List<String> = snap.libraryOrderIds(mods),
+    ) = SlotMods.resolve(
             mods = mods, hasSave = slot.hasSave, saveModNames = slot.meta.modNames,
             savedOrder = snap.slotOrderOf(slot.index), savedEnabled = snap.slotEnabledOf(slot.index),
             presetDirty = slot.index in snap.slotPreset,
+            defaultNewOrderIds = libraryOrder,
+            newSaveManualOrder = snap.hasCustomSlotOrder(slot.index),
         )
 
     private fun readSlotForEdit(index: Int): SaveSlots.Slot? {
@@ -790,7 +797,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             // 只在实际发起建档时标记待写，避免草稿覆盖后来导入的同槽存档。
-            if (!groupStore.setSlotMods(slot, next, pending = false)) {
+            if (!groupStore.setSlotMods(slot, next, pending = false, markCustomOrder = reorder != null)) {
                 operationError("无法保存 MOD 预设和列表顺序。")
             }
             publishSlot(slot)
@@ -941,9 +948,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------- 自定义分组 ----------------
 
-    /** 分组只是标签，不改任何存档的 MOD 启用与加载顺序，也不触发任何写档动作。 */
+    /** 同步 MOD 库分组到 UI。分组顺序变化时同步重算新档默认顺序；不改已有存档的写档顺序。 */
     private fun syncGroups() {
-        _state.update { it.copy(groups = groupStore.snapshot()) }
+        val snap = groupStore.snapshot()
+        val mods = _state.value.mods
+        _state.update { ui ->
+            ui.copy(
+                groups = snap,
+                slotMods = computeAllSlotMods(mods, ui.saveSlots, snap),
+            )
+        }
     }
 
     fun createGroup(name: String): Boolean {
@@ -960,16 +974,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteGroup(id: String) {
-        groupStore.deleteGroup(id)
-        DdLog.i(getApplication(), "grp", "delete $id")
+        if (groupStore.deleteGroup(id)) {
+            DdLog.i(getApplication(), "grp", "delete $id")
+        } else {
+            operationError("删除分组失败，请检查存储权限。")
+        }
         syncGroups()
     }
 
     fun moveModsToGroup(ids: List<String>, groupId: String?) {
         if (ids.isEmpty()) return
-        groupStore.assign(ids, groupId)
+        if (!groupStore.assign(ids, groupId, _state.value.mods)) {
+            operationError("移动分组失败，请检查存储权限。")
+            return
+        }
         DdLog.i(getApplication(), "grp", "move ${ids.size} -> ${groupId ?: "-"}")
         syncGroups()
+    }
+
+    /** 保存 MOD 库某个分组（空串为「未分组」）内的 mod 顺序；返回是否写入成功。 */
+    fun reorderGroupMods(groupId: String, ids: List<String>): Boolean {
+        if (ids.isEmpty()) return true
+        if (!groupStore.setOrder(groupId, ids)) {
+            operationError("保存组内顺序失败，请检查存储权限。")
+            return false
+        }
+        syncGroups()
+        return true
     }
 
     fun setDownloadGroup(groupId: String?) {
@@ -989,7 +1020,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val target = snap.downloadTarget ?: return
         if (!snap.exists(target)) return
         if (snap.groupOf(dirName).isNotEmpty()) return
-        groupStore.assign(listOf(dirName), target)
+        groupStore.assign(listOf(dirName), target, _state.value.mods)
         DdLog.i(getApplication(), "grp", "install $dirName -> ${snap.nameOf(target)}")
     }
 

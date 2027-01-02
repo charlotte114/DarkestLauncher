@@ -8,23 +8,32 @@ package moe.ddlauncher
  *    （即 [saveModNames]）为该存档启用集合与加载顺序的真相；用户在此存档 MOD 页每次开关/拖动都会立即写回它。
  *  - **未建档**（新档还没建）或存在未落盘预设（[presetDirty]）：以启动器为该槽位预排的
  *    [savedEnabled] 为准，建好后写入它的 `persist.game.json`。
- *  - 列表展示顺序：`enabledIds`（按加载优先级从高到低）排在前面，未启用的 mod 排在后面。
+ *  - 已有存档的列表展示顺序：`enabledIds`（按加载优先级从高到低）排在前面，未启用的 mod 排在后面。
+ *  - **新建存档**（传入 [defaultNewOrderIds] 即 MOD 库分组顺序时）：`orderIds` 默认就是 MOD 库的
+ *    「分组顺序 → 组内顺序 → 未分组最后」，开关 MOD 不会把已启用项抽到列表最前，
+ *    启用列表 `enabledIds` 默认也跟随这个顺序，方便建档后按分组顺序加载。
  */
 object SlotMods {
 
     data class State(
         /** 此存档启用的 mod id，按加载顺序从高到低（键 `"0"` 优先级最高，与 `applied_ugcs` 一致） */
         val enabledIds: List<String>,
-        /** 此存档 MOD 页的完整列表顺序：前段是 enabledIds，后段是未启用 mod */
+        /** 此存档 MOD 页的完整列表顺序：已有存档前段是 enabledIds；新档默认是 MOD 库分组顺序 */
         val orderIds: List<String>,
         /** 存档引用但本地找不到的条目。编辑已安装的 MOD 时仍需保留它们。 */
         val missingNames: List<String> = emptyList(),
+        /** 新档分组顺序模式：开关保持 `orderIds` 稳定，`enabledIds` 按 `orderIds` 顺序排列 */
+        val groupOrdered: Boolean = false,
     ) {
         fun isEnabled(modId: String): Boolean = enabledIds.contains(modId)
 
         fun toggle(ids: Collection<String>, enable: Boolean): State {
             val installed = orderIds.toSet()
             val enabled = applyToggle(enabledIds, orderIds, ids.filter { it in installed }, enable)
+            if (groupOrdered) {
+                val enabledSet = enabled.toSet()
+                return copy(enabledIds = orderIds.filter { it in enabledSet }, orderIds = orderIds)
+            }
             return copy(enabledIds = enabled, orderIds = fullOrderFrom(orderIds, orderIds, enabled))
         }
 
@@ -32,7 +41,8 @@ object SlotMods {
             val merged = mergeReordered(orderIds, visible, reordered)
             val active = enabledIds.toSet()
             val enabled = merged.filter { it in active }
-            return copy(enabledIds = enabled, orderIds = fullOrderFrom(orderIds, merged, enabled))
+            return if (groupOrdered) copy(enabledIds = enabled, orderIds = merged)
+            else copy(enabledIds = enabled, orderIds = fullOrderFrom(orderIds, merged, enabled))
         }
     }
 
@@ -63,10 +73,19 @@ object SlotMods {
         presetDirty: Boolean,
         // 目录可见性反映上次启动的存档，不能作为新档默认值。
         defaultNewEnabledIds: List<String> = emptyList(),
+        /** MOD 库的分组展平顺序（组间按分组顺序，组内按组内顺序，未分组最后）；新档默认按它排列。 */
+        defaultNewOrderIds: List<String> = emptyList(),
+        /** 新档是否被用户用「排序」手动调过顺序；false 时始终跟随 [defaultNewOrderIds]（只保留启用选择） */
+        newSaveManualOrder: Boolean = false,
     ): State {
         val missing = mutableListOf<String>()
         val allIds = mods.map { it.id }.distinct()
         val allSet = allIds.toSet()
+        val useGroupOrder = !hasSave && defaultNewOrderIds.isNotEmpty()
+        val baseAllIds = if (useGroupOrder) {
+            val preferred = defaultNewOrderIds.filter { it in allSet }.distinct()
+            preferred + allIds.filterNot { it in preferred.toSet() }
+        } else allIds
         val enabled = when {
             savedEnabled != null && (presetDirty || !hasSave) ->
                 savedEnabled.filter { it in allSet }.distinct()
@@ -75,7 +94,21 @@ object SlotMods {
             else ->
                 defaultNewEnabledIds.filter { it in allSet }.distinct()
         }
-        return State(enabled, fullOrderFrom(allIds, savedOrder, enabled), missing)
+        val orderIds = when {
+            !useGroupOrder -> fullOrderFrom(allIds, savedOrder, enabled)
+            !newSaveManualOrder -> baseAllIds
+            else -> {
+                // 用户在该新档的「排序」模式里手动排过：保留相对顺序，新装进来的 mod 补进列表
+                val prev = savedOrder.filter { it in allSet }.distinct()
+                if (prev.isEmpty()) baseAllIds
+                else prev + baseAllIds.filterNot { it in prev.toSet() }
+            }
+        }
+        val finalEnabled = if (useGroupOrder) {
+            val enabledSet = enabled.toSet()
+            orderIds.filter { it in enabledSet }
+        } else enabled
+        return State(finalEnabled, orderIds, missing, groupOrdered = useGroupOrder)
     }
 
     /** 未安装的条目保留原始 name 和 source，重新安装后仍能按原位置匹配。 */

@@ -981,16 +981,17 @@ internal fun GroupMenu(
     showUngrouped: Boolean = true,
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
-        if (showUngrouped) {
-            DropdownMenuItem(
-                text = { Text(ModGroups.UNGROUPED) },
-                onClick = { onPick(null) },
-            )
-        }
         groups.forEach { g ->
             DropdownMenuItem(
                 text = { Text(g.name) },
                 onClick = { onPick(g.id) },
+            )
+        }
+        // 「未分组」是最后一个分组，菜单里也放在最后
+        if (showUngrouped) {
+            DropdownMenuItem(
+                text = { Text(ModGroups.UNGROUPED) },
+                onClick = { onPick(null) },
             )
         }
     }
@@ -1086,6 +1087,12 @@ internal fun GroupManagerDialog(
                         color = dangerColor(),
                     )
                 }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "自定义分组按顺序排列；「未分组」固定在最后，每个 MOD 只属于一个分组。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Spacer(Modifier.height(12.dp))
                 groups.forEachIndexed { index, g ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1128,17 +1135,23 @@ internal fun GroupManagerDialog(
                         }
                     }
                 }
-                if (ungrouped.isNotEmpty() && groups.isNotEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    HorizontalDivider()
-                    Spacer(Modifier.height(6.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "未分组 ${ungrouped.size} 个 mod",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                Spacer(Modifier.height(6.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "未分组",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "${ungrouped.size} 个",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (ungrouped.isNotEmpty() && groups.isNotEmpty()) {
                         Box {
                             TextButton(onClick = { moveMenu = true }) { Text("全部移入…") }
                             GroupMenu(
