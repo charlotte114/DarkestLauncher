@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -43,6 +44,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import moe.ddlauncher.ui.BusyDialog
 import moe.ddlauncher.ui.DDLTheme
+import moe.ddlauncher.ui.DdBottomNavigationBar
+import moe.ddlauncher.ui.DdDestination
 import moe.ddlauncher.ui.FirstRunNoticeDialog
 import moe.ddlauncher.ui.GameSettingsScreen
 import moe.ddlauncher.ui.LogDialog
@@ -81,17 +84,36 @@ class MainActivity : ComponentActivity() {
                 var currentScreen by rememberSaveable { mutableStateOf(Screen.Home) }
                 var openSlot by rememberSaveable { mutableStateOf(0) }
                 var slotOrigin by rememberSaveable { mutableStateOf(Screen.Home) }
-                var workshopOrigin by rememberSaveable { mutableStateOf(Screen.Home) }
+                var workshopOrigin by rememberSaveable { mutableStateOf<Screen?>(null) }
                 var settingsOrigin by rememberSaveable { mutableStateOf(Screen.Home) }
+                // 底部导航切换页面时保留各自的列表滚动位置
+                val homeListState = rememberLazyListState()
+                val libraryListState = rememberLazyListState()
                 val slotActions = rememberSlotActions(state, vm)
+                // 从设置或单档详情点进工坊时保留返回目标；底部导航切换工坊时走平级 Tab。
                 val openWorkshop = {
                     workshopOrigin = currentScreen
                     currentScreen = Screen.Workshop
                 }
                 val closeWorkshop = {
-                    currentScreen = workshopOrigin
+                    val target = workshopOrigin ?: Screen.Home
+                    workshopOrigin = null
+                    currentScreen = target
                     vm.wsLeave()
                     vm.refresh(reuseStats = true)
+                }
+                val selectTab: (DdDestination) -> Unit = { dest ->
+                    val next = when (dest) {
+                        DdDestination.Saves -> Screen.Home
+                        DdDestination.Library -> Screen.Library
+                        DdDestination.Workshop -> Screen.Workshop
+                    }
+                    if (currentScreen == Screen.Workshop && next != Screen.Workshop) {
+                        vm.wsLeave()
+                        vm.refresh(reuseStats = true)
+                    }
+                    workshopOrigin = null
+                    currentScreen = next
                 }
                 val openSettings = {
                     settingsOrigin = currentScreen
@@ -166,11 +188,13 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                         Screen.Workshop -> {
-                            // 从某个存档进入工坊后，返回时仍在同一个存档。
+                            // 从某个存档进入工坊后，返回时仍在同一个存档；作为底部一级 Tab 时返回存档首页。
                             BackHandler {
-                                if (ws.item != null) {
-                                    vm.wsCloseDetail()
-                                } else closeWorkshop()
+                                when {
+                                    ws.item != null -> vm.wsCloseDetail()
+                                    workshopOrigin != null -> closeWorkshop()
+                                    else -> selectTab(DdDestination.Saves)
+                                }
                             }
                             WorkshopScreen(
                                 state = ws,
@@ -203,7 +227,14 @@ class MainActivity : ComponentActivity() {
                                 updateStatus = state.updateStatus,
                                 onCheckUpdates = { vm.checkModUpdates() },
                                 onUpdateAll = { vm.updateAllMods() },
-                                onBack = closeWorkshop,
+                                onBack = if (workshopOrigin != null) ({ closeWorkshop() }) else null,
+                                bottomBar = {
+                                    DdBottomNavigationBar(
+                                        current = DdDestination.Workshop,
+                                        workshopDownloading = ws.downloading,
+                                        onSelect = selectTab,
+                                    )
+                                },
                                 groups = state.groups.groups,
                                 downloadGroup = state.groups.downloadTarget,
                                 onSetDownloadGroup = { vm.setDownloadGroup(it) },
@@ -226,10 +257,16 @@ class MainActivity : ComponentActivity() {
                                 onGrant = { askForAccess() },
                                 onRefresh = { vm.refresh() },
                                 onLaunch = { vm.launch() },
-                                onOpenWorkshop = openWorkshop,
                                 onOpenSettings = openSettings,
-                                onOpenLibrary = { currentScreen = Screen.Library },
                                 slotActions = slotActions,
+                                listState = homeListState,
+                                bottomBar = {
+                                    DdBottomNavigationBar(
+                                        current = DdDestination.Saves,
+                                        workshopDownloading = ws.downloading,
+                                        onSelect = selectTab,
+                                    )
+                                },
                                 onImportPack = { uri -> vm.importDataPack(uri) },
                                 onCheckPack = { vm.checkAndImportDataPack() },
                                 onDismissWeekBackupFailure = vm::dismissWeekBackupFailure,
@@ -239,12 +276,54 @@ class MainActivity : ComponentActivity() {
                                 onLaunchSlot = vm::launchSlot,
                             )
                         }
-                        Screen.Library, Screen.SlotMods -> {
+                        Screen.Library -> {
                             ModManagementScreen(
-                                slotIndex = openSlot.takeIf { target == Screen.SlotMods },
+                                slotIndex = null,
                                 state = state,
                                 slotActions = slotActions,
-                                onBack = { currentScreen = if (target == Screen.Library) Screen.Home else slotOrigin },
+                                listState = libraryListState,
+                                onBack = { selectTab(DdDestination.Saves) },
+                                onRefresh = { vm.refresh() },
+                                onLaunchSlot = vm::launchSlot,
+                                onOpenSlot = showSlot,
+                                onOpenWorkshop = { selectTab(DdDestination.Workshop) },
+                                onOpenSettings = openSettings,
+                                onGrant = { askForAccess() },
+                                onImportMods = { vm.importZips(it) },
+                                onSetModsEnabled = { slot, ids, enable -> vm.setModsEnabledForSlot(slot, ids, enable) },
+                                onReorderMods = { slot, before, after -> vm.reorderModsForSlot(slot, before, after) },
+                                onToggleDlc = { slot, id, on -> vm.setDlcEnabledForSlot(slot, id, on) },
+                                onSetDlc = { slot, ids -> vm.setDlcForSlot(slot, ids) },
+                                onNewSaveNameChange = { slot, v -> vm.setNewSaveName(slot, v) },
+                                onNewSaveModeChange = { slot, v -> vm.setNewSaveMode(slot, v) },
+                                onUpdateMod = { vm.updateMod(it) },
+                                onRenameMod = { id, name -> vm.renameMod(id, name) },
+                                onDeleteMod = { vm.delete(it) },
+                                onDeleteManyMods = { vm.deleteMany(it) },
+                                onMoveModsToGroup = { ids, gid -> vm.moveModsToGroup(ids, gid) },
+                                onCreateGroup = { vm.createGroup(it) },
+                                onRenameGroup = { id, name -> vm.renameGroup(id, name) },
+                                onDeleteGroup = { vm.deleteGroup(it) },
+                                onMoveGroup = { from, to -> vm.moveGroup(from, to) },
+                                onLoadModsSnapshots = vm::loadModsSnapshots,
+                                onBackupMods = vm::backupMods,
+                                onRestoreModsBackup = vm::restoreModsBackup,
+                                onDeleteModsBackup = vm::deleteModsBackup,
+                                navigationBar = {
+                                    DdBottomNavigationBar(
+                                        current = DdDestination.Library,
+                                        workshopDownloading = ws.downloading,
+                                        onSelect = selectTab,
+                                    )
+                                },
+                            )
+                        }
+                        Screen.SlotMods -> {
+                            ModManagementScreen(
+                                slotIndex = openSlot,
+                                state = state,
+                                slotActions = slotActions,
+                                onBack = { currentScreen = slotOrigin },
                                 onRefresh = { vm.refresh() },
                                 onLaunchSlot = vm::launchSlot,
                                 onOpenSlot = showSlot,

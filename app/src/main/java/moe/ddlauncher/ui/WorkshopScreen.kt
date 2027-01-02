@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Person
@@ -51,6 +52,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.HorizontalDivider
@@ -77,6 +79,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -91,6 +94,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.flow.distinctUntilChanged
+
+/** 创意工坊顶栏 slogan 候选池：目前只有一句时固定显示该句；补充候选句后每次进入自动随机抽取。 */
+private val WorkshopSlogans = listOf(
+    "集众人之智，铸手中利器。",
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -125,7 +133,8 @@ fun WorkshopScreen(
     updateStatus: String?,
     onCheckUpdates: () -> Unit,
     onUpdateAll: () -> Unit,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)? = null,
+    bottomBar: @Composable () -> Unit = {},
     groups: List<ModGroup> = emptyList(),
     downloadGroup: String? = null,
     onSetDownloadGroup: (String?) -> Unit = {},
@@ -135,6 +144,7 @@ fun WorkshopScreen(
     onSaveScroll: (Int, Int) -> Unit = { _, _ -> },
 ) {
     var keyDraft by remember { mutableStateOf(state.apiKey) }
+    val workshopSlogan = remember { WorkshopSlogans.random() }
     // 放在详情切换之外，返回列表时不丢滚动位置
     val browseListState = rememberLazyListState(initialScrollIndex, initialScrollOffset)
 
@@ -153,10 +163,12 @@ fun WorkshopScreen(
 
     DdScaffold(
         title = if (state.item != null) "工坊详情" else "创意工坊",
-        onBack = { if (state.item != null) onCloseDetail() else onBack() },
+        onBack = if (state.item != null) ({ onCloseDetail() }) else onBack,
+        slogan = if (state.item == null) workshopSlogan else null,
+        bottomBar = { if (state.item == null) bottomBar() },
         actions = {
             if (state.item == null) {
-                // 顶栏图标：我的订阅 / Steam 账号 / 刷新 / 工坊设置
+                // 顶栏图标最多三个：我的订阅 / Steam 账号 / 更多（刷新、工坊设置）
                 IconButton(onClick = onMySubs) {
                     Icon(
                         Icons.AutoMirrored.Filled.List,
@@ -173,11 +185,21 @@ fun WorkshopScreen(
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                IconButton(onClick = onResetSource) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "刷新")
-                }
-                IconButton(onClick = { onShowSettings(true) }) {
-                    Icon(Icons.Filled.Settings, contentDescription = "工坊设置")
+                Box {
+                    var more by remember { mutableStateOf(false) }
+                    IconButton(onClick = { more = true }) {
+                        Icon(Icons.Filled.MoreVert, contentDescription = "更多工坊选项")
+                    }
+                    DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                        DropdownMenuItem(
+                            text = { Text("刷新") },
+                            onClick = { more = false; onResetSource() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("工坊设置") },
+                            onClick = { more = false; onShowSettings(true) },
+                        )
+                    }
                 }
             }
         },
@@ -488,14 +510,14 @@ private fun BrowsePane(
         if (shown.isNotEmpty()) {
             item { Spacer(Modifier.height(10.dp)) }
         }
-        itemsIndexed(shown, key = { _, e -> e.id }) { index, entry ->
-            ModCard(
-                entry = entry,
-                installedAt = state.installed[entry.id],
-                first = index == 0,
-                last = index == shown.lastIndex,
-                onClick = { onOpen(entry) },
-            )
+        itemsIndexed(shown, key = { _, e -> e.id }) { _, entry ->
+            Box(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
+                ModCard(
+                    entry = entry,
+                    installedAt = state.installed[entry.id],
+                    onClick = { onOpen(entry) },
+                )
+            }
         }
 
         if (state.onlineSource && state.visible < state.results.size) {
@@ -647,9 +669,13 @@ private fun <T> FilterMenuPill(
         FilterChip(
             selected = active,
             onClick = { open = true },
-            label = { Text(label) },
-            // 默认选中态会加一个对勾，这里换成右侧的下拉箭头
-            leadingIcon = {},
+            label = {
+                Text(
+                    label,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                )
+            },
+            // 下拉菜单胶囊：不画左侧对勾，用右侧箭头表达展开菜单
             trailingIcon = {
                 Icon(
                     Icons.Filled.KeyboardArrowDown,
@@ -657,6 +683,14 @@ private fun <T> FilterMenuPill(
                     modifier = Modifier.size(18.dp),
                 )
             },
+            shape = RoundedCornerShape(50),
+            border = null,
+            colors = FilterChipDefaults.filterChipColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            ),
         )
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { option ->
@@ -714,25 +748,17 @@ private fun MetaPill(text: String) {
 private fun ModCard(
     entry: WorkshopCatalog.Entry,
     installedAt: Long?,
-    first: Boolean,
-    last: Boolean,
     onClick: () -> Unit,
 ) {
-    // 整页条目共用一张色调卡：首尾行切圆角，行间画分隔线
-    val shape = RoundedCornerShape(
-        topStart = if (first) 16.dp else 0.dp,
-        topEnd = if (first) 16.dp else 0.dp,
-        bottomStart = if (last) 16.dp else 0.dp,
-        bottomEnd = if (last) 16.dp else 0.dp,
-    )
+    // Material You 独立圆角卡片：靠色调与间距分层，不再把整列连成一块
+    val shape = MaterialTheme.shapes.large
     Column(
         Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
             .clickable(onClick = onClick),
     ) {
-        if (!first) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Row(
             Modifier
                 .fillMaxWidth()
@@ -811,7 +837,7 @@ private fun InstalledUpdateCard(
 ) {
     Surface(
         shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
